@@ -5,7 +5,7 @@
 //! the last `VICTORY_REC_GB` (4) of them, fewer if the PC's memory runs short.
 //! Nothing is compressed or written until the recording ends, so it disturbs
 //! the frame times little. Then they go to a folder of its own in
-//! `VICTORY_REC_FOLDER` (`%LOCALAPPDATA%\revictory\captures`): a PNG each, in
+//! `VICTORY_REC_FOLDER` (`%LOCALAPPDATA%\vicity\captures`): a PNG each, in
 //! order, `frames.csv` (with how many parts of each look unlike the frames
 //! around it: a hint, as what moves fast does too) and `events.txt`: what was
 //! noted of those frames ([`note`]): the dispatches of the title's culling
@@ -894,7 +894,7 @@ fn listed(kept: &VecDeque<Picture>, found: &[usize]) -> String {
 
 fn folder(utc_ms: u64) -> Option<PathBuf> {
     let base = std::env::var_os("VICTORY_REC_FOLDER").map(PathBuf::from).or_else(|| {
-        Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("revictory").join("captures"))
+        Some(victory_core::config::user_root().ok()?.join("captures"))
     })?;
     // (Seconds since 1970: the folders' names sort by age.)
     let folder = base.join(format!("rec-{}-{}", utc_ms / 1000, clock(utc_ms)[..8].replace(':', "")));

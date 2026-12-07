@@ -17,6 +17,12 @@ const CAP: LevelFilter = if cfg!(feature = "diagnostics") {
     LevelFilter::INFO
 };
 
+/// For path queries made before it is safe to open the configured log file.
+pub fn init_stderr(default_level: &str) {
+    let _ = tracing_subscriber::fmt().with_env_filter(default_level)
+        .with_writer(std::io::stderr).try_init();
+}
+
 pub fn init(default_level: &str) {
     let filter = std::env::var("VICTORY_LOG")
         .or_else(|_| std::env::var("RUST_LOG"))

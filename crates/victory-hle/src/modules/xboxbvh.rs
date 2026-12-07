@@ -7,7 +7,7 @@
 //! copy operations directly to `victory_gpu::hwrt` (native host DXR 1.1).
 //!
 //! Ported from Leslie-d-a/VIctory-NVIDIA-HWRT 61e389e0; original by
-//! dakisback2/VIctory-Nvidia-Linux ecc49d5b (GPL-3.0). Taken into ReVIctory
+//! dakisback2/VIctory-Nvidia-Linux ecc49d5b (GPL-3.0). Taken into Vicity
 //! (GPL-3.0-or-later) from the mandy fork (Callimann8, 3fdfbaa4). Registered
 //! only when hardware ray tracing replaces the builder
 //! (`victory_gpu::hwrt::replaces_builder`: `VICTORY_HW_RT=1` without

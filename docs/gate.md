@@ -85,7 +85,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\gate.ps1 -RayTracing -AutoAdv
    ([input-scripts.md](input-scripts.md) where the build has them).
    **`-FrameCap <fps>`** (default 30, the project's target; 0 uncapped)
    sets `VICTORY_FRAME_INTERVAL_MS`: play.ps1 would otherwise take the cap
-   the menu was last set to (`%LOCALAPPDATA%\revictory\overlay.txt`). A
+   the menu was last set to (`%LOCALAPPDATA%\vicity\overlay.txt`). A
    `-More @{VICTORY_FRAME_INTERVAL_MS=...}` wins when `-FrameCap` is not
    given. **`-Adapter <name or index>`** sets `VICTORY_D3D12_ADAPTER` the
    same way: it wins over a `-More @{VICTORY_D3D12_ADAPTER=...}`, which
@@ -149,7 +149,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\gate.ps1 -RayTracing -AutoAdv
 9. Runs `victory gate-report` (with the newest build here that has it, or
    `-Reporter`) and exits with its code.
 
-Everything goes into `%LOCALAPPDATA%\revictory\gate\<time>-<label>`:
+Everything goes into `%LOCALAPPDATA%\vicity\gate\<time>-<label>`:
 `victory.log`, `summary.json`, `report.txt`, `settings.txt`, `stdout.txt`,
 `stderr.txt`, `crashes.txt`, `shot-*.png`, `play-args.xml`, `start.ps1`, `go`.
 Never inside the repository: the logs and pictures hold game data. A run that

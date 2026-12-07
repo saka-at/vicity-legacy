@@ -1,9 +1,14 @@
 # Vicity
 
-*Vicity is the name of this project from December 2026 on; it was called ReVIctory
-before. Only the name in the documentation changed: the programs are still
-`victory*.exe`, the switches still start with `VICTORY_`, and everything the runtime
-writes still goes to `%LOCALAPPDATA%\revictory`.*
+*Vicity was formerly ReVIctory. The crate names (`victory-*`), binary name
+(`victory.exe`), `VICTORY_` environment switches, Git remotes and external
+checkout folder names retain their existing names.*
+
+On Windows the shared folder defaults to `%LOCALAPPDATA%\vicity`. First start
+moves the former data folder in place and leaves a directory junction for older
+builds. If both directories already exist, Vicity uses its own and preserves
+both. Set `VICTORY_HOME` to select another shared folder and skip migration.
+`VICTORY_CACHE_DIR` and `VICTORY_DATA_DIR` still override their individual paths.
 
 A fork of [VIctory](https://github.com/Marvisak/VIctory), a compatibility layer that
 runs an Xbox Series title natively on Windows from files you supply yourself. This
@@ -133,7 +138,7 @@ traced indirect light), no popping objects, the intro movie playing as it should
 
    Edit `victory.toml` and set `[paths].game_dir` to your game folder (the folder that
    holds `game_scarlett_master.exe`); steps 3 and 4 read the game's shaders from there.
-   Everything the runtime writes goes to `%LOCALAPPDATA%\revictory` unless you set
+   Everything the runtime writes goes to `%LOCALAPPDATA%\vicity` unless you set
    `cache_dir` or `data_dir` (keep them **outside** this folder).
 
 2. **Build** (several minutes the first time, two or three after):
@@ -193,7 +198,7 @@ change tabs, `Esc` closes.
 
 The window hides while the game runs and comes back with its exit code. The FSR profile
 and version, frame generation and the cap are shared with the menu in the game (`F1`);
-the rest is kept in `%LOCALAPPDATA%\revictory\launcher.txt`. All other commands
+the rest is kept in `%LOCALAPPDATA%\vicity\launcher.txt`. All other commands
 (`victory run`, `shaders`, `warm`, ...) work as before. Settings left over in the
 environment are not passed on, as with the script.
 
@@ -207,7 +212,7 @@ one more question. With a **coordination folder** (the measurement scripts', e.g
 (with Cancel) while a game or measurement process runs, and holds `user-playing` until
 the game has ended.
 
-**Presets** are `key=value` files in `%LOCALAPPDATA%\revictory\presets` (`*.txt`): any key
+**Presets** are `key=value` files in `%LOCALAPPDATA%\vicity\presets` (`*.txt`): any key
 of `launcher.txt` and the menu's (`fsr_profile`, `fsr_version`, `fsr_framegen`,
 `frame_interval_ms`, or `cap=30|40|60|off`), with `name=` and `note=`. A key a preset does
 not name takes the default, not what the launcher has; where the game is stays yours
@@ -250,7 +255,7 @@ overlay's menu), `Alt`+`Tab` or any other window in front gives the cursor back;
 on. The mouse buttons only count while mouse look has the cursor.
 
 The launcher's **Controls** tab changes them; they are kept in
-`%LOCALAPPDATA%\revictory\controls.txt`, which the game reads when it starts (also
+`%LOCALAPPDATA%\vicity\controls.txt`, which the game reads when it starts (also
 without the launcher; `VICTORY_CONTROLS` names another file). One line per pad input,
 up to three keys with `,` between, an empty value for none, `#` for comments; lines it
 does not know are left as they are:
@@ -285,7 +290,7 @@ the game was set to last.
 | Option | What it does |
 |---|---|
 | `-Exe <path>` | The game's executable (needed to play) |
-| `-Log` | Writes the log to `%LOCALAPPDATA%\revictory\logs\play-<time>….log` |
+| `-Log` | Writes the log to `%LOCALAPPDATA%\vicity\logs\play-<time>….log` |
 | `-Safe` | Without the newer, faster ways: the first thing to try when something is wrong |
 | `-NoSoftPages` | The 2026-11-27 11:55 streaming path instead of the software page table ([Streaming](#streaming)) |
 | `-NoFast`, `-NoStream` | Leave out the renderer switches or the raised streaming limits |
@@ -320,7 +325,7 @@ Useful settings for `-More`:
 | `VICTORY_AMBIENT = '0'` | Turns off the lighting stand-in (the title's own indirect light only) |
 | `VICTORY_REFLECT_STANDIN = '0'` | Turns off the reflection stand-in |
 | `VICTORY_STARTUP_CARD = '1'` | Shows the startup progress card (off by default) |
-| `VICTORY_CONTROLS = 'D:\keys.txt'` | Another [controls](#controls) file than `%LOCALAPPDATA%\revictory\controls.txt`. `VICTORY_MOUSE_SENS = '1.5'` and `VICTORY_MOUSE_INVERT_Y = '1'` go over its mouse settings. (`VICTORY_KBM_GTA` is no longer needed: the PC layout and mouse look are always on) |
+| `VICTORY_CONTROLS = 'D:\keys.txt'` | Another [controls](#controls) file than `%LOCALAPPDATA%\vicity\controls.txt`. `VICTORY_MOUSE_SENS = '1.5'` and `VICTORY_MOUSE_INVERT_Y = '1'` go over its mouse settings. (`VICTORY_KBM_GTA` is no longer needed: the PC layout and mouse look are always on) |
 | `VICTORY_D3D12_ADAPTER = 'NVIDIA'` | Picks a GPU by index or part of its name (hybrid-graphics PCs); a number that is no adapter's index is read as part of a name (`'9070'`). `victory adapters` lists them, the one a run would take, and which owns the desktop's output: render on the adapter your display is connected to ([docs/gate.md](docs/gate.md)) |
 | `VICTORY_INPUT_RECORD = 'D:\runs\pad.txt'`, `VICTORY_INPUT_PLAY = 'D:\runs\pad.txt'` | Records the pad the title is given, or plays such a recording back; `F12` stops playing ([docs/input-scripts.md](docs/input-scripts.md)) |
 | `VICTORY_INPUT_SCRIPT = '5: START; [play]; 2-5: LS=0,1'` | A timed script (or its file): times from the first present, or after `[play]` from when gameplay is first drawn |
@@ -422,7 +427,7 @@ code is compared first; one that differs is shown as unavailable. God mode refil
 health, so a hit that kills at once still kills. Armour and infinite ammo are not
 offered. *No cheat has been confirmed to work in a logged run yet (2026-11-28).*
 
-Menu choices are saved in `%LOCALAPPDATA%\revictory\overlay.txt`.
+Menu choices are saved in `%LOCALAPPDATA%\vicity\overlay.txt`.
 
 ## AMD FSR upscaling and frame generation
 
@@ -438,7 +443,7 @@ can also make a frame between each two of the game's (frame generation).
 - `amd_fidelityfx_framegeneration_dx12.dll` (frame generation)
 
 `play.ps1` uses that folder by itself, and `victory.exe` has copies in it, which the
-launcher writes to `%LOCALAPPDATA%\revictory\fidelityfx-2.4.0`. To use others, name
+launcher writes to `%LOCALAPPDATA%\vicity\fidelityfx-2.4.0`. To use others, name
 their folder with `VICTORY_FIDELITYFX_DIR` or `fidelityfx_dir` in `victory.toml` (either
 one wins), or put them into a `fidelityfx` folder next to `victory.exe`. The portable
 scripts set the folder in `victory-settings.cmd`.
@@ -482,7 +487,7 @@ started with the PC upscaler:
 
 What the menu saves applies to the next start unless the script names something else
 (`-Fsr3`, `-Fsr4K`). To go back to the game's own upscaler, choose it in the launcher or
-delete the `fsr_` lines in `%LOCALAPPDATA%\revictory\overlay.txt`. The live FSR version
+delete the `fsr_` lines in `%LOCALAPPDATA%\vicity\overlay.txt`. The live FSR version
 and cap are new (2026-11-29) and little tested.
 
 **Graphics memory:** about 0.65 GB more was measured with `quality` and frame generation.
@@ -590,11 +595,11 @@ trace (`VICTORY_AMBIENT`, `VICTORY_REFLECT_STANDIN`):
 
 | What | Where |
 |---|---|
-| Run logs (`-Log`) | `%LOCALAPPDATA%\revictory\logs\play-*.log` |
-| The runtime's crash records | `%LOCALAPPDATA%\revictory\data\<title id>\crashes.log` |
-| The runtime's minidumps (every thread; on a crash, and after 20 s without a frame: `VICTORY_HANG_DUMP`, `VICTORY_DUMP=0\|full`) | `%LOCALAPPDATA%\revictory\data\<title id>\dumps\` |
-| Menu settings | `%LOCALAPPDATA%\revictory\overlay.txt` |
-| Shader and pipeline caches | `cache_dir` in `victory.toml` (default `%LOCALAPPDATA%\revictory\cache`) |
+| Run logs (`-Log`) | `%LOCALAPPDATA%\vicity\logs\play-*.log` |
+| The runtime's crash records | `%LOCALAPPDATA%\vicity\data\<title id>\crashes.log` |
+| The runtime's minidumps (every thread; on a crash, and after 20 s without a frame: `VICTORY_HANG_DUMP`, `VICTORY_DUMP=0\|full`) | `%LOCALAPPDATA%\vicity\data\<title id>\dumps\` |
+| Menu settings | `%LOCALAPPDATA%\vicity\overlay.txt` |
+| Shader and pipeline caches | `cache_dir` in `victory.toml` (default `%LOCALAPPDATA%\vicity\cache`) |
 
 **Something is wrong:**
 
@@ -621,7 +626,7 @@ other way round.
 This found the car-lamp flicker and the black walls.
 
 **Frame recordings** (diag builds), for what shows for a frame only: `F11` starts one and
-`F11` again ends it. It is written to `%LOCALAPPDATA%\revictory\captures` with each frame's
+`F11` again ends it. It is written to `%LOCALAPPDATA%\vicity\captures` with each frame's
 picture, what ran in it and what happened meanwhile. `VICTORY_REC_GB` sets how much memory
 it may hold (4).
 

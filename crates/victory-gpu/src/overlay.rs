@@ -18,8 +18,12 @@
 //!   the emulated GameInput reads every key, button and stick as released,
 //!   `victory_hle::modules::gameinput`), and the cursor shows.
 //!
+//! - F2 (not the overlay's, but taken in the same place,
+//!   [`input::mouse`]) takes and frees the cursor for mouse look, with the
+//!   overlay off too.
+//!
 //! `VICTORY_OVERLAY_SCALE=<factor>` scales both (default 1; the size also
-//! follows the picture's height: 1 at 1080 lines).
+//! follows the picture's height: 1 at 1080 lines, 1.33 at 1440, 2 at 2160).
 //!
 //! Hidden, a frame costs a look at two flags.
 
@@ -54,6 +58,36 @@ pub(crate) fn working_set() -> u64 {
     c.WorkingSetSize as u64
 }
 
+/// The detailed stats' last lines: the console the title runs as, and
+/// this build (the version, the folder the runtime was started from, which
+/// names a build, and whether it has the diagnostics); made once.
+pub(crate) fn profile_line() -> (&'static str, &'static str) {
+    static LINE: OnceLock<(String, String)> = OnceLock::new();
+    let (console, build) = LINE.get_or_init(|| {
+        let console = format!("{} profile", crate::console::current().name());
+        let folder = std::env::current_exe()
+            .ok()
+            .and_then(|exe| Some(exe.parent()?.file_name()?.to_string_lossy().into_owned()));
+        (console, build_line(env!("CARGO_PKG_VERSION"), folder.as_deref(), cfg!(feature = "diagnostics")))
+    });
+    (console, build)
+}
+
+/// `Vicity v<version> · <folder>` (the folder cut to 28 characters),
+/// ` · diag` with the diagnostics.
+fn build_line(version: &str, folder: Option<&str>, diagnostics: bool) -> String {
+    let mut line = format!("Vicity v{version}");
+    if let Some(folder) = folder.filter(|f| !f.is_empty()) {
+        let cut: String = folder.chars().take(28).collect();
+        let more = if cut.len() < folder.len() { "…" } else { "" };
+        line.push_str(&format!(" · {cut}{more}"));
+    }
+    if diagnostics {
+        line.push_str(" · diag");
+    }
+    line
+}
+
 /// Whether a card says what the start is doing, from the first present
 /// until the title draws its world (`VICTORY_STARTUP_CARD`, `0` or `1`; else
 /// what the menu's "Startup card" saved last ([`saved`]); off by default).
@@ -62,9 +96,9 @@ pub(crate) fn startup_card() -> bool {
 }
 
 /// The overlay's settings kept from run to run: `key=value` lines in
-/// `%LOCALAPPDATA%\revictory\overlay.txt`.
+/// `%LOCALAPPDATA%\vicity\overlay.txt`.
 fn settings_file() -> Option<std::path::PathBuf> {
-    Some(std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("revictory").join("overlay.txt"))
+    Some(victory_core::config::user_root().ok()?.join("overlay.txt"))
 }
 
 /// The value saved for `key`, if any.
@@ -273,6 +307,15 @@ pub(crate) fn pixels_per_point(height: u32, user: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_build_line_names_the_version_and_the_folder() {
+        assert_eq!(build_line("0.1.0", Some("rt-30fps-1207"), false), "Vicity v0.1.0 · rt-30fps-1207");
+        assert_eq!(build_line("0.1.0", None, true), "Vicity v0.1.0 · diag");
+        assert_eq!(build_line("0.1.0", Some(""), false), "Vicity v0.1.0");
+        let long = "a-build-folder-with-a-very-long-name-indeed";
+        assert_eq!(build_line("1", Some(long), false), "Vicity v1 · a-build-folder-with-a-very-l…");
+    }
 
     #[test]
     fn the_size_follows_the_picture() {

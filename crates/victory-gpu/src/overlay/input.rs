@@ -1,6 +1,7 @@
 //! The overlay's input: the title's window procedure asks [`message`] first
 //! (`victory_hle::modules::lifecycle`, and the window of ours when the title
-//! made none). F1 and F3 are taken there; while the menu is open every
+//! made none). F1 and F3 are taken there, and F2 for mouse look
+//! ([`mouse`], with the overlay off too); while the menu is open every
 //! keyboard and mouse message is kept from the title and queued for egui,
 //! and the cursor is the arrow (or what egui asks for).
 //!
@@ -14,6 +15,8 @@ use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+pub mod mouse;
 
 /// A message of the window, kept for the next egui frame. Positions are
 /// shares of the client area (0..1), as the picture may be scaled to it.
@@ -114,10 +117,15 @@ fn point(lparam: isize) -> (i32, i32) {
 /// with the answer if the title is not to see it. `hwnd` is the window's
 /// handle as an integer.
 pub fn message(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> Option<isize> {
+    let window = hwnd as HWND;
+    // Mouse look's part (F2, the raw mouse, the wheel), with the overlay
+    // off too.
+    if let Some(answer) = mouse::message(window, msg, wparam, lparam) {
+        return Some(answer);
+    }
     if !super::enabled() {
         return None;
     }
-    let window = hwnd as HWND;
     WINDOW.store(hwnd, Relaxed);
     SEEN.store(true, Relaxed);
     let key_down = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
@@ -237,9 +245,9 @@ pub(crate) fn menu_changed(open: bool) {
 
 /// The presenting thread's look at the keys while no message came through
 /// [`message`] (no window procedure of ours in front of the title's): F1,
-/// F3 and Esc, and with the menu open the cursor and the left button.
+/// F2, F3 and Esc, and with the menu open the cursor and the left button.
 pub(crate) fn poll() {
-    static DOWN: [AtomicBool; 4] = [const { AtomicBool::new(false) }; 4];
+    static DOWN: [AtomicBool; 5] = [const { AtomicBool::new(false) }; 5];
     static AT: Mutex<Option<(i32, i32)>> = Mutex::new(None);
     if SEEN.load(Relaxed) || !super::enabled() {
         return;
@@ -248,7 +256,7 @@ pub(crate) fn poll() {
     let Some(hwnd) = foreground else {
         return;
     };
-    for (i, vk) in [VK_F1, VK_F3, VK_ESCAPE, VK_LBUTTON].into_iter().enumerate() {
+    for (i, vk) in [VK_F1, VK_F3, VK_ESCAPE, VK_LBUTTON, VK_F2].into_iter().enumerate() {
         // SAFETY: a plain query.
         let down = unsafe { GetAsyncKeyState(i32::from(vk)) } < 0;
         if DOWN[i].swap(down, Relaxed) == down {
@@ -258,6 +266,7 @@ pub(crate) fn poll() {
             (0, true) => super::set_menu(!super::captured()),
             (1, true) => super::toggle_hud(),
             (2, true) if super::captured() => super::set_menu(false),
+            (4, true) => mouse::toggle_capture(),
             (3, _) if super::captured() => {
                 let at = cursor_share(hwnd);
                 push(Raw::Button { at, button: 0, pressed: down }, mods_async());

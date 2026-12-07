@@ -159,7 +159,7 @@ pub(super) struct Choices {
     /// Everything the pad, keyboard and mouse give the game written to a
     /// file in [`Choices::rec_dir`] (`VICTORY_INPUT_RECORD`).
     pub record: bool,
-    /// Where recordings go; empty for `%LOCALAPPDATA%\revictory\rec`.
+    /// Where recordings go; empty for `%LOCALAPPDATA%\vicity\rec`.
     pub rec_dir: String,
     /// The folder of the measurement scripts' marker files (`build-ok`,
     /// `stop`, `user-playing`); empty: none are looked at or made.

@@ -1085,7 +1085,7 @@ pub(crate) fn counter(ctx: &egui::Context, stats: &Stats) {
 }
 
 /// The detailed stats' width (points).
-const DETAIL_WIDTH: f32 = 200.0;
+const DETAIL_WIDTH: f32 = 216.0;
 
 /// A size as the detailed stats give it: GB with a decimal from 1 GB on,
 /// else MB (both of 2^30 and 2^20 bytes, as the panel's).
@@ -1117,7 +1117,9 @@ fn cell(ui: &mut egui::Ui, width: f32, text: RichText) {
 /// last [`GRAPH_SECONDS`]; the slow frames of the last
 /// [`super::lows::WINDOW`] seconds; the card's busy share and the title
 /// memory copied a frame; our process's memory, the card's (by what holds
-/// it) and the PC's shared with the card; the host pipelines made.
+/// it) and the PC's shared with the card; the host pipelines made; the
+/// console the title runs as, the picture's size and the build
+/// ([`super::profile_line`]); the overlay's keys.
 pub(crate) fn detail(ctx: &egui::Context, stats: &Stats) {
     egui::Area::new(egui::Id::new("victory detailed stats"))
         .anchor(Align2::LEFT_TOP, vec2(8.0, 8.0))
@@ -1133,7 +1135,7 @@ pub(crate) fn detail(ctx: &egui::Context, stats: &Stats) {
                     ui.set_width(DETAIL_WIDTH);
                     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
                     ui.spacing_mut().item_spacing = vec2(4.0, 1.0);
-                    let text = |s: String, color: Color32| RichText::new(s).size(11.0).color(color);
+                    let text = |s: String, color: Color32| RichText::new(s).size(11.5).color(color);
                     // A name on the left, a value on the right.
                     let row = |ui: &mut egui::Ui, key: &str, value: String, color: Color32| {
                         ui.horizontal(|ui| {
@@ -1208,9 +1210,22 @@ pub(crate) fn detail(ctx: &egui::Context, stats: &Stats) {
                         n => format!("{} · {n} compiling", made + loaded),
                     };
                     row(ui, "pipelines", pipelines, if stats.pipelines_making > 0 { AMBER } else { TEXT });
+                    ui.add_space(3.0);
+                    let small = |s: String, color: Color32| RichText::new(s).size(10.0).color(color);
+                    let (console, build) = super::profile_line();
+                    let console = match stats.size {
+                        (0, _) | (_, 0) => console.to_owned(),
+                        (w, h) => format!("{console} · {w}x{h}"),
+                    };
+                    ui.label(small(console, SUBTEXT));
+                    ui.label(small(build.to_owned(), DIM));
+                    ui.label(small(KEYS_LINE.to_owned(), FAINT));
                 });
         });
 }
+
+/// The overlay's keys, as the detailed stats name them.
+pub(crate) const KEYS_LINE: &str = "F1 menu · F2 mouse · F3 stats";
 
 /// The frame recording's mark in the upper right corner (diagnostics builds).
 pub(crate) fn rec_mark(ctx: &egui::Context, text: &str) {
@@ -2348,7 +2363,7 @@ fn cheats_tab(ui: &mut egui::Ui, state: &mut MenuState, body_h: f32) {
     );
 }
 
-/// Top header: `REVICTORY` title (with rose-pink `VI`), live telemetry chip,
+/// Top header: `VICITY` title (with rose-pink `VI`), live telemetry chip,
 /// and the iconic GTA VI horizontal uppercase tab strip with crisp white active tab.
 fn top_header(ui: &mut egui::Ui, stats: &Stats, state: &mut MenuState, width: f32) {
     let shown: Vec<_> = shown_tabs().collect();
@@ -2377,9 +2392,8 @@ fn top_header(ui: &mut egui::Ui, stats: &Stats, state: &mut MenuState, width: f3
             // Row 1: Title + live FPS/VRAM status readout.
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
-                ui.label(RichText::new("RE").size(20.0).strong().color(Color32::WHITE));
                 ui.label(RichText::new("VI").size(20.0).strong().color(ROSE_BRIGHT));
-                ui.label(RichText::new("CTORY").size(20.0).strong().color(Color32::WHITE));
+                ui.label(RichText::new("CITY").size(20.0).strong().color(Color32::WHITE));
                 ui.add_space(10.0);
                 ui.label(RichText::new("SETTINGS").size(13.0).strong().color(DIM));
 
@@ -2595,7 +2609,7 @@ pub(crate) fn menu(ctx: &egui::Context, stats: &Stats, state: &mut MenuState, am
     ctx.layer_painter(egui::LayerId::new(egui::Order::Background, egui::Id::new("victory scrim")))
         .rect_filled(screen, 0.0, SCRIM);
 
-    egui::Window::new("ReVIctory")
+    egui::Window::new("Vicity")
         .id(egui::Id::new("victory menu"))
         .title_bar(false)
         .resizable(false)

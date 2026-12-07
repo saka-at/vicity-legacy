@@ -1,4 +1,4 @@
-//! Our own hooks of the ray query lift in `lower.rs` (ReVIctory only, not in
+//! Our own hooks of the ray query lift in `lower.rs` (Vicity only, not in
 //! mandy), tested with a plan made by hand, so they do not wait for a
 //! traversal loop the analysis accepts:
 //!

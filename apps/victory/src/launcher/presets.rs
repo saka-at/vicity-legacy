@@ -1,5 +1,5 @@
 //! Presets: test setups written as small `key=value` files in
-//! `%LOCALAPPDATA%\revictory\presets`, each a whole run. Every key of the
+//! `%LOCALAPPDATA%\vicity\presets`, each a whole run. Every key of the
 //! launcher's own file and of the menu's it shares may be named
 //! ([`super::choices::KEYS`]), with `name=` and `note=` (what to do in that
 //! test, shown under the selector). A key a preset does not name takes the

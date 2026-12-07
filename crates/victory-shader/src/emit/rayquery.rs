@@ -23,7 +23,7 @@
 //! this tree's lowering; their tests (which read the title's shader cache) are
 //! left out, ours are synthetic (`rayquery_tests.rs`).
 //!
-//! Taken into ReVIctory (GPL-3.0-or-later) from the mandy fork, as Callimann8
+//! Taken into Vicity (GPL-3.0-or-later) from the mandy fork, as Callimann8
 //! ported it there (3fdfbaa4, review fixes 9cedb84c): names changed from
 //! `leonida` to `victory`, the paired-form check dropped (this tree has no
 //! paired form). Lifting runs only under [`super::super::hw_rt`], which no
@@ -6807,7 +6807,7 @@ fn only_feeds_loop(ir: &IrIndex<'_>, start: Value, loop_blocks: &HashSet<usize>)
 impl<'a> Lower<'a> {
     /// Emits DXIL `RayQuery` code for the lifted query whose header is `header_block`.
     pub(super) fn emit_ray_query(&mut self, header_block: usize) -> Result<(), Stop> {
-        // (ReVIctory: no paired form here, so mandy's check for it is gone)
+        // (Vicity: no paired form here, so mandy's check for it is gone)
         let qidx = self.rq.by_header[&header_block];
         let q = self.rq.query_list[qidx].clone();
         let offset = self.x.p.blocks[header_block].offset;

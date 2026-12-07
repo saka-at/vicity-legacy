@@ -14,7 +14,7 @@
 //! (GPL-3.0). Adapted to this tree: its descriptor views, residency books and
 //! counters.
 //!
-//! Taken into ReVIctory (GPL-3.0-or-later) from the mandy fork as Callimann8
+//! Taken into Vicity (GPL-3.0-or-later) from the mandy fork as Callimann8
 //! ported it there (3fdfbaa4, 9cedb84c, 3a38a050, 923a4e98), names changed
 //! from `leonida` to `victory`. What differs here:
 //! - Two ways to run. Replacing (`VICTORY_HW_RT=1` alone, mandy's): the

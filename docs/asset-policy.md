@@ -52,7 +52,7 @@ so they are listed by exact path in `xtask/src/policy.rs` (owner's request,
 
 Outside the repository, configured in `victory.toml`: `game_dir` (the
 user's dump), `test_titles`, and `cache_dir` for everything derived
-(default `%LOCALAPPDATA%\revictory\cache`).
+(default `%LOCALAPPDATA%\vicity\cache`).
 
 ## Enforcement
 

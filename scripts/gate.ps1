@@ -1,7 +1,7 @@
 # The gate (docs/gate.md): one run of a fixed length with a given build and settings, stopped the way a
 # user closes the window, judged by "victory gate-report". The run is started by scripts\play.ps1 with
 # its settings (not a copy of them); everything it writes goes to
-# %LOCALAPPDATA%\revictory\gate\<time>-<label> (outside the repository: logs and pictures hold game data).
+# %LOCALAPPDATA%\vicity\gate\<time>-<label> (outside the repository: logs and pictures hold game data).
 #   scripts\gate.ps1 -RayTracing -AutoAdvance                 (420 s, the diag build, the launcher's game)
 #   scripts\gate.ps1 -Victory D:\old\victory.exe -Label old   (another build, the same settings)
 #   scripts\gate.ps1 -RayTracing -DryRun                      (what it would run and the checks; starts nothing)
@@ -217,8 +217,9 @@ public static class GateNative {
 [void][GateNative]::SetProcessDPIAware()
 
 # --- What the run is ----------------------------------------------------------------------------------
+$userRoot = & (Join-Path $PSScriptRoot 'user-root.ps1') -Victory $Victory -Build $Build -Reporter $Reporter
 if (-not $Exe) {
-    $kept = Join-Path $env:LOCALAPPDATA 'revictory\launcher.txt'
+    $kept = Join-Path $userRoot 'launcher.txt'
     if (Test-Path $kept) {
         $line = Select-String -Path $kept -Pattern '^exe=(.+)$' | Select-Object -First 1
         if ($line) { $Exe = $line.Matches[0].Groups[1].Value.Trim() }
@@ -228,7 +229,7 @@ if (-not $Exe) { Write-Host '-Exe <path of your own copy''s executable> is neede
 if (-not $Victory) { $Victory = Join-Path $repo "target\$Build\victory.exe" }
 if (-not $Label) { $Label = $Build + $(if ($RayTracing) { '-rt' } else { '' }) + $(if ($HwRt) { '-hwrt' } else { '' }) }
 $Label = $Label -replace '[^A-Za-z0-9._-]', '_'
-$runDir = Join-Path $env:LOCALAPPDATA ('revictory\gate\' + (Get-Date -Format 'yyyyMMdd-HHmmss') + "-$Label")
+$runDir = Join-Path $userRoot ('gate\' + (Get-Date -Format 'yyyyMMdd-HHmmss') + "-$Label")
 if ($runDir.StartsWith($repo + '\', [StringComparison]::OrdinalIgnoreCase)) { Write-Host "The run folder $runDir is inside the repository."; exit 1 }
 $log = Join-Path $runDir 'victory.log'
 
@@ -522,7 +523,7 @@ Note "adapter check: $($adapterCheck.info.gate_check)"
 if ($NoStallStop) { Note 'the stall and no-device stops are off (-NoStallStop)' }
 
 # Crash records go beside the log of each title's data (victory run: <data_dir>\<title id>\crashes.log).
-$dataDir = Join-Path $env:LOCALAPPDATA 'revictory\data'
+$dataDir = Join-Path $userRoot 'data'
 $cfg = (& $Victory config 2>$null) | Select-String -Pattern '^data_dir\s*:\s*(.+?)\s*$' | Select-Object -First 1
 if ($cfg) { $dataDir = $cfg.Matches[0].Groups[1].Value }
 $crashLogs = @{}

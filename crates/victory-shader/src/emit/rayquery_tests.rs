@@ -401,7 +401,7 @@ impl Drop for OurHost {
 
 /// `cargo test -p victory-shader --features host rayquery_tests -- --ignored --nocapture`
 /// with `VICTORY_KNOWN_SHADERS` the path of a local `known-shaders.bin`
-/// (`%LOCALAPPDATA%\revictory\cache\pipelines\known-shaders.bin`). The host
+/// (`%LOCALAPPDATA%\vicity\cache\pipelines\known-shaders.bin`). The host
 /// is taken as ours: AMD RDNA, 64-lane waves. Each program gets its name and
 /// short hash (the first 16 hex digits of its blake3, as the logs name it).
 /// `VICTORY_HW_RT_WHY=1` adds a line for every loop left in software

@@ -1,20 +1,25 @@
 //! The keyboard and mouse controls of the stand-in pad: which keys press
-//! which pad input. Kept in `%LOCALAPPDATA%\revictory\controls.txt`
+//! which pad input. Kept in `%LOCALAPPDATA%\vicity\controls.txt`
 //! (`VICTORY_CONTROLS` names another file) as `name=Key,Key` lines, which the
-//! launcher's Controls tab writes; read once when the run starts. Shared with
-//! the launcher: the key names, the bindings and their defaults.
+//! launcher's Controls tab writes; read once when the run starts, and
+//! written with the defaults (and a comment per line) when it is not there.
+//! Shared with the launcher: the key names, the bindings and their defaults.
 //!
 //! ```text
 //! a=Space,Enter
 //! b=C,LCtrl,Backspace
+//! lb=Tab,WheelUp,WheelDown
 //! rt=Mouse1
 //! mouse_sens=1.0
 //! invert_y=0
 //! mouse_look=1
+//! mouse_deadzone=0.24
 //! ```
 //!
 //! A binding takes up to [`MAX_KEYS`] keys; an empty value leaves it unbound.
 //! A name that is no key keeps that binding's default (with a warning).
+//! `WheelUp` and `WheelDown` are the mouse wheel: a notch is a short press.
+//! F1, F2 and F3 are the overlay's and mouse look's ([`RESERVED`]).
 
 use super::{A, B, DOWN, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, RIGHT, RIGHT_SHOULDER, RIGHT_STICK, UP, VIEW, X, Y};
 
@@ -32,8 +37,14 @@ const TAB: u8 = 0x09;
 const BACKSPACE: u8 = 0x08;
 const LSHIFT: u8 = 0xA0;
 const LCTRL: u8 = 0xA2;
-/// F1 opens the overlay's menu: it is never bound.
-const F1: u8 = 0x70;
+/// The mouse wheel as keys of ours (virtual keys the system leaves
+/// unassigned): a notch up or down presses its bindings briefly.
+pub const WHEEL_UP: u8 = 0x0A;
+pub const WHEEL_DOWN: u8 = 0x0B;
+
+/// Never bound: F1 opens the overlay's menu, F2 takes or frees the cursor
+/// for mouse look, F3 goes through the stats in the corner.
+pub const RESERVED: [u8; 3] = [0x70, 0x71, 0x72];
 
 /// What a binding drives on the pad.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -68,9 +79,9 @@ pub const BINDINGS: [Binding; 24] = [
     bind("a", "A", "Jump / Climb", &[SPACE, ENTER], Target::Button(A)),
     bind("b", "B", "Crouch", &[b'C', LCTRL, BACKSPACE], Target::Button(B)),
     bind("x", "X", "Melee", b"R", Target::Button(X)),
-    bind("y", "Y", "Interact", b"E", Target::Button(Y)),
-    bind("lb", "LB", "Holster", &[TAB], Target::Button(LEFT_SHOULDER)),
-    bind("rb", "RB", "Cover", b"Q", Target::Button(RIGHT_SHOULDER)),
+    bind("y", "Y", "Interact / Enter vehicle", b"EF", Target::Button(Y)),
+    bind("lb", "LB", "Holster / Weapons", &[TAB, WHEEL_UP, WHEEL_DOWN], Target::Button(LEFT_SHOULDER)),
+    bind("rb", "RB", "Cover", &[b'Q', 0x06], Target::Button(RIGHT_SHOULDER)),
     bind("lt", "LT", "Aim", &[0x02], Target::LeftTrigger),
     bind("rt", "RT", "Shoot", &[0x01], Target::RightTrigger),
     bind("l3", "L3", "Run", &[LSHIFT], Target::Button(LEFT_STICK)),
@@ -103,6 +114,8 @@ const NAMES: &[(u8, &str)] = &[
     (0x05, "Mouse4"),
     (0x06, "Mouse5"),
     (BACKSPACE, "Backspace"),
+    (WHEEL_UP, "WheelUp"),
+    (WHEEL_DOWN, "WheelDown"),
     (TAB, "Tab"),
     (ENTER, "Enter"),
     (0x10, "Shift"),
@@ -189,6 +202,10 @@ const ALIASES: &[(&str, u8)] = &[
     ("Tilde", 0xC0),
     ("Backquote", 0xC0),
     ("Plus", 0xBB),
+    ("MWheelUp", WHEEL_UP),
+    ("MWheelDown", WHEEL_DOWN),
+    ("ScrollUp", WHEEL_UP),
+    ("ScrollDown", WHEEL_DOWN),
 ];
 
 const ALNUM: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
@@ -219,14 +236,19 @@ pub fn key_by_name(name: &str) -> Option<u8> {
         .map(|(_, vk)| vk)
 }
 
-/// Whether `vk` can be bound: a key we name, not F1.
+/// Whether `vk` can be bound: a key we name, not one of [`RESERVED`].
 pub fn bindable(vk: u8) -> bool {
-    vk != F1 && key_name(vk).is_some()
+    !RESERVED.contains(&vk) && key_name(vk).is_some()
 }
 
 /// Whether `vk` is a mouse button.
 pub fn is_mouse(vk: u8) -> bool {
     MOUSE_BUTTONS.contains(&vk)
+}
+
+/// Whether `vk` is a notch of the mouse wheel.
+pub fn is_wheel(vk: u8) -> bool {
+    vk == WHEEL_UP || vk == WHEEL_DOWN
 }
 
 /// The keys and mouse settings of the stand-in pad.
@@ -237,8 +259,13 @@ pub struct Controls {
     /// Mouse look speed, 1 as it was before there was a setting.
     pub mouse_sens: f32,
     pub invert_y: bool,
-    /// Mouse look: a click in the game's window takes the cursor.
+    /// Mouse look: a click in the game's window takes the cursor (F2 takes
+    /// and frees it either way).
     pub mouse_look: bool,
+    /// The least push mouse look gives the right stick once the mouse moves
+    /// at all (0 to [`DEADZONE_MOST`]), so that slow moves get past the
+    /// title's own dead zone of the stick.
+    pub mouse_deadzone: f32,
 }
 
 impl Default for Controls {
@@ -248,12 +275,19 @@ impl Default for Controls {
             mouse_sens: 1.0,
             invert_y: false,
             mouse_look: true,
+            mouse_deadzone: DEADZONE,
         }
     }
 }
 
 /// Mouse look speeds the file and the launcher take.
 pub const SENS_RANGE: (f32, f32) = (0.1, 5.0);
+
+/// `mouse_deadzone` by default: about where pads' right sticks start to
+/// turn the camera (gimzzy's mouse look lifts its stick to the same).
+pub const DEADZONE: f32 = 0.24;
+/// The most `mouse_deadzone` takes.
+pub const DEADZONE_MOST: f32 = 0.5;
 
 fn flag(value: &str) -> Option<bool> {
     match value.trim().to_ascii_lowercase().as_str() {
@@ -301,6 +335,10 @@ impl Controls {
                     Some(v) => c.mouse_look = v,
                     None => warnings.push(format!("line {}: mouse_look `{value}` is not 0 or 1", n + 1)),
                 },
+                "mouse_deadzone" => match value.parse::<f32>() {
+                    Ok(v) if v.is_finite() && v >= 0.0 => c.mouse_deadzone = v.min(DEADZONE_MOST),
+                    _ => warnings.push(format!("line {}: mouse_deadzone `{value}` is no number from 0", n + 1)),
+                },
                 _ => match Controls::index(key) {
                     Some(i) => match keys(value) {
                         Ok(list) => {
@@ -324,8 +362,9 @@ impl Controls {
         let ours = self.lines();
         let mut written = vec![false; ours.len()];
         let mut out: Vec<String> = Vec::new();
-        if old.trim().is_empty() {
-            out.push("# ReVIctory keyboard and mouse controls (README: Controls). Up to 3 keys each, `,` between.".into());
+        let fresh = old.trim().is_empty();
+        if fresh {
+            out.extend(HEADER.iter().map(|l| (*l).to_owned()));
         }
         for line in old.lines() {
             let mine = setting(line).and_then(|(k, _)| ours.iter().position(|(name, _)| name.eq_ignore_ascii_case(k)));
@@ -341,6 +380,9 @@ impl Controls {
         }
         for (i, (name, value)) in ours.iter().enumerate() {
             if !written[i] {
+                if fresh {
+                    out.push(format!("# {}", self.comment(i)));
+                }
                 out.push(format!("{name}={value}"));
             }
         }
@@ -355,7 +397,22 @@ impl Controls {
         all.push(("mouse_sens", format!("{}", self.mouse_sens)));
         all.push(("invert_y", bit(self.invert_y)));
         all.push(("mouse_look", bit(self.mouse_look)));
+        all.push(("mouse_deadzone", format!("{}", self.mouse_deadzone)));
         all
+    }
+
+    /// What line `i` of [`Controls::lines`] is, for a new file's comments.
+    fn comment(&self, i: usize) -> String {
+        match BINDINGS.get(i) {
+            Some(b) if b.pad == b.action => b.pad.to_owned(),
+            Some(b) => format!("{} ({})", b.action, b.pad),
+            None => match i - BINDINGS.len() {
+                0 => format!("Mouse look speed, {} to {}", SENS_RANGE.0, SENS_RANGE.1),
+                1 => "Mouse up looks down: 1".into(),
+                2 => "A click in the game's window takes the cursor for mouse look: 1 (F2 takes and frees it either way)".into(),
+                _ => format!("Least right stick push of a mouse move, 0 to {DEADZONE_MOST} (past the game's dead zone)"),
+            },
+        }
     }
 
     /// The names of binding `i`'s keys.
@@ -420,6 +477,16 @@ impl Controls {
     }
 }
 
+/// A new file's first lines.
+const HEADER: [&str; 6] = [
+    "# Vicity keyboard and mouse controls (README: Controls), read when the game starts.",
+    "# name=Key,Key: up to 3 keys each; empty leaves it unbound. Letters and digits are their own names;",
+    "# others: Space Enter Esc Tab Backspace LShift RShift LCtrl RCtrl LAlt Up Down Left Right F4..F12,",
+    "# Mouse1 (left) Mouse2 (right) Mouse3 (middle) Mouse4 Mouse5, WheelUp WheelDown (a notch is a short press).",
+    "# Kept for the overlay and mouse look: F1 menu, F2 take/free the cursor, F3 stats in the corner.",
+    "# Delete this file to get the defaults back.",
+];
+
 /// A binding's keys from `Name,Name`: an empty value is none; a name that is
 /// no key an error.
 fn keys(value: &str) -> Result<Vec<u8>, String> {
@@ -429,6 +496,9 @@ fn keys(value: &str) -> Result<Vec<u8>, String> {
             return Err("F1 opens the overlay's menu and cannot be bound".into());
         }
         let vk = key_by_name(name).ok_or_else(|| format!("`{name}` is no key name"))?;
+        if RESERVED.contains(&vk) {
+            return Err(format!("{name} is the overlay's or mouse look's and cannot be bound"));
+        }
         if !out.contains(&vk) {
             out.push(vk);
         }
@@ -437,12 +507,12 @@ fn keys(value: &str) -> Result<Vec<u8>, String> {
 }
 
 /// Where the controls are kept: `VICTORY_CONTROLS`, else
-/// `%LOCALAPPDATA%\revictory\controls.txt`.
+/// `%LOCALAPPDATA%\vicity\controls.txt`.
 pub fn path() -> Option<std::path::PathBuf> {
     if let Some(p) = std::env::var_os("VICTORY_CONTROLS").filter(|p| !p.is_empty()) {
         return Some(p.into());
     }
-    Some(std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("revictory").join("controls.txt"))
+    Some(victory_core::config::user_root().ok()?.join("controls.txt"))
 }
 
 /// The controls of this run: the file (defaults where it has none or is
@@ -452,6 +522,15 @@ pub fn path() -> Option<std::path::PathBuf> {
 pub(super) fn load() -> Controls {
     let file = path();
     let text = file.as_ref().and_then(|p| std::fs::read_to_string(p).ok());
+    // The first run writes the defaults, so the keys can be read and changed
+    // in the file.
+    if let Some(p) = file.as_ref().filter(|p| text.is_none() && !p.exists()) {
+        let written = p.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(p, Controls::default().write_into("")));
+        match written {
+            Ok(()) => tracing::info!(file = %p.display(), "controls: the default keys written"),
+            Err(e) => tracing::warn!(file = %p.display(), error = %e, "controls: the default keys could not be written"),
+        }
+    }
     let (mut c, warnings) = Controls::parse(text.as_deref().unwrap_or(""));
     let shown = file.as_ref().map_or_else(String::new, |p| p.display().to_string());
     for w in &warnings {
@@ -475,6 +554,7 @@ pub(super) fn load() -> Controls {
         mouse_look = c.mouse_look,
         mouse_sens = c.mouse_sens,
         invert_y = c.invert_y,
+        mouse_deadzone = c.mouse_deadzone,
         "controls"
     );
     c
@@ -500,7 +580,11 @@ mod tests {
         assert_eq!(key_by_name("F12"), Some(0x7B));
         assert_eq!(key_by_name("Mouse5"), Some(0x06));
         assert_eq!(key_by_name("Nope"), None);
-        assert!(!bindable(0x70) && bindable(0x71) && bindable(0x01) && !bindable(0x07));
+        assert!(!bindable(0x70) && !bindable(0x71) && !bindable(0x72) && bindable(0x73));
+        assert!(bindable(0x01) && !bindable(0x07) && bindable(WHEEL_UP) && bindable(WHEEL_DOWN));
+        assert_eq!(key_by_name("wheelup"), Some(WHEEL_UP));
+        assert_eq!(key_by_name("ScrollDown"), Some(WHEEL_DOWN));
+        assert!(is_wheel(WHEEL_DOWN) && !is_wheel(0x01) && !is_mouse(WHEEL_UP));
         // Every default is a key with a name, and none is in two bindings.
         let mut seen = Vec::new();
         for b in &BINDINGS {
@@ -551,6 +635,37 @@ mod tests {
         assert_eq!((c, w.len()), (Controls::default(), 0));
         let (c, w) = Controls::parse("mouse_sens=-1\nmouse_sens=99\ninvert_y=maybe");
         assert_eq!((c.mouse_sens, c.invert_y, w.len()), (SENS_RANGE.1, false, 2));
+        // F2 and F3 are kept like F1; the wheel is bound like a key.
+        let (c, w) = Controls::parse("a=F2\nb=Space,F3\nx=WheelUp\nmouse_deadzone=0.1\n");
+        assert_eq!(c.keys[0], d.keys[0]);
+        assert_eq!(c.keys[1], d.keys[1]);
+        assert_eq!(c.keys[2], [WHEEL_UP]);
+        assert_eq!(c.mouse_deadzone, 0.1);
+        assert_eq!(w.len(), 2, "{w:?}");
+        assert!(w[0].contains("cannot be bound"), "{w:?}");
+        let (c, w) = Controls::parse("mouse_deadzone=2\nmouse_deadzone=-1\n");
+        assert_eq!((c.mouse_deadzone, w.len()), (DEADZONE_MOST, 1));
+    }
+
+    #[test]
+    fn a_new_file_says_what_each_line_is_and_reads_back_as_the_defaults() {
+        let text = Controls::default().write_into("");
+        assert!(text.starts_with("# Vicity keyboard and mouse controls"), "{text}");
+        assert!(text.contains("# Jump / Climb (A)\na=Space,Enter\n"), "{text}");
+        assert!(text.contains("# D-pad Up\nup=Up\n"), "{text}");
+        assert!(text.contains("lb=Tab,WheelUp,WheelDown\n"), "{text}");
+        assert!(text.contains("\nmouse_deadzone=0.24\n"), "{text}");
+        // Every setting has its comment line right above it.
+        let lines: Vec<&str> = text.lines().collect();
+        for (i, line) in lines.iter().enumerate().filter(|(_, l)| !l.starts_with('#')) {
+            assert!(lines[i - 1].starts_with("# "), "{line}");
+            assert!(!lines[i - 1].contains('='), "{}", lines[i - 1]);
+        }
+        let (back, warnings) = Controls::parse(&text);
+        assert_eq!((back, warnings.len()), (Controls::default(), 0));
+        // Written over again (the launcher), the comments stay and nothing doubles.
+        let again = Controls::default().write_into(&text);
+        assert_eq!(again, text);
     }
 
     #[test]

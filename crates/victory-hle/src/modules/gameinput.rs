@@ -109,45 +109,177 @@ fn controls() -> &'static Controls {
     &CONTROLS
 }
 
-/// Exponentially smoothed mouse-delta to right-stick velocity converter.
-///
-/// The poll loop runs at 125 Hz (8 ms) while 3D gameplay may render at low
-/// framerates (~5 FPS). A 45 ms half-life keeps flicks alive long enough for
-/// the next rendered frame to sample them while settling cleanly to zero.
+/// Mouse moves to the right stick. Each move is owed to the title as stick
+/// time (`pending`, in stick seconds) and paid off at a rate that halves
+/// what is owed every [`MouseLook::HALF_LIFE_SECS`], at most a full push at
+/// a time: a flick faster than the stick can turn keeps the stick at its
+/// end until it is paid, instead of being cut off there. The title turns the
+/// camera by the stick over time, so the turn follows how far the mouse
+/// went, not the frame rate nor how often this runs (the poll's 8 ms, or
+/// later when it is late).
 #[cfg(any(windows, test))]
 #[derive(Default)]
 struct MouseLook {
-    vx: f32,
-    vy: f32,
+    pending: [f32; 2],
+    /// The push given at the last step, held by the title since.
+    out: [f32; 2],
 }
 
 #[cfg(any(windows, test))]
 impl MouseLook {
     const BASE_SENS: f32 = 0.022;
     const HALF_LIFE_SECS: f32 = 0.045;
+    /// Below this push with the mouse at rest, what is owed is let go.
     const DEADZONE: f32 = 0.015;
 
     fn reset(&mut self) {
-        self.vx = 0.0;
-        self.vy = 0.0;
+        *self = MouseLook::default();
     }
 
+    /// `dx`, `dy`: the mouse's move since the last step, `dt` ago. The
+    /// stick's push, up positive (before [`lift`]).
     fn step(&mut self, dx: i32, dy: i32, dt: Duration, sens: f32, invert_y: bool) -> (f32, f32) {
-        let dt_secs = dt.as_secs_f32().clamp(0.001, 0.25);
-        let decay = 0.5_f32.powf(dt_secs / Self::HALF_LIFE_SECS);
+        let dt = dt.as_secs_f32().clamp(0.001, 0.25);
+        let rate = std::f32::consts::LN_2 / Self::HALF_LIFE_SECS;
         let scale = Self::BASE_SENS * sens;
         let y_sign = if invert_y { 1.0 } else { -1.0 };
-        self.vx = (self.vx * decay + dx as f32 * scale).clamp(-1.0, 1.0);
-        self.vy = (self.vy * decay + dy as f32 * scale * y_sign).clamp(-1.0, 1.0);
-        // Only snap tiny residual decay to zero at rest so low-sensitivity
-        // 1-pixel movements are never dropped.
-        if dx == 0 && self.vx.abs() < Self::DEADZONE {
-            self.vx = 0.0;
+        let moved = [dx as f32 * scale, dy as f32 * scale * y_sign];
+        for axis in 0..2 {
+            // What the title had since the last step is paid, never past
+            // zero.
+            let owed = self.pending[axis];
+            let paid = self.out[axis] * dt;
+            self.pending[axis] = if (owed - paid) * owed > 0.0 { owed - paid } else { 0.0 };
+            self.pending[axis] += moved[axis] / rate;
+            let mut push = (self.pending[axis] * rate).clamp(-1.0, 1.0);
+            // At rest a small remainder goes, so that the stick settles; a
+            // slow move of one count is never dropped.
+            if moved[axis] == 0.0 && push.abs() < Self::DEADZONE {
+                self.pending[axis] = 0.0;
+                push = 0.0;
+            }
+            self.out[axis] = push;
         }
-        if dy == 0 && self.vy.abs() < Self::DEADZONE {
-            self.vy = 0.0;
+        (self.out[0], self.out[1])
+    }
+}
+
+/// A push of the stick lifted past the title's dead zone: none stays none,
+/// the least push becomes `deadzone`, a full one stays full; along the
+/// push's own direction.
+#[cfg(any(windows, test))]
+fn lift(x: f32, y: f32, deadzone: f32) -> (f32, f32) {
+    let len = x.hypot(y);
+    if len <= 0.0 || deadzone <= 0.0 {
+        return (x, y);
+    }
+    let gain = (deadzone + (1.0 - deadzone) * len.min(1.0)) / len;
+    (x * gain, y * gain)
+}
+
+/// The mouse wheel's notches as short presses of the keys
+/// [`controls::WHEEL_UP`] and [`controls::WHEEL_DOWN`]: each notch held
+/// [`WheelPulses::ON`], then [`WheelPulses::GAP`] released, one after the
+/// other (at most [`WheelPulses::MOST`] waiting), so that the title sees
+/// every notch as a press of its own even at a low frame rate.
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct WheelPulses {
+    /// Notches waiting, in order: `true` up.
+    queued: VecDeque<bool>,
+    /// Wheel movement short of a notch (high resolution wheels).
+    part: i32,
+    /// The notch held now, and until when.
+    held: Option<(bool, Instant)>,
+    /// No press before this.
+    gap_until: Option<Instant>,
+}
+
+#[cfg(any(windows, test))]
+impl WheelPulses {
+    const ON: Duration = Duration::from_millis(70);
+    const GAP: Duration = Duration::from_millis(40);
+    const MOST: usize = 16;
+    /// A notch in the system's units.
+    const NOTCH: i32 = 120;
+
+    fn reset(&mut self) {
+        self.queued.clear();
+        self.part = 0;
+        self.held = None;
+        self.gap_until = None;
+    }
+
+    /// The wheel moved `delta` (120 a notch, up positive).
+    fn add(&mut self, delta: i32) {
+        if delta == 0 {
+            return;
         }
-        (self.vx, self.vy)
+        // Turned the other way: what was short of a notch goes.
+        if self.part != 0 && (self.part > 0) != (delta > 0) {
+            self.part = 0;
+        }
+        self.part += delta;
+        while self.part.abs() >= Self::NOTCH {
+            let up = self.part > 0;
+            self.part -= if up { Self::NOTCH } else { -Self::NOTCH };
+            if self.queued.len() < Self::MOST {
+                self.queued.push_back(up);
+            }
+        }
+    }
+
+    /// Whether the wheel's up and down keys are held at `now`.
+    fn step(&mut self, now: Instant) -> [bool; 2] {
+        if let Some((up, until)) = self.held {
+            if now < until {
+                return [up, !up];
+            }
+            self.held = None;
+            self.gap_until = Some(until + Self::GAP);
+        }
+        if self.gap_until.is_some_and(|t| now < t) {
+            return [false; 2];
+        }
+        match self.queued.pop_front() {
+            Some(up) => {
+                self.held = Some((up, now + Self::ON));
+                [up, !up]
+            }
+            None => [false; 2],
+        }
+    }
+}
+
+/// Keys held when the title's window comes back in front (or the
+/// overlay's menu lets the input go) count only once they are let go and
+/// pressed again: the Tab of an Alt+Tab back, or the Esc that closed the
+/// menu, presses nothing in the title, and no key stays held across.
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct KeyGate {
+    open: bool,
+    /// Held when it opened, and not let go since.
+    stale: Vec<u8>,
+}
+
+#[cfg(any(windows, test))]
+impl KeyGate {
+    /// The keys `held` that count; `open`: the title's window is in front
+    /// and has the input.
+    fn pass(&mut self, open: bool, mut held: Vec<u8>) -> Vec<u8> {
+        if !open {
+            self.open = false;
+            self.stale.clear();
+            return Vec::new();
+        }
+        if !self.open {
+            self.open = true;
+            self.stale.clone_from(&held);
+        }
+        self.stale.retain(|vk| held.contains(vk));
+        held.retain(|vk| !self.stale.contains(vk));
+        held
     }
 }
 
@@ -209,6 +341,8 @@ struct GrabInput {
     menu: bool,
     /// `mouse_look` of controls.txt.
     mouse_look: bool,
+    /// F2 was pressed (an odd number of times) since the last poll.
+    toggle: bool,
     /// [`controls::MOUSE_BUTTONS`] held, wherever.
     down: [bool; MOUSE_BUTTONS],
 }
@@ -226,10 +360,11 @@ enum Grab {
 
 /// Mouse look's hold on the cursor, without the host: a left, right or
 /// middle click in the title's client area takes it (that click presses
-/// nothing); Esc or a key bound to Menu, the overlay's menu, another window
-/// in front or the stand-in pad going out of use let it go. With
-/// `mouse_look=0` it is never taken and the buttons count from presses in
-/// the client area.
+/// nothing), and so does F2; F2 again, Esc or a key bound to Menu, the
+/// overlay's menu, another window in front or the stand-in pad going out of
+/// use let it go. With `mouse_look=0` a click does not take it (F2 still
+/// does) and, while it is not taken, the buttons count from presses in the
+/// client area.
 #[cfg(any(windows, test))]
 #[derive(Default)]
 struct MouseGrab {
@@ -252,17 +387,15 @@ impl MouseGrab {
             return (self.release(why), [false; MOUSE_BUTTONS]);
         }
         let mut grab = Grab::Kept;
-        if !i.mouse_look {
-            grab = self.release("mouse look off");
-        } else if self.locked && i.menu {
+        if self.locked && (i.menu || i.toggle) {
             // Esc always frees the cursor, so nobody is ever trapped.
-            grab = self.release("menu key");
+            grab = self.release(if i.toggle { "F2" } else { "menu key" });
             self.buttons.reset();
-        } else if !self.locked && clicked && i.in_client && !i.menu {
+        } else if !self.locked && !i.menu && (i.toggle || (i.mouse_look && clicked && i.in_client)) {
             self.locked = true;
             grab = Grab::Taken;
         }
-        let eligible = if i.mouse_look { self.locked && grab != Grab::Taken } else { i.in_client };
+        let eligible = if self.locked { grab != Grab::Taken } else { !i.mouse_look && i.in_client };
         (grab, self.buttons.update(i.down, eligible))
     }
 
@@ -272,13 +405,15 @@ impl MouseGrab {
     }
 }
 
-/// What the mouse gives the stand-in pad: mouse look's right stick and the
-/// buttons that count as held ([`MouseButtons`]).
+/// What the mouse gives the stand-in pad: mouse look's right stick, the
+/// buttons that count as held ([`MouseButtons`]) and the wheel's up and
+/// down keys ([`WheelPulses`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct MouseState {
     right_x: f32,
     right_y: f32,
     buttons: [bool; MOUSE_BUTTONS],
+    wheel: [bool; 2],
 }
 
 /// A gamepad reading: triggers 0 to 1, sticks -1 to 1 (up positive).
@@ -334,6 +469,8 @@ fn fallback_for(keys: &[KeyState], mouse: &MouseState, controls: &Controls) -> P
             let left = 0xA0 + (vk - 0x10) * 2;
             keys.iter().any(|k| k.virtual_key == left || k.virtual_key == left + 1)
         }
+        controls::WHEEL_UP => mouse.wheel[0],
+        controls::WHEEL_DOWN => mouse.wheel[1],
         _ => match controls::MOUSE_BUTTONS.iter().position(|&m| m == vk) {
             Some(button) => mouse.buttons[button],
             None => keys.iter().any(|k| k.virtual_key == vk),
@@ -1486,8 +1623,14 @@ mod host {
         anchor: (i32, i32),
         /// The client area the cursor is kept in (screen coordinates).
         clipped: Option<(i32, i32, i32, i32)>,
+        /// When `clipped` was last set: set again now and then, as the
+        /// system lets a clip go on its own at times (a prompt in front).
+        clipped_at: Option<Instant>,
         mouse_last_poll: Option<Instant>,
         mouse_look: MouseLook,
+        wheel: WheelPulses,
+        /// Keys held from before the window came back ([`KeyGate`]).
+        gate: KeyGate,
     }
 
     impl Host {
@@ -1516,13 +1659,15 @@ mod host {
         /// move between two polls cannot leave the window and click
         /// elsewhere; `None` lets it go.
         fn clip(&mut self, client: Option<(i32, i32, i32, i32)>) {
-            if self.clipped == client {
+            let stale = client.is_some() && self.clipped_at.is_none_or(|t| t.elapsed() >= Duration::from_millis(500));
+            if self.clipped == client && !stale {
                 return;
             }
             let rect = client.map(|(left, top, right, bottom)| RECT { left, top, right, bottom });
             // SAFETY: a rectangle of ours, or none to free the cursor.
             unsafe { ClipCursor(rect.as_ref().map_or(std::ptr::null(), |r| r as *const RECT)) };
             self.clipped = client;
+            self.clipped_at = client.map(|_| Instant::now());
         }
 
         /// Shows what [`MouseGrab`] did: the cursor hidden and in the middle,
@@ -1617,16 +1762,21 @@ mod host {
             let mut down = scripted();
             #[cfg(not(feature = "diagnostics"))]
             let mut down = Vec::new();
-            if focused() {
-                // Left/right modifier keys only, as devices report them; no
-                // mouse buttons (below 0x08).
-                let held: Vec<u8> = (0x08..=0xFE_u8)
-                    .filter(|vk| !(0x10..=0x12).contains(vk) && !down.contains(vk))
+            // Left/right modifier keys only, as devices report them; no
+            // mouse buttons (below 0x08). While the overlay's menu has the
+            // input the title gets none anyway; keys held from then on
+            // count again once pressed afresh.
+            let open = focused() && !overlay_captured();
+            let held: Vec<u8> = if open {
+                (0x08..=0xFE_u8)
+                    .filter(|vk| !(0x10..=0x12).contains(vk) && !controls::is_wheel(*vk) && !down.contains(vk))
                     // SAFETY: plain queries.
                     .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
-                    .collect();
-                down.extend(held);
-            }
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            down.extend(self.gate.pass(open, held));
             down.into_iter()
                 .map(|vk| KeyState {
                     // SAFETY: plain query.
@@ -1658,10 +1808,13 @@ mod host {
                 unsafe { GetAsyncKeyState(i32::from(vk)) < 0 }
             };
             let settings = controls();
+            // Taken at every poll, so that nothing from before counts later.
+            let feed = victory_gpu::overlay::input::mouse::take();
             let mut input = GrabInput {
                 active,
                 down: controls::MOUSE_BUTTONS.map(key_down),
                 mouse_look: settings.mouse_look,
+                toggle: feed.toggles % 2 == 1,
                 ..Default::default()
             };
             let title = foreground_window().filter(|&hwnd| crate::modules::lifecycle::title_window(hwnd));
@@ -1683,27 +1836,38 @@ mod host {
                     }
                 },
             }
-            if input.active && input.lost.is_none() && settings.mouse_look {
+            if input.active && input.lost.is_none() {
                 input.menu = key_down(0x1B) || settings.keys[controls::MENU_BINDING].iter().any(|&vk| key_down(vk));
             }
             let (grab, buttons) = self.grab.step(&input);
             self.apply(grab, title);
+            let now = Instant::now();
+            let wheel = if input.active && input.lost.is_none() {
+                self.wheel.add(feed.wheel);
+                self.wheel.step(now)
+            } else {
+                self.wheel.reset();
+                [false; 2]
+            };
             let Some((hwnd, client, pos)) = place.filter(|_| self.mouse_locked) else {
                 self.mouse_look.reset();
                 self.mouse_last_poll = None;
-                return MouseState { buttons, ..Default::default() };
+                return MouseState { buttons, wheel, ..Default::default() };
             };
 
-            let now = Instant::now();
             let dt = self
                 .mouse_last_poll
                 .replace(now)
                 .map_or(POLL, |prev| now.saturating_duration_since(prev));
-            self.clip(Some(client));
             let (c_left, c_top, c_right, c_bottom) = client;
             let cx = c_left + (c_right - c_left) / 2;
             let cy = c_top + (c_bottom - c_top) / 2;
-            let (dx, dy) = if self.just_locked {
+            // The raw mouse counts on while the cursor is held in the middle;
+            // without it the cursor's moves are measured and it is put back.
+            self.clip(Some(if feed.raw && !self.just_locked { (cx, cy, cx + 1, cy + 1) } else { client }));
+            let (dx, dy) = if feed.raw && !self.just_locked {
+                (feed.dx, feed.dy)
+            } else if self.just_locked {
                 self.just_locked = false;
                 match recenter_cursor(cx, cy) {
                     Some(anchor) => self.anchor = anchor,
@@ -1723,10 +1887,11 @@ mod host {
                 }
             };
             if !self.mouse_locked {
-                return MouseState { buttons: [false; MOUSE_BUTTONS], ..Default::default() };
+                return MouseState { buttons: [false; MOUSE_BUTTONS], wheel, ..Default::default() };
             }
-            let (right_x, right_y) = self.mouse_look.step(dx, dy, dt, settings.mouse_sens, settings.invert_y);
-            MouseState { right_x, right_y, buttons }
+            let (x, y) = self.mouse_look.step(dx, dy, dt, settings.mouse_sens, settings.invert_y);
+            let (right_x, right_y) = lift(x, y, settings.mouse_deadzone);
+            MouseState { right_x, right_y, buttons, wheel }
         }
     }
 
@@ -2366,6 +2531,7 @@ mod tests {
             (0x08, B),           // Backspace: back in menus
             (b'R', X),           // R: melee
             (b'E', Y),           // E: interact
+            (b'F', Y),           // F: enter a vehicle
             (0x09, LEFT_SHOULDER),  // Tab: holster
             (b'Q', RIGHT_SHOULDER), // Q: cover
             (0xA0, LEFT_STICK),     // Left Shift: run
@@ -2380,7 +2546,7 @@ mod tests {
             assert_eq!(press(&[vk]), PadState { buttons, ..Default::default() }, "{vk:#x}");
         }
         // Old keys of the stand-in press nothing now.
-        for vk in [b'X', b'Y', b'Z', b'F', b'H', 0xA1, 0xA3] {
+        for vk in [b'X', b'Y', b'Z', b'H', 0xA1, 0xA3, 0x71, 0x72] {
             assert_eq!(press(&[vk]), PadState::default(), "{vk:#x}");
         }
         // Sticks: opposite keys cancel, diagonals stay within the stick.
@@ -2389,7 +2555,7 @@ mod tests {
         let p = press(b"WSI");
         assert_eq!((p.left_y, p.right_y), (0.0, 1.0));
         // Mouse buttons: right aims (LT), left shoots (RT), middle looks behind.
-        let mouse = MouseState { right_x: 0.5, right_y: -0.25, buttons: [true, true, true, false, false] };
+        let mouse = MouseState { right_x: 0.5, right_y: -0.25, buttons: [true, true, true, false, false], ..Default::default() };
         let p = fallback_for(&[key(b'L')], &mouse, &c);
         assert_eq!(
             p,
@@ -2419,13 +2585,16 @@ mod tests {
         assert_eq!(pressed(b"Z", &none).left_trigger, 1.0);
         let back = MouseState { buttons: [false, false, false, true, false], ..Default::default() };
         assert_eq!(pressed(&[], &back).buttons, VIEW);
+        // The forward button is cover (RB) by default.
+        let forward = MouseState { buttons: [false, false, false, false, true], ..Default::default() };
+        assert_eq!(fallback_for(&[], &forward, &c).buttons, RIGHT_SHOULDER);
 
         // The mouse merges into the one pad beside the keyboard.
         let (hub, host) = fake_with(true);
         {
             let mut h = host.lock().unwrap();
             h.keys = vec![key(b'W')];
-            h.mouse = MouseState { right_x: 0.75, right_y: -0.25, buttons: [true, false, true, false, false] };
+            h.mouse = MouseState { right_x: 0.75, right_y: -0.25, buttons: [true, false, true, false, false], ..Default::default() };
         }
         hub.poll();
         let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
@@ -2614,5 +2783,168 @@ mod tests {
         host.lock().unwrap().pads[0] = None;
         hub.poll();
         assert_eq!(host.lock().unwrap().mouse_active_log.last(), Some(&true));
+    }
+
+    /// F2 takes the cursor without a click and gives it back; Esc still
+    /// frees it; the buttons held when F2 takes it press nothing until
+    /// pressed again; with `mouse_look=0` F2 still takes it.
+    #[test]
+    fn f2_takes_and_frees_the_cursor() {
+        const NONE: [bool; 5] = [false; 5];
+        const LEFT: [bool; 5] = [true, false, false, false, false];
+        let at = |down: [bool; 5], toggle: bool| GrabInput {
+            active: true,
+            in_client: false,
+            mouse_look: true,
+            toggle,
+            down,
+            ..Default::default()
+        };
+        let mut g = MouseGrab::default();
+        assert_eq!(g.step(&at(NONE, false)), (Grab::Kept, NONE));
+        // The cursor outside the window: F2 takes it all the same.
+        assert_eq!(g.step(&at(LEFT, true)), (Grab::Taken, NONE));
+        assert_eq!(g.step(&at(LEFT, false)), (Grab::Kept, NONE), "held from before F2");
+        assert_eq!(g.step(&at(NONE, false)), (Grab::Kept, NONE));
+        assert_eq!(g.step(&at(LEFT, false)), (Grab::Kept, LEFT), "a new press shoots");
+        assert_eq!(g.step(&at(LEFT, true)), (Grab::Released("F2"), NONE));
+        assert!(!g.locked);
+        // Esc held: F2 takes nothing.
+        assert_eq!(g.step(&GrabInput { menu: true, ..at(NONE, true) }), (Grab::Kept, NONE));
+        assert_eq!(g.step(&at(NONE, true)), (Grab::Taken, NONE));
+        assert_eq!(g.step(&GrabInput { menu: true, ..at(NONE, false) }), (Grab::Released("menu key"), NONE));
+        // Focus lost wins over F2.
+        assert_eq!(g.step(&at(NONE, true)), (Grab::Taken, NONE));
+        assert_eq!(g.step(&GrabInput { lost: Some("focus lost"), ..at(NONE, true) }), (Grab::Released("focus lost"), NONE));
+        assert_eq!(g.step(&GrabInput { lost: Some("focus lost"), ..at(NONE, true) }), (Grab::Kept, NONE));
+        // The overlay's menu has the input: F2 takes nothing.
+        assert_eq!(g.step(&GrabInput { active: false, ..at(NONE, true) }), (Grab::Kept, NONE));
+        assert!(!g.locked);
+        // `mouse_look=0`: a click takes nothing, F2 does, F2 frees.
+        let mut g = MouseGrab::default();
+        let off = |down, toggle| GrabInput { mouse_look: false, in_client: true, ..at(down, toggle) };
+        g.step(&off(NONE, false));
+        assert_eq!(g.step(&off(LEFT, false)), (Grab::Kept, LEFT));
+        assert_eq!(g.step(&off(NONE, true)), (Grab::Taken, NONE));
+        assert_eq!(g.step(&off(LEFT, false)), (Grab::Kept, LEFT));
+        assert_eq!(g.step(&off(NONE, true)), (Grab::Released("F2"), NONE));
+    }
+
+    /// A flick faster than the stick turns it full for longer instead of
+    /// being cut; the turn (the stick over time) follows how far the mouse
+    /// went whether the poll comes every 8 ms or every 20 ms.
+    #[test]
+    fn mouse_look_turns_by_how_far_the_mouse_went() {
+        let turn = |moves: &[i32], every: Duration, steps: usize| {
+            let mut look = MouseLook::default();
+            let mut total = 0.0f32;
+            let mut most = 0.0f32;
+            for i in 0..steps {
+                let dx = moves.get(i).copied().unwrap_or(0);
+                let (x, _) = look.step(dx, 0, every, 1.0, false);
+                total += x * every.as_secs_f32();
+                most = most.max(x);
+            }
+            (total, most)
+        };
+        // 40 counts over 4 polls of 8 ms, or 2 of 16 ms: the same turn.
+        let (a, _) = turn(&[10, 10, 10, 10], Duration::from_millis(8), 200);
+        let (b, _) = turn(&[20, 20], Duration::from_millis(16), 100);
+        assert!((a - b).abs() / a < 0.08, "{a} {b}");
+        // Twice the counts, twice the turn while the stick is not full.
+        let (c, _) = turn(&[20, 20, 20, 20], Duration::from_millis(8), 200);
+        assert!((c / a - 2.0).abs() < 0.05, "{a} {c}");
+        // A flick of 400 counts in one poll: full for a while, and the turn
+        // is still what the counts are worth (none cut off at the end).
+        let (d, most) = turn(&[400], Duration::from_millis(8), 400);
+        assert_eq!(most, 1.0);
+        let worth = 400.0 * MouseLook::BASE_SENS * MouseLook::HALF_LIFE_SECS / std::f32::consts::LN_2;
+        assert!((d - worth).abs() / worth < 0.08, "{d} {worth}");
+        // And it comes to rest.
+        let mut look = MouseLook::default();
+        look.step(400, 300, POLL, 1.0, false);
+        for _ in 0..200 {
+            look.step(0, 0, POLL, 1.0, false);
+        }
+        assert_eq!(look.step(0, 0, POLL, 1.0, false), (0.0, 0.0));
+    }
+
+    #[test]
+    fn mouse_look_is_lifted_past_the_dead_zone() {
+        assert_eq!(lift(0.0, 0.0, 0.24), (0.0, 0.0));
+        let (x, y) = lift(0.01, 0.0, 0.24);
+        assert!((x - 0.2476).abs() < 1e-3 && y == 0.0, "{x}");
+        let (x, y) = lift(0.0, -1.0, 0.24);
+        assert!((x, (y + 1.0).abs() < 1e-6) == (0.0, true), "{y}");
+        // The direction is kept.
+        let (x, y) = lift(0.3, 0.4, 0.24);
+        assert!((x / y - 0.75).abs() < 1e-5 && (x.hypot(y) - (0.24 + 0.76 * 0.5)).abs() < 1e-5);
+        assert_eq!(lift(0.3, 0.4, 0.0), (0.3, 0.4));
+    }
+
+    #[test]
+    fn wheel_notches_are_presses_of_their_own() {
+        let t0 = Instant::now();
+        let ms = |m: u64| t0 + Duration::from_millis(m);
+        let mut w = WheelPulses::default();
+        assert_eq!(w.step(ms(0)), [false; 2]);
+        // Two notches down, one up: down, gap, down, gap, up.
+        w.add(-240);
+        w.add(120);
+        assert_eq!(w.step(ms(0)), [false, true]);
+        assert_eq!(w.step(ms(69)), [false, true]);
+        assert_eq!(w.step(ms(70)), [false; 2]);
+        assert_eq!(w.step(ms(109)), [false; 2]);
+        assert_eq!(w.step(ms(110)), [false, true]);
+        assert_eq!(w.step(ms(180)), [false; 2]);
+        assert_eq!(w.step(ms(220)), [true, false]);
+        assert_eq!(w.step(ms(290)), [false; 2]);
+        assert_eq!(w.step(ms(1000)), [false; 2]);
+        // A high resolution wheel: parts add up to a notch; turning back
+        // drops the part.
+        w.add(60);
+        assert_eq!(w.step(ms(2000)), [false; 2]);
+        w.add(60);
+        assert_eq!(w.step(ms(2001)), [true, false]);
+        w.add(100);
+        w.add(-100);
+        assert_eq!(w.step(ms(3000)), [false; 2]);
+        // At most 16 wait.
+        w.add(120 * 40);
+        let mut presses = 0;
+        let mut was = false;
+        for m in (4000..12000).step_by(5) {
+            let up = w.step(ms(m))[0];
+            presses += usize::from(up && !was);
+            was = up;
+        }
+        assert_eq!(presses, WheelPulses::MOST);
+        // A notch presses the keys bound to the wheel: LB by default.
+        let c = Controls::default();
+        let mouse = MouseState { wheel: [true, false], ..Default::default() };
+        assert_eq!(fallback_for(&[], &mouse, &c).buttons, LEFT_SHOULDER);
+        let mouse = MouseState { wheel: [false, true], ..Default::default() };
+        assert_eq!(fallback_for(&[], &mouse, &c).buttons, LEFT_SHOULDER);
+        let (mine, _) = Controls::parse("lb=Tab\nup=WheelUp\ndown=WheelDown\n");
+        assert_eq!(fallback_for(&[], &MouseState { wheel: [true, false], ..Default::default() }, &mine).buttons, UP);
+        assert_eq!(fallback_for(&[], &MouseState { wheel: [false, true], ..Default::default() }, &mine).buttons, DOWN);
+    }
+
+    /// Alt+Tab back with Tab still down, or Esc closing the overlay's menu:
+    /// those keys press nothing until let go; keys pressed after count.
+    #[test]
+    fn keys_held_across_focus_count_once_pressed_again() {
+        let mut g = KeyGate::default();
+        assert_eq!(g.pass(true, vec![b'W']), Vec::<u8>::new(), "held at the start");
+        assert_eq!(g.pass(true, vec![]), Vec::<u8>::new());
+        assert_eq!(g.pass(true, vec![b'W']), vec![b'W']);
+        // Another window in front: nothing held.
+        assert_eq!(g.pass(false, vec![b'W', 0x09]), Vec::<u8>::new());
+        // Back with Alt+Tab: Tab (LB) and the W held all along press nothing.
+        assert_eq!(g.pass(true, vec![b'W', 0x09, 0xA4]), Vec::<u8>::new());
+        assert_eq!(g.pass(true, vec![b'W', 0x09, b'D']), vec![b'D']);
+        assert_eq!(g.pass(true, vec![b'W', b'D']), vec![b'D']);
+        assert_eq!(g.pass(true, vec![b'D']), vec![b'D']);
+        assert_eq!(g.pass(true, vec![b'D', 0x09, b'W']), vec![b'D', 0x09, b'W']);
     }
 }

@@ -133,7 +133,7 @@
 #               log's "blocks of textures under half full" line every 5 s says how much of those
 #               blocks nothing holds and how much was emptied; "video memory by what made it" says
 #               where the rest of the card's memory goes.
-# -Log        also write the log to %LOCALAPPDATA%\revictory\logs\play-<time>.log
+# -Log        also write the log to %LOCALAPPDATA%\vicity\logs\play-<time>.log
 #               (outside the repository, as logs hold game data)
 # -StreamLog    also write the streaming log (every DirectStorage request with its times, and each
 #               second what the title's page-mapping calls cost) to the same folder, stream-<time>.log
@@ -229,7 +229,8 @@ $settings = @{
     VICTORY_FRAME_INTERVAL_MS = '33.333'
 }
 # The cap the menu was set to last (F1; -More @{VICTORY_FRAME_INTERVAL_MS=...} wins over it).
-$saved = Join-Path $env:LOCALAPPDATA 'revictory\overlay.txt'
+$userRoot = & (Join-Path $PSScriptRoot 'user-root.ps1') -Victory $Victory -Build $Build
+$saved = Join-Path $userRoot 'overlay.txt'
 if (Test-Path $saved) {
     $cap = Select-String -Path $saved -Pattern '^\s*frame_interval_ms\s*=\s*([0-9.]+)\s*$' | Select-Object -Last 1
     if ($cap) { $settings.VICTORY_FRAME_INTERVAL_MS = $cap.Matches[0].Groups[1].Value }
@@ -311,11 +312,11 @@ if ($GpuOpt) {
 }
 if ($Log) {
     $name = 'play-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + $(if ($Cbv) { '-cbv' } elseif ($Fast) { '-fast' } else { '' }) + $(if ($SoftPages) { '-softpages' } else { '' }) + $(if ($HwRt -or $HwRtFull) { '-hwrt' } else { '' }) + '.log'
-    $settings.VICTORY_LOG_FILE = Join-Path $env:LOCALAPPDATA "revictory\logs\$name"
+    $settings.VICTORY_LOG_FILE = Join-Path $userRoot "logs\$name"
     Write-Host "Log: $($settings.VICTORY_LOG_FILE)"
 }
 if ($StreamLog) {
-    $dir = Join-Path $env:LOCALAPPDATA 'revictory\logs'
+    $dir = Join-Path $userRoot 'logs'
     New-Item -ItemType Directory -Force $dir | Out-Null
     $settings.VICTORY_DSTORAGE_LOG = Join-Path $dir ('stream-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '.log')
     Write-Host "Streaming log: $($settings.VICTORY_DSTORAGE_LOG)"
@@ -339,7 +340,7 @@ if ($DryRun) {
     exit 0
 }
 # (Other settings left over in this window go; where your files are stays.)
-$paths = 'VICTORY_CONFIG', 'VICTORY_GAME_DIR', 'VICTORY_CACHE_DIR', 'VICTORY_DATA_DIR', 'VICTORY_FIDELITYFX_DIR'
+$paths = 'VICTORY_HOME', 'VICTORY_CONFIG', 'VICTORY_GAME_DIR', 'VICTORY_CACHE_DIR', 'VICTORY_DATA_DIR', 'VICTORY_FIDELITYFX_DIR'
 $inherited = @(Get-ChildItem Env:VICTORY_* | Where-Object { $_.Name -notin $paths })
 foreach ($entry in $inherited) { Remove-Item "Env:$($entry.Name)" }
 foreach ($k in $settings.Keys) { Set-Item "Env:$k" $settings[$k] }

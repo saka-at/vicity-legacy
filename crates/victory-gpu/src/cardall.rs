@@ -14,7 +14,7 @@
 //!
 //! - the unit is on the kept list, "the CPU reads it" ([`Kind::Kept`]): title
 //!   addresses, seeded from a file of earlier runs (`card-reads.txt` in the
-//!   title's folder of ours, `%LOCALAPPDATA%\revictory\data\<title id>`;
+//!   title's folder of ours, `%LOCALAPPDATA%\vicity\data\<title id>`;
 //!   `VICTORY_CARD_READS_FILE=<path>` another, `0` none) and added to as
 //!   reads are found;
 //! - another host copy lies over it ([`crate::shadow::others_over`]): that

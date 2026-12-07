@@ -3,10 +3,8 @@
 //! waterfront picture, quiet cards, one sunset accent (coral to orange) for
 //! what is chosen and what starts, and short motion (the tab underline
 //! slides, the page fades in, hovers fade, switches slide). A dock along
-//! the bottom holds the status on the left and Start on the right.
-//! Its first tab, Play, is what most starts need: the preset with its note,
-//! what will run, the checks before a start and the last run; Picture,
-//! Controls, PS5 Pad, Game & Tools and Advanced hold the rest.
+//! the bottom holds status and Play. Basic has everyday picture settings.
+//! Advanced opens the runtime, input, preparation and diagnostics pages.
 
 use std::ffi::c_void;
 use std::path::Path;
@@ -22,7 +20,7 @@ use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::Graphics::GdiPlus::*;
 use windows_sys::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::UI::Controls::{EM_SETCUEBANNER, SetWindowTheme};
+use windows_sys::Win32::UI::Controls::{CB_SETCUEBANNER, EM_SETCUEBANNER, SetWindowTheme};
 use windows_sys::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_NOCHANGEDIR, OPENFILENAMEW,
 };
@@ -55,7 +53,7 @@ pub(super) const DONE: u32 = WM_APP + 1;
 /// Start as the Start button does (`victory launcher --start`).
 const START_NOW: u32 = WM_APP + 2;
 const MOUSE_LEAVE: u32 = 0x2a3;
-/// The checks looked at again every few seconds while the Play tab shows.
+/// The checks looked at again every few seconds while the current settings select.
 const CHECKS_TIMER: usize = 1;
 // The fields typed into (native controls over our drawing).
 const EXE: i32 = 100;
@@ -118,6 +116,7 @@ const ANIM_TIMER: usize = 2;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Tab {
+    Basic,
     Play,
     Picture,
     Controls,
@@ -128,7 +127,7 @@ enum Tab {
 }
 
 impl Tab {
-    const ALL: [Tab; 6] = [Tab::Play, Tab::Picture, Tab::Controls, Tab::PlayStation, Tab::Tools, Tab::Advanced];
+    const ALL: [Tab; 7] = [Tab::Basic, Tab::Advanced, Tab::Play, Tab::Picture, Tab::Controls, Tab::PlayStation, Tab::Tools];
 
     fn prev(self) -> Tab {
         let i = Self::ALL.iter().position(|&t| t == self).unwrap_or(0);
@@ -150,6 +149,13 @@ enum Scope {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum What {
     // Top bar & window controls
+    TabBasic,
+    BasicOutput,
+    BasicFsr,
+    BasicRt,
+    RtQuality,
+    Rate,
+    OpenData,
     TabPlay,
     TabPicture,
     TabControls,
@@ -158,7 +164,7 @@ enum What {
     TabAdvanced,
     Minimize,
     Close,
-    // Play tab
+    // Checks tab
     Preset,
     /// A line of what will run (opens the tab it is chosen on).
     Sum(u8),
@@ -230,9 +236,9 @@ enum Kind {
     Bind,
     /// A field typed into, with its label (none: the heading above names it).
     Field,
-    /// The Play tab's preset selector.
+    /// The Checks tab's preset selector.
     Preset,
-    /// A line of the Play tab's summary.
+    /// A line of the Checks tab's summary.
     Summary,
 }
 
@@ -404,17 +410,29 @@ const fn bind_row(i: usize) -> Widget {
     Widget { what: What::Bind(i as u8), scope: Scope::Tab(Tab::Controls), kind: Kind::Bind, label: CONTROL_ROWS[i].action, help, at: [x, y, 336, 32] }
 }
 
-const WIDGETS: [Widget; 100] = [
-    // --- Global top bar ---
-    Widget { what: What::TabPlay, scope: Scope::Global, kind: Kind::Tab, label: "Play", help: "The preset, what will run, the checks before a start and the last run.", at: [214, 12, 84, 28] },
-    Widget { what: What::TabPicture, scope: Scope::Global, kind: Kind::Tab, label: "Picture", help: "Upscaling, frame generation, frame cap, ray tracing and display.", at: [300, 12, 100, 28] },
-    Widget { what: What::TabControls, scope: Scope::Global, kind: Kind::Tab, label: "Controls", help: "Keyboard and mouse: which keys press which button of the game's pad, mouse look and its speed.", at: [402, 12, 108, 28] },
-    Widget { what: What::TabPlayStation, scope: Scope::Global, kind: Kind::Tab, label: "PS5 Pad", help: "A DualSense or DualShock 4: what each button does, and the PS5 build's adaptive triggers, light bar and haptics.", at: [512, 12, 96, 28] },
-    Widget { what: What::TabTools, scope: Scope::Global, kind: Kind::Tab, label: "Game & Tools", help: "Where the game is, what is done before each start, shaders and pipelines, folders.", at: [610, 12, 128, 28] },
-    Widget { what: What::TabAdvanced, scope: Scope::Global, kind: Kind::Tab, label: "Advanced", help: "Renderer switches, the runtime build, the test setup, extra settings and saving presets.", at: [740, 12, 108, 28] },
+const fn basic(what: What, kind: Kind, label: &'static str, help: &'static str, x: i32, y: i32) -> Widget {
+    Widget { what, scope: Scope::Tab(Tab::Basic), kind, label, help, at: [x, y, 520, 40] }
+}
+
+const WIDGETS: [Widget; 109] = [
+    Widget { what: What::TabBasic, scope: Scope::Global, kind: Kind::Tab, label: "Basic", help: "Everyday settings", at: [176, 12, 72, 28] },
+    basic(What::Preset, Kind::Preset, "Preset", "Choose a saved setup or your own settings.", 42, 106),
+    basic(What::BasicOutput, Kind::Step, "Output resolution", "Choosing a size enables FSR on the Series X profile.", 42, 224),
+    basic(What::BasicFsr, Kind::Step, "Upscaling", "Performance draws fewer pixels. Native keeps the most detail.", 42, 304),
+    basic(What::Rate, Kind::Step, "Frame rate", "Frame generation adds a picture between game frames.", 42, 384),
+    basic(What::Stats, Kind::Step, "Stats overlay", "Show performance information while playing.", 42, 464),
+    basic(What::BasicRt, Kind::Step, "Ray tracing", "Use your graphics card for ray-traced lighting.", 590, 224),
+    basic(What::RtQuality, Kind::Step, "Lighting quality", "Lower ray-traced lighting quality to improve performance.", 590, 304),
+    basic(What::Field(ADAPTER), Kind::Field, "Graphics card", "Choose a graphics card, or leave blank to pick automatically.", 590, 384),
+    Widget { what: What::TabPlay, scope: Scope::Global, kind: Kind::Tab, label: "Checks", help: "The preset, what will run, the checks before a start and the last run.", at: [366, 12, 84, 28] },
+    Widget { what: What::TabPicture, scope: Scope::Global, kind: Kind::Tab, label: "Picture", help: "Upscaling, frame generation, frame cap, ray tracing and display.", at: [452, 12, 100, 28] },
+    Widget { what: What::TabControls, scope: Scope::Global, kind: Kind::Tab, label: "Controls", help: "Keyboard and mouse: which keys press which button of the game's pad, mouse look and its speed.", at: [554, 12, 108, 28] },
+    Widget { what: What::TabPlayStation, scope: Scope::Global, kind: Kind::Tab, label: "PS5 Pad", help: "A DualSense or DualShock 4: what each button does, and the PS5 build's adaptive triggers, light bar and haptics.", at: [664, 12, 96, 28] },
+    Widget { what: What::TabTools, scope: Scope::Global, kind: Kind::Tab, label: "Game & Tools", help: "Where the game is, what is done before each start, shaders and pipelines, folders.", at: [762, 12, 128, 28] },
+    Widget { what: What::TabAdvanced, scope: Scope::Global, kind: Kind::Tab, label: "Advanced", help: "Renderer switches, the runtime build, the test setup, extra settings and saving presets.", at: [250, 12, 108, 28] },
     Widget { what: What::Minimize, scope: Scope::Global, kind: Kind::WinBtn, label: "\u{2014}", help: "Minimize launcher.", at: [1068, 12, 34, 28] },
     Widget { what: What::Close, scope: Scope::Global, kind: Kind::WinBtn, label: "\u{2715}", help: "Save settings and close launcher.", at: [1106, 12, 34, 28] },
-    // --- Play tab ---
+    // --- Checks tab ---
     Widget { what: What::Preset, scope: Scope::Tab(Tab::Play), kind: Kind::Preset, label: "Preset", help: "A test setup from the presets folder, or your own settings. Click (or Space, Left and Right) to go through them; right-click goes back. Changes made on the other tabs apply to this start only; the preset's file stays as it is.", at: [42, 96, 640, 44] },
     summary(0, "BUILD", "The runtime build that runs the game and prepares its shaders. Click to choose another (Advanced)."),
     summary(1, "RAY TRACING", "Off, the game's own on the processor, or the card's hardware ray tracing. Click to change it (Picture)."),
@@ -490,7 +508,8 @@ const WIDGETS: [Widget; 100] = [
     button(What::WarmAll, Scope::Tab(Tab::Tools), "Warm all", [478, 336, 204, 36], "Compiles everything ever recorded. Long the first time; goes on where it was stopped."),
     button(What::ToolsLogs, Scope::Tab(Tab::Tools), "Open logs", [42, 422, 204, 36], "Opens the folder where run logs and launcher output are kept."),
     button(What::OpenRec, Scope::Tab(Tab::Tools), "Open recordings", [260, 422, 204, 36], "Opens the folder input recordings go to."),
-    button(What::OpenPresets, Scope::Tab(Tab::Tools), "Open presets", [478, 422, 204, 36], "Opens the presets folder (%LOCALAPPDATA%\\revictory\\presets): one key=value text file a preset."),
+    button(What::OpenPresets, Scope::Tab(Tab::Tools), "Open presets", [478, 422, 204, 36], "Opens the presets folder (%LOCALAPPDATA%\\vicity\\presets): one key=value text file a preset."),
+    button(What::OpenData, Scope::Tab(Tab::Tools), "Open data folder", [42, 474, 204, 36], "Opens the launcher data folder."),
     // --- Advanced tab ---
     adv_row(What::Fast, Kind::Switch, "Fast renderer", 96, "The renderer settings measured to save time. Recommended."),
     adv_row(What::Stream, Kind::Switch, "Larger streaming limits", 136, "The game's streaming limits raised from the console's. Recommended."),
@@ -504,15 +523,14 @@ const WIDGETS: [Widget; 100] = [
     Widget { what: What::Field(EXTRA), scope: Scope::Tab(Tab::Advanced), kind: Kind::Field, label: "", help: "Any other settings, one NAME=value a line (or ; between them), over everything else. Only VICTORY_ names are used.", at: [42, 458, 520, 86] },
     adv_right(What::Field(VICTORY), Kind::Field, "Runs the game", 96, "Which victory*.exe runs the game, its shader translation and its pipeline warm-up: this launcher, one found next to it or the game (newest first), or a path typed or pasted."),
     adv_right(What::Field(BLAS), Kind::Field, "Geometry budget (MB)", 200, "With hardware ray tracing: the memory for its geometry (VICTORY_HW_RT_BLAS_MB). Empty: the runtime's own (about 1460 MB)."),
-    adv_right(What::Field(ADAPTER), Kind::Field, "Rendering adapter", 240, "Part of the graphics card's name (or its index) the game renders on (VICTORY_D3D12_ADAPTER), e.g. RX 9070. Empty: the layer's own pick, the high-performance card."),
-    adv_right(What::DisplayCheck, Kind::Switch, "Display check before start", 280, "Refuses to start where the rendering card does not own the desktop's main screen (a run like that froze this PC once). Leave it on."),
+    adv_right(What::DisplayCheck, Kind::Switch, "Display check before start", 240, "Refuses to start where the rendering card does not own the desktop's main screen (a run like that froze this PC once). Leave it on."),
     adv_right(What::Field(COORD), Kind::Field, "Coordination folder", 360, "The measurement scripts' folder (D:\\victory-runs): no start while build-ok is there; a batch is told to stop (stop) and its run waited for; user-playing is held while the game runs. Empty: none of it."),
-    adv_right(What::Field(REC_DIR), Kind::Field, "Recordings folder", 400, "Where Record inputs writes drive-<time>.txt. Empty: %LOCALAPPDATA%\\revictory\\rec."),
+    adv_right(What::Field(REC_DIR), Kind::Field, "Recordings folder", 400, "Where Record inputs writes drive-<time>.txt. Empty: %LOCALAPPDATA%\\vicity\\rec."),
     Widget { what: What::Field(PRESET_NAME), scope: Scope::Tab(Tab::Advanced), kind: Kind::Field, label: "Name", help: "The name of a new preset of what is chosen now (with the note of the preset chosen, if one is).", at: [590, 480, 380, 36] },
     button(What::SavePreset, Scope::Tab(Tab::Advanced), "Save", [982, 480, 128, 36], "Saves what is chosen now as a preset in the presets folder and chooses it."),
     // --- Global bottom bar ---
-    Widget { what: What::StatusArea, scope: Scope::Global, kind: Kind::BottomLink, label: "System status", help: "Click to open the Play tab (or locate the game executable).", at: [28, 572, 850, 64] },
-    button(What::Play, Scope::Global, "Start", [896, 578, 228, 52], "Starts the game with what the Play tab shows. Enter does the same. This window comes back when it ends."),
+    Widget { what: What::StatusArea, scope: Scope::Global, kind: Kind::BottomLink, label: "System status", help: "Click to open the Checks tab (or locate the game executable).", at: [28, 572, 850, 64] },
+    button(What::Play, Scope::Global, "Play", [896, 578, 228, 52], "Starts the game with what the current settings select. Enter does the same. This window comes back when it ends."),
 ];
 
 /// Decoded GDI+ bitmaps kept for the process's life.
@@ -762,6 +780,39 @@ fn focusable(kind: Kind) -> bool {
 fn values(what: What, c: &Choices) -> (Vec<String>, usize) {
     let fixed = |names: &[&str], at: usize| (names.iter().map(|n| (*n).to_owned()).collect(), at);
     match what {
+        What::RtQuality => {
+            use victory_loader::rt_preset::{self, Preset};
+            let settings = extra(&c.extra);
+            let profile = rt_preset::parse(settings.get("VICTORY_RT_PRESET").map(String::as_str));
+            fixed(&["Original", "Balanced", "Performance"], match profile {
+                None => 0, Some(Preset::Balanced) => 1, Some(Preset::Performance) => 2,
+            })
+        }
+        What::BasicOutput => {
+            if c.series_s || c.fsr == 0 { fixed(&["4K (3840 x 2160)", "1440p (2560 x 1440)", "Game default"], 2) }
+            else { fixed(&["4K (3840 x 2160)", "1440p (2560 x 1440)"], c.output) }
+        }
+        What::BasicFsr => {
+            let at = if c.series_s { 0 } else { c.fsr };
+            let mut profiles = vec!["Game default".into()];
+            for label in ["Native", "Quality", "Balanced", "Performance"] {
+                profiles.push(format!("FSR {} {label}", if c.fsr4 { "4.1" } else { "3.1" }));
+            }
+            (profiles, at)
+        }
+        What::BasicRt => if c.rt == 1 { fixed(&["Off", "Hardware on", "Game lighting (CPU)"], 2) }
+            else { fixed(&["Off", "Hardware on"], usize::from(c.rt == 2)) },
+        What::Rate => {
+            let at = match (c.cap.as_str(), c.framegen) {
+                ("33.333", false) => 0,
+                ("33.333", true) if c.fsr != 0 && !c.series_s => 1,
+                ("16.667", false) => 2,
+                _ => 3,
+            };
+            let mut names = vec!["30 fps".into(), "30 in game, 60 shown".into(), "Up to 60 fps".into()];
+            if at == 3 { names.push("Custom (see Picture)".into()); }
+            (names, at)
+        }
         What::Fsr => fixed(&PROFILES.map(|(_, name)| name), c.fsr),
         What::FsrVersion => fixed(&["FSR 4", "FSR 3.1"], usize::from(!c.fsr4)),
         What::FramegenVersion => fixed(&["FSR 4", "FSR 3.1"], usize::from(c.framegen_3)),
@@ -807,6 +858,35 @@ fn values(what: What, c: &Choices) -> (Vec<String>, usize) {
 
 fn choose(what: What, at: usize, c: &mut Choices) {
     match what {
+        What::RtQuality => {
+            let mut switches: Vec<_> = c.extra.split([';', '\n']).map(str::trim).filter(|s| !s.is_empty())
+                .filter(|s| !s.split_once('=').is_some_and(|(key, _)| key.trim().eq_ignore_ascii_case("VICTORY_RT_PRESET")))
+                .collect();
+            match at {
+                1 => switches.push("VICTORY_RT_PRESET=balanced"),
+                2 => switches.push("VICTORY_RT_PRESET=performance"),
+                _ => {}
+            }
+            c.extra = switches.join("; ");
+        }
+        What::BasicOutput if at < OUTPUTS.len() => {
+            c.output = at;
+            c.series_s = false;
+            if c.fsr == 0 { c.fsr = 1; }
+        }
+        What::BasicFsr => {
+            c.fsr = at.min(PROFILES.len() - 1);
+            if c.fsr > 0 { c.series_s = false; }
+        }
+        What::BasicRt => c.rt = if at == 1 { 2 } else { 0 },
+        What::Rate if at < 3 => {
+            c.cap = if at == 2 { "16.667" } else { "33.333" }.into();
+            c.framegen = at == 1;
+            if c.framegen {
+                c.series_s = false;
+                if c.fsr == 0 { c.fsr = 1; }
+            }
+        }
         What::Fsr => c.fsr = at.min(PROFILES.len() - 1),
         What::FsrVersion => c.fsr4 = at == 0,
         What::FramegenVersion => c.framegen_3 = at == 1,
@@ -901,7 +981,7 @@ fn file_name(p: &Path) -> String {
     p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string())
 }
 
-/// The lines of the Play tab's "what will run", in the order of its
+/// The lines of the Checks tab's "what will run", in the order of its
 /// [`What::Sum`] rows.
 fn summary_lines(s: &State) -> [String; 7] {
     let c = &s.choices;
@@ -951,7 +1031,7 @@ fn summary_lines(s: &State) -> [String; 7] {
     };
     let mut test = Vec::new();
     if c.record {
-        let dir = if c.rec_dir.trim().is_empty() { "%LOCALAPPDATA%\\revictory\\rec".to_owned() } else { c.rec_dir.trim().to_owned() };
+        let dir = if c.rec_dir.trim().is_empty() { "%LOCALAPPDATA%\\vicity\\rec".to_owned() } else { c.rec_dir.trim().to_owned() };
         test.push(format!("inputs recorded to {dir}"));
     }
     if !c.coordination_dir.trim().is_empty() {
@@ -1293,6 +1373,7 @@ const LINE: DRAW_TEXT_FORMAT = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS;
 
 fn tab_of(what: What) -> Option<Tab> {
     match what {
+        What::TabBasic => Some(Tab::Basic),
         What::TabPlay => Some(Tab::Play),
         What::TabPicture => Some(Tab::Picture),
         What::TabControls => Some(Tab::Controls),
@@ -1325,7 +1406,7 @@ fn draw_top_bar(c: &Canvas, s: &State) {
 
     let hot_k = ease_out(s.hot_k());
     for (n, w) in WIDGETS.iter().enumerate() {
-        if w.scope != Scope::Global || w.at[1] >= TOP_H {
+        if !visible(s.tab, w) || w.scope != Scope::Global || w.at[1] >= TOP_H {
             continue;
         }
         let hot = s.hot == Some(n);
@@ -1468,6 +1549,38 @@ fn draw_arrows(c: &Canvas, at: [i32; 4], argb: u32, boxed: bool) {
     c.chevron(x + w - 16, cy, false, argb);
 }
 
+fn draw_basic(c: &Canvas, s: &State) {
+    heading(c, "PRESET", 42, 70, 520);
+    heading(c, "DISPLAY", 42, 190, 520);
+    heading(c, "GRAPHICS", 590, 190, 520);
+    card(c, [34, 218, 536, 322]);
+    card(c, [582, 218, 536, 244]);
+    for (n, w) in WIDGETS.iter().enumerate().filter(|(_, w)| w.scope == Scope::Tab(Tab::Basic)) {
+        let [x, y, width, h] = w.at;
+        let on = usable(w.what, s);
+        let col = if on { INK } else { DIM };
+        if w.kind == Kind::Field {
+            draw_field(c, s, n);
+        } else {
+            draw_setting_ground(c, w.at, (s.hot == Some(n)).then_some(1.0));
+            let value = if w.kind == Kind::Preset {
+                s.preset().map_or("My own settings", |p| p.name.as_str()).to_owned()
+            } else {
+                let (names, at) = values(w.what, &s.choices);
+                names[at].clone()
+            };
+            c.text(w.label, [x+12, y, 144, h], 14, 600, col, LINE);
+            c.text(&value, [x+160, y, width-222, h], 14, 600, col, LINE | DT_RIGHT);
+            draw_arrows(c, w.at, 0xff000000 | col, true);
+            focus_ring(c, s, n);
+        }
+        c.text(w.help, [x+12, y+h+4, width-24, 24], 13, 400, SUBTEXT, LINE);
+    }
+    if let Some(p) = s.preset() {
+        c.text(&p.note, [590, 100, 520, 76], 14, 400, SUBTEXT, DT_WORDBREAK | DT_END_ELLIPSIS);
+    }
+}
+
 fn draw_play(c: &Canvas, s: &State) {
     let hot_k = ease_out(s.hot_k());
 
@@ -1475,9 +1588,9 @@ fn draw_play(c: &Canvas, s: &State) {
     heading(c, "PRESET", 42, 70, 300);
     let count = s.presets.len();
     let found = match count {
-        0 => "none yet in %LOCALAPPDATA%\\revictory\\presets".to_owned(),
-        1 => "1 in %LOCALAPPDATA%\\revictory\\presets".to_owned(),
-        n => format!("{n} in %LOCALAPPDATA%\\revictory\\presets"),
+        0 => "none yet in %LOCALAPPDATA%\\vicity\\presets".to_owned(),
+        1 => "1 in %LOCALAPPDATA%\\vicity\\presets".to_owned(),
+        n => format!("{n} in %LOCALAPPDATA%\\vicity\\presets"),
     };
     c.text(&found, [300, 70, 382, 22], 11, 400, FAINT, LINE | DT_RIGHT);
     let changes = s.changes();
@@ -1753,7 +1866,7 @@ fn draw_inspector(c: &Canvas, s: &State, active_idx: Option<usize>) {
             meta.push(("CUTSCENES", "Preserved".into(), SUBTEXT));
         }
         What::Record => {
-            let dir = if s.choices.rec_dir.trim().is_empty() { "%LOCALAPPDATA%\\revictory\\rec".to_owned() } else { s.choices.rec_dir.trim().to_owned() };
+            let dir = if s.choices.rec_dir.trim().is_empty() { "%LOCALAPPDATA%\\vicity\\rec".to_owned() } else { s.choices.rec_dir.trim().to_owned() };
             meta.push(("FOLDER", dir, SUBTEXT));
         }
         What::Prepare | What::Field(EXE) | What::Browse | What::Shaders | What::Warm | What::WarmAll | What::ToolsLogs | What::OpenRec | What::OpenPresets => {
@@ -1823,7 +1936,7 @@ fn draw_inspector(c: &Canvas, s: &State, active_idx: Option<usize>) {
 
     let footer_hint = match s.tab {
         Tab::Picture | Tab::Tools => "Click a row to toggle or step; right-click a stepper to step back. Tab and Space work too.  \u{00b7}  Enter starts.",
-        Tab::Play | Tab::Controls | Tab::PlayStation | Tab::Advanced => "",
+        Tab::Basic | Tab::Play | Tab::Controls | Tab::PlayStation | Tab::Advanced => "",
     };
     c.text(footer_hint, [x, BOTTOM_Y - 52, w, 34], 11, 400, FAINT, DT_WORDBREAK);
 }
@@ -1843,6 +1956,7 @@ fn edit_rect(id: i32) -> [i32; 4] {
         EXTRA => [x + 10, y + 8, wide - 20, h - 16],
         // (A combo box is as tall as its list when open.)
         VICTORY => [x, y, wide, 340],
+        ADAPTER => [x, y, wide, 130],
         _ => [x + 12, y + (h - 18) / 2, wide - 24, 18],
     }
 }
@@ -1872,9 +1986,9 @@ fn cue(id: i32) -> &'static str {
         EXE => "game_scarlett_master.exe",
         EXTRA => "VICTORY_NAME=value (one a line)",
         BLAS => "empty: the runtime's own",
-        ADAPTER => "empty: the layer's pick (e.g. RX 9070)",
+        ADAPTER => "Automatic",
         COORD => "empty: none (e.g. D:\\victory-runs)",
-        REC_DIR => "empty: %LOCALAPPDATA%\\revictory\\rec",
+        REC_DIR => "empty: %LOCALAPPDATA%\\vicity\\rec",
         PRESET_NAME => "e.g. walk-hw-60",
         _ => "",
     }
@@ -1899,7 +2013,7 @@ fn draw_field(c: &Canvas, s: &State, n: usize) {
     let (shown, col) = if text.is_empty() { (cue(id).to_owned(), FAINT) } else { (text, INK) };
     if id == EXTRA {
         c.text(&shown, [ex + 2, ey, ew, eh], 13, 400, col, DT_WORDBREAK | DT_EDITCONTROL);
-    } else if id == VICTORY {
+    } else if matches!(id, VICTORY | ADAPTER) {
         c.text(&shown, [frame[0] + 10, frame[1], frame[2] - 42, frame[3]], 13, 400, col, LINE);
         let (ax, ay) = ((frame[0] + frame[2] - 18) as f32, (frame[1] + frame[3] / 2) as f32);
         c.polyline(&[(ax - 4.0, ay - 2.0), (ax, ay + 2.0), (ax + 4.0, ay - 2.0)], 1.5, 0xff00_0000 | SUBTEXT);
@@ -1968,7 +2082,7 @@ fn draw_settings_stage(c: &Canvas, s: &State) {
             heading(c, "TEST SETUP", 590, 334, 520);
             heading(c, "SAVE AS PRESET", 590, 454, 520);
         }
-        Tab::Play | Tab::Controls | Tab::PlayStation => return,
+        Tab::Basic | Tab::Play | Tab::Controls | Tab::PlayStation => return,
     }
     for at in cards(s.tab) {
         card(c, at);
@@ -2300,7 +2414,7 @@ fn draw_controls_stage(c: &Canvas, s: &State) {
         c.text(&s.controls_note, [58, 428, 1050, 32], 12, 600, GOOD, LINE);
     }
     c.text(
-        "Kept in %LOCALAPPDATA%\\revictory\\controls.txt (lines of your own stay)  \u{00b7}  The game reads it when it starts",
+        "Kept in %LOCALAPPDATA%\\vicity\\controls.txt (lines of your own stay)  \u{00b7}  The game reads it when it starts",
         [30, 516, 1092, 24],
         11,
         400,
@@ -2657,7 +2771,7 @@ fn draw_bottom_bar(c: &Canvas, s: &State) {
                     ("Logs off", FAINT)
                 },
             ];
-            for (label, col) in badges {
+            for (label, col) in badges.into_iter().filter(|_| s.tab != Tab::Basic) {
                 let bw = c.text_width(label, 11, 600) + 20;
                 let chip = [cx, row1_y + 1, bw, 20];
                 c.round_argb(chip, 10, 0x1a00_0000 | col);
@@ -2714,13 +2828,13 @@ fn draw_bottom_bar(c: &Canvas, s: &State) {
             c.gradient_h_argb(w.at, 12, 0xff00_0000 | ACCENT, 0xff00_0000 | ORANGE);
             c.gradient_h_argb(w.at, 12, fade(0xff00_0000 | ACCENT_HOT, k), fade(0xff00_0000 | ORANGE_HOT, k));
             c.stroke_round_argb(w.at, 12, 1.0, 0x40ffffff);
-            let label_w = c.text_width("Start", 18, 700);
+            let label_w = c.text_width("Play", 18, 700);
             let total = 14 + 10 + label_w;
             let left = w.at[0] + (w.at[2] - total) / 2;
             let ty = w.at[1] as f32 + w.at[3] as f32 * 0.5;
             let tx = left as f32;
             c.polygon_argb(&[(tx, ty - 7.5), (tx + 13.0, ty), (tx, ty + 7.5)], 0xff00_0000 | INK_DARK);
-            c.text("Start", [left + 24, w.at[1], label_w + 4, w.at[3]], 18, 700, INK_DARK, LINE);
+            c.text("Play", [left + 24, w.at[1], label_w + 4, w.at[3]], 18, 700, INK_DARK, LINE);
         } else {
             c.round_argb(w.at, 12, 0x12ffffff);
             c.stroke_round_argb(w.at, 12, 1.0, HAIRLINE_ARGB);
@@ -2789,6 +2903,7 @@ fn draw(c: &Canvas, s: &State) {
     }
 
     match s.tab {
+        Tab::Basic => draw_basic(c, s),
         Tab::Play => draw_play(c, s),
         Tab::Picture | Tab::Tools | Tab::Advanced => draw_settings_stage(c, s),
         Tab::Controls => draw_controls_stage(c, s),
@@ -2926,7 +3041,7 @@ pub(super) fn cache_updated(window: HWND, health: CacheHealth) {
     again(window);
 }
 
-/// Why the start did not happen (shown on the Play tab).
+/// Why the start did not happen (shown on the Checks tab).
 pub(super) fn refused(window: HWND, r: Refusal) {
     with(|s| s.refusal = Some(r));
     again(window);
@@ -3127,9 +3242,14 @@ fn browse(window: HWND) {
 }
 
 /// The visible widget at `(x, y)` (96-DPI logical coordinates) for `tab`.
+fn visible(tab: Tab, w: &Widget) -> bool {
+    (w.scope == Scope::Global || w.scope == Scope::Tab(tab))
+        && !(tab == Tab::Basic && w.kind == Kind::Tab && !matches!(w.what, What::TabBasic | What::TabAdvanced))
+}
+
 fn under(tab: Tab, x: i32, y: i32) -> Option<usize> {
     WIDGETS.iter().position(|w| {
-        (w.scope == Scope::Global || w.scope == Scope::Tab(tab))
+        visible(tab, w)
             && (w.at[0]..w.at[0] + w.at[2]).contains(&x)
             && (w.at[1]..w.at[1] + w.at[3]).contains(&y)
     })
@@ -3220,7 +3340,10 @@ fn pressed(window: HWND, n: usize, x: i32, back: bool) {
                 let len = all.len().max(1);
                 choose(w.what, if back { (at + len - 1) % len } else { (at + 1) % len }, &mut s.choices);
             });
-            if w.what == What::RayTracing {
+            if w.what == What::RtQuality {
+                if let Some(extra) = with(|s| field_text(EXTRA, s)) { set_text(window, EXTRA, &extra); }
+            }
+            if matches!(w.what, What::RayTracing | What::BasicRt | What::Rate | What::BasicOutput | What::BasicFsr) {
                 refresh_cache(window);
             }
         }
@@ -3469,6 +3592,10 @@ fn act(window: HWND, what: What) {
             if let Result::Ok(home) = home() {
                 open_folder(&home.join("logs"));
             }
+            return;
+        }
+        What::OpenData => {
+            if let Result::Ok(dir) = home() { open_folder(&dir); }
             return;
         }
         What::OpenRec => {
@@ -3751,12 +3878,12 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
             0
         }
         WM_KEYDOWN if w == usize::from(VK_ESCAPE) => {
-            let on_play = with(|s| s.tab == Tab::Play).unwrap_or(true);
+            let on_play = with(|s| s.tab == Tab::Basic).unwrap_or(true);
             if on_play {
                 // SAFETY: a message to our window.
                 unsafe { PostMessageW(window, WM_CLOSE, 0, 0) };
             } else {
-                switch_tab(window, Tab::Play);
+                switch_tab(window, Tab::Basic);
             }
             0
         }
@@ -3810,7 +3937,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                 CANCELLED_CODE => status(window, "Cancelled."),
                 REFUSED_CODE => {
                     switch_tab(window, Tab::Play);
-                    status(window, "Not started: the Play tab says why.");
+                    status(window, "Open Checks for the reason.");
                 }
                 u32::MAX => status(window, "Not started."),
                 _ => status(window, &format!("Ended with {code:#010X}. Check logs: launcher-output.txt and the newest play log.")),
@@ -3850,7 +3977,7 @@ fn edits(window: HWND) {
     for id in FIELDS {
         let [x, y, w, h] = edit_rect(id);
         let (class, style) = match id {
-            VICTORY => ("COMBOBOX", WS_CHILD | WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWN as u32 | CBS_AUTOHSCROLL as u32),
+            VICTORY | ADAPTER => ("COMBOBOX", WS_CHILD | WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWN as u32 | CBS_AUTOHSCROLL as u32),
             EXTRA => (
                 "EDIT",
                 WS_CHILD | WS_TABSTOP | WS_VSCROLL | ES_MULTILINE as u32 | ES_AUTOVSCROLL as u32 | ES_WANTRETURN as u32,
@@ -3876,10 +4003,19 @@ fn edits(window: HWND) {
             let size = if id == EXE { 14 } else { 13 };
             let font = CreateFontW(-px(size), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, wide("Segoe UI").as_ptr());
             SendMessageW(edit, WM_SETFONT, font as usize, 1);
-            if id == VICTORY {
+            if matches!(id, VICTORY | ADAPTER) {
                 SetWindowTheme(edit, wide("DarkMode_CFD").as_ptr(), null());
+                if id == ADAPTER {
+                    SendMessageW(edit, CB_SETCUEBANNER, 0, wide("Automatic").as_ptr() as LPARAM);
+                    SendMessageW(edit, CB_ADDSTRING, 0, wide("").as_ptr() as LPARAM);
+                    if let Result::Ok(list) = victory_shader::emit::host::adapters::list() {
+                        for card in list.adapters.iter().filter(|a| !a.software) {
+                            SendMessageW(edit, CB_ADDSTRING, 0, wide(&card.name).as_ptr() as LPARAM);
+                        }
+                    }
+                }
                 // The closed box as tall as its frame.
-                let frame = WIDGETS.iter().find(|w| w.what == What::Field(VICTORY)).map_or(36, |w| field_frame(w)[3]);
+                let frame = WIDGETS.iter().find(|w| w.what == What::Field(id)).map_or(36, |w| field_frame(w)[3]);
                 SendMessageW(edit, CB_SETITEMHEIGHT, usize::MAX, px(frame - 8) as LPARAM);
             } else {
                 SendMessageW(edit, EM_SETCUEBANNER, 1, wide(cue(id)).as_ptr() as isize);
@@ -3941,7 +4077,7 @@ pub(super) fn run(open: Open) -> Result<()> {
     }
     let own = kept();
     let ready = if own.exe.is_empty() { "Choose the game's executable to begin." } else { "Ready." };
-    let mut state = State::new(own.clone(), Tab::Play);
+    let mut state = State::new(own.clone(), Tab::Basic);
     state.status = ready.to_owned();
     state.controls = kept_controls();
     state.presets = preset_folder().map(|d| presets::all(&d)).unwrap_or_default();
@@ -3957,7 +4093,7 @@ pub(super) fn run(open: Open) -> Result<()> {
     }
     let first = state.choices.clone();
     *STATE.lock().unwrap_or_else(|e| e.into_inner()) = Some(state);
-    let class = wide("ReVIctoryLauncher");
+    let class = wide("VicityLauncher");
     // SAFETY: a window class and frameless launcher window; messages are handled on this thread.
     unsafe {
         let instance = GetModuleHandleW(null());
@@ -3989,7 +4125,7 @@ pub(super) fn run(open: Open) -> Result<()> {
         DwmSetWindowAttribute(window, 33, (&raw const corner_round).cast(), 4);
         DwmSetWindowAttribute(window, 34, (&raw const border).cast(), 4);
         edits(window);
-        sync_edits(window, Tab::Play);
+        sync_edits(window, Tab::Basic);
         find_builds(window);
         show(window, first);
         refresh_cache(window);
@@ -4037,7 +4173,7 @@ mod tests {
             let visible: Vec<(usize, &Widget)> = WIDGETS
                 .iter()
                 .enumerate()
-                .filter(|(_, w)| w.scope == Scope::Global || w.scope == Scope::Tab(tab))
+                .filter(|(_, w)| visible(tab, w))
                 .collect();
             for (pos, &(n, a)) in visible.iter().enumerate() {
                 let [x, y, w, h] = a.at;
@@ -4062,7 +4198,7 @@ mod tests {
             let [x, y, wide, h] = edit_rect(id);
             let [fx, fy, fw, fh] = w.at;
             assert!(x >= fx && x + wide <= fx + fw, "{id}");
-            if id != VICTORY {
+            if !matches!(id, VICTORY | ADAPTER) {
                 assert!(y >= fy && y + h <= fy + fh, "{id}");
             }
         }
@@ -4207,6 +4343,35 @@ mod tests {
     }
 
     #[test]
+    fn basic_hides_expert_tabs_and_sets_the_three_frame_modes() {
+        let tabs: Vec<_> = WIDGETS.iter().filter(|w| w.kind == Kind::Tab && visible(Tab::Basic, w)).map(|w| w.what).collect();
+        assert_eq!(tabs, [What::TabBasic, What::TabAdvanced]);
+        let mut c = Choices { series_s: true, cap: "20.000".into(), ..Choices::default() };
+        assert_eq!(values(What::Rate, &c).1, 3);
+        choose(What::BasicOutput, 1, &mut c);
+        assert_eq!(c.settings(false)["VICTORY_OUTPUT"], "2560x1440");
+        for at in 0..PROFILES.len() {
+            choose(What::BasicFsr, at, &mut c);
+            assert_eq!(values(What::BasicFsr, &c).1, at);
+        }
+        c.rt = 1;
+        assert_eq!(values(What::BasicRt, &c).1, 2);
+        choose(What::BasicRt, 1, &mut c);
+        assert_eq!(c.settings(false)["VICTORY_HW_RT"], "1");
+        c.extra = "VICTORY_A=1; victory_rt_preset=balanced; VICTORY_B=2".into();
+        assert_eq!(values(What::RtQuality, &c).1, 1);
+        choose(What::RtQuality, 2, &mut c);
+        assert_eq!(c.settings(false)["VICTORY_RT_PRESET"], "performance");
+        choose(What::RtQuality, 0, &mut c);
+        assert_eq!(c.extra, "VICTORY_A=1; VICTORY_B=2");
+        for at in [0, 1, 2] {
+            choose(What::Rate, at, &mut c);
+            assert_eq!(values(What::Rate, &c).1, at);
+            assert_eq!(c.settings(false)["VICTORY_FSR_FRAMEGEN"], if at == 1 { "1" } else { "0" });
+        }
+    }
+
+    #[test]
     fn values_are_gone_through() {
         let mut c = Choices::default();
         for what in [
@@ -4344,6 +4509,12 @@ mod tests {
     fn fits(c: &Canvas) {
         let dpi = DPI.load(Ordering::Relaxed);
         for w in &WIDGETS {
+            if w.scope == Scope::Tab(Tab::Basic) {
+                assert!(c.text_width(w.help, 13, 400) <= w.at[2] - 24, "{}", w.help);
+                for name in values(w.what, &Choices::default()).0 {
+                    assert!(c.text_width(&name, 14, 600) <= w.at[2] - 222, "{name}");
+                }
+            }
             let (room, size, weight) = match w.kind {
                 Kind::Tab => (w.at[2] - 10, 13, 700),
                 Kind::Button => (w.at[2] - 10, if w.what == What::Play { 18 } else { 12 }, if w.what == What::Play { 700 } else { 600 }),
@@ -4444,7 +4615,7 @@ mod tests {
         let last = LastRun {
             secs: 412,
             code: 0,
-            log: Some(r"C:\Users\me\AppData\Local\revictory\logs\play-20261205-142233-fast-softpages-hwrt.log".into()),
+            log: Some(r"C:\Users\me\AppData\Local\vicity\logs\play-20261205-142233-fast-softpages-hwrt.log".into()),
             median_fps: Some(57.9),
         };
 
@@ -4453,7 +4624,7 @@ mod tests {
             let at = if dpi == 96 { String::new() } else { format!("-{}", dpi * 100 / 96) };
             for tab in Tab::ALL {
                 let name = format!("{}{at}", format!("{tab:?}").to_ascii_lowercase());
-                render(&state(tab), shot(&name).as_deref());
+                render(&with_preset(tab), shot(&name).as_deref());
             }
             // A preset chosen, then changed here, with a run behind it.
             let mut chosen = with_preset(Tab::Play);
@@ -4462,7 +4633,7 @@ mod tests {
             chosen.choices.framegen = true;
             chosen.choices.fsr = 1;
             chosen.choices.cap = "33.333".into();
-            chosen.hot = WIDGETS.iter().position(|w| w.what == What::Preset);
+            chosen.hot = WIDGETS.iter().position(|w| w.what == What::Preset && w.scope == Scope::Tab(chosen.tab));
             render(&chosen, shot(&format!("play-preset-changed{at}")).as_deref());
         }
         DPI.store(96, Ordering::Relaxed);
@@ -4472,7 +4643,7 @@ mod tests {
         let across = Display::Across { render: "AMD Radeon RX 9070".into(), owner: "NVIDIA GeForce RTX 3060".into() };
         refused.refusal = Some(Refusal { display: true, text: across.why() });
         refused.display = Some(across);
-        refused.status = "Not started: the Play tab says why.".into();
+        refused.status = "Open Checks for the reason.".into();
         render(&refused, shot("play-refused").as_deref());
         // Refused for a build running (no start anyway).
         let mut building = with_preset(Tab::Play);

@@ -15644,6 +15644,9 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
             lpfnWndProc: Some(window_proc),
             hInstance: instance.into(),
             lpszClassName: CLASS,
+            hIcon: LoadIconW(Some(instance.into()), PCWSTR(1 as *const u16)).unwrap_or_default(),
+            hIconSm: HICON(LoadImageW(Some(instance.into()), PCWSTR(1 as *const u16), IMAGE_ICON,
+                GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED).unwrap_or_default().0),
             hCursor: LoadCursorW(None, IDC_ARROW)?,
             ..Default::default()
         };

@@ -194,7 +194,7 @@ fn parse_progress(line: &str, job: Job, step: usize, steps: usize) -> Option<Pro
             Some(Progress {
                 step,
                 steps,
-                title: job.name().to_owned(),
+                title: if cached > 0 && compiled == 0 { "Loading cached pipelines" } else { job.name() }.to_owned(),
                 done,
                 total,
                 detail,
@@ -287,8 +287,7 @@ fn wide(text: &str) -> Vec<u16> {
 
 /// The folder settings and logs are kept in.
 fn home() -> Result<PathBuf> {
-    let local = std::env::var_os("LOCALAPPDATA").context("no LOCALAPPDATA")?;
-    Ok(PathBuf::from(local).join("revictory"))
+    victory_core::config::user_root()
 }
 
 /// The folder this executable is in.
@@ -409,7 +408,7 @@ fn job_env(
     stamp: [u16; 6],
     write: bool,
 ) -> Result<BTreeMap<String, (String, String)>> {
-    const PATHS: [&str; 4] = ["VICTORY_CONFIG", "VICTORY_CACHE_DIR", "VICTORY_DATA_DIR", "VICTORY_FIDELITYFX_DIR"];
+    const PATHS: [&str; 5] = ["VICTORY_HOME", "VICTORY_CONFIG", "VICTORY_CACHE_DIR", "VICTORY_DATA_DIR", "VICTORY_FIDELITYFX_DIR"];
     let mut env = BTreeMap::new();
     for (k, v) in std::env::vars_os() {
         let name = k.to_string_lossy().into_owned();
@@ -967,7 +966,7 @@ fn kept_preset() -> Option<presets::Preset> {
     Some(presets::parse(&text, Path::new(&path)))
 }
 
-/// The presets folder (`%LOCALAPPDATA%\revictory\presets`).
+/// The presets folder (`%LOCALAPPDATA%\vicity\presets`).
 fn preset_folder() -> Result<PathBuf> {
     Ok(presets::folder(&home()?))
 }
@@ -983,7 +982,7 @@ fn with_game(p: &presets::Preset, own: &Choices) -> Choices {
 }
 
 /// The keyboard and mouse controls, in the file the game reads when it
-/// starts (`%LOCALAPPDATA%\revictory\controls.txt`; a script run's
+/// starts (`%LOCALAPPDATA%\vicity\controls.txt`; a script run's
 /// `VICTORY_CONTROLS` is not the launcher's).
 fn kept_controls() -> Controls {
     home().map(|h| choices::read_controls(&h.join("controls.txt"))).unwrap_or_default()
@@ -1106,7 +1105,7 @@ mod tests {
 
     #[test]
     fn logs_and_recordings_are_named_as_the_scripts_name_them() {
-        let home = Path::new(r"C:\Users\x\AppData\Local\revictory");
+        let home = Path::new(r"C:\Users\x\AppData\Local\vicity");
         let stamp = [2026, 12, 5, 2, 28, 1];
         let hw = Choices { rt: 2, record: true, ..Choices::default() };
         assert_eq!(log_path(home, &hw, stamp), home.join(r"logs\play-20261205-022801-fast-softpages-hwrt.log"));
@@ -1117,6 +1116,35 @@ mod tests {
         assert!(preparation(&Choices::default()).is_empty());
         assert_eq!(preparation(&Choices { prepare: 1, ..Choices::default() }), [Job::Warm]);
         assert_eq!(preparation(&Choices { prepare: 2, ..Choices::default() }), [Job::Shaders, Job::Warm]);
+    }
+
+    #[test]
+    fn two_presets_pin_the_child_arguments_and_environment() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("victory.toml"), "fidelityfx_dir = 'fixed'").unwrap();
+        // The base settings give VICTORY_TITLE_PRIORITIES=jobs (with "0"
+        // the two were 0xd4c52f312cb40165 and 0x1ff67f730cb952cb).
+        for (preset, expected) in [
+            ("threads=script\nrt=hardware\nfsr_profile=quality\nfsr_framegen=1\ncap=30\n", 0xd14cafb6294b00d9u64),
+            ("threads=script\nseries_s=1\nstats=detail\nrecord=1\ncap=60\n", 0x651059e0bdfe8837u64),
+        ] {
+            let c = presets::parse(preset, Path::new("fixture.txt")).choices;
+            let c = Choices { victory: r"C:\Builds\victory.exe".into(), ..c };
+            let game = Path::new(r"C:\My Game\game.exe");
+            let args = play_arguments(&c, game);
+            let mut line = vec![quote_arg(&c.victory)];
+            line.extend(args.iter().map(|a| quote_arg(a)));
+            let mut bytes: Vec<u16> = wide(&line.join(" "));
+            let mut env = job_env(Job::Play, &c, game.parent().unwrap(), Path::new(r"C:\Data"),
+                dir.path(), [2026, 12, 7, 1, 2, 3], false).unwrap();
+            env.retain(|k, _| k.starts_with("VICTORY_") && !matches!(k.as_str(),
+                "VICTORY_CONFIG" | "VICTORY_CACHE_DIR" | "VICTORY_DATA_DIR" | "VICTORY_FIDELITYFX_DIR"));
+            bytes.extend(env_block(&env));
+            let bytes: Vec<_> = bytes.into_iter().flat_map(u16::to_le_bytes).collect();
+            // FNV-1a over the two NUL-terminated UTF-16LE buffers.
+            let fingerprint = bytes.iter().fold(0xcbf29ce484222325u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x100000001b3));
+            assert_eq!(fingerprint, expected, "{line:?} {env:#?}");
+        }
     }
 
     /// What `victory launcher --preset <p> --print` shows (nothing is

@@ -258,7 +258,7 @@ target\release\victory.exe run <game dir>\<the title's exe> --execute
 ```
 
 The window caption shows the framerate. Saves, settings and `crashes.log`
-are kept under the data folder (default `%LOCALAPPDATA%\revictory\data`), derived
+are kept under the data folder (default `%LOCALAPPDATA%\vicity\data`), derived
 data under the cache folder.
 
 Set `VICTORY_WINDOW_MAX=1920x1080` before launching to limit the title's
@@ -270,7 +270,7 @@ unset, window sizing is unchanged.
 
 Input: XInput pads, and the keyboard and mouse as one more pad (merged with
 them into the one pad the title sees), by the controls in
-`%LOCALAPPDATA%\revictory\controls.txt`: see Controls in the main README
+`%LOCALAPPDATA%\vicity\controls.txt`: see Controls in the main README
 (W A S D move, the mouse looks after a click in the window, Space / C / R / E
 for A / B / X / Y, arrows for the D-pad, Esc / M for Menu / View).
 

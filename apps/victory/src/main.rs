@@ -39,6 +39,8 @@ struct Cli {
 #[derive(Subcommand)]
 #[allow(clippy::large_enum_variant)]
 enum Command {
+    /// Print the shared folder for settings, caches and title data.
+    DataRoot,
     /// Summarise one PE image: headers, sections, imports, TLS, build id.
     Inspect {
         file: PathBuf,
@@ -279,7 +281,7 @@ enum Command {
     /// a preset chosen; or a preset started at once, or printed.
     #[cfg(windows)]
     Launcher {
-        /// A preset: its name (a file in %LOCALAPPDATA%\revictory\presets,
+        /// A preset: its name (a file in %LOCALAPPDATA%\vicity\presets,
         /// with or without .txt, or the `name=` of one there) or a file's
         /// path.
         #[arg(long)]
@@ -315,11 +317,16 @@ fn parse_jobs(value: &str) -> Result<usize, &'static str> {
 }
 
 fn main() -> Result<()> {
-    victory_core::logging::init("info");
-    // The audio recorder `run` starts for `VICTORY_AUDIO_CAPTURE` (any build).
-    #[cfg(windows)]
-    if victory_hle::modules::audio::capture::child() {
-        return Ok(());
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("data-root")) {
+        // A path query must not create the configured log file before migration.
+        victory_core::logging::init_stderr("warn");
+    } else {
+        victory_core::logging::init("info");
+        // The audio recorder `run` starts for `VICTORY_AUDIO_CAPTURE` (any build).
+        #[cfg(windows)]
+        if victory_hle::modules::audio::capture::child() {
+            return Ok(());
+        }
     }
     // Started without arguments, as from Explorer: the launcher.
     #[cfg(windows)]
@@ -390,6 +397,7 @@ fn main() -> Result<()> {
         #[cfg(all(windows, feature = "diagnostics"))]
         Command::Replay(options) => replay::run(options),
         Command::RpfScan { archive, out, find, all, labels } => rpf_scan::run(&archive, &out, &find, all, labels),
+        Command::DataRoot => { println!("{}", victory_core::config::user_root()?.display()); Ok(()) }
         Command::Config => show_config(),
         Command::GateReport {
             log,
