@@ -6317,6 +6317,60 @@ mod late_tests {
         assert_eq!(ranges.as_ptr(), storage);
     }
 
+    /// `compact_ranges` and the incremental `join_ranges` give what the
+    /// allocating union they replaced gave, on random half-open ranges with
+    /// empty, reversed, touching, nested and repeated ones, and ranges at
+    /// the top of the address space.
+    #[test]
+    fn compacting_write_ranges_matches_the_allocating_union() {
+        fn old_join(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = (usize, usize)>) {
+            ranges.extend(more.into_iter().filter(|r| r.0 < r.1));
+            ranges.sort_unstable();
+            let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+            for &(from, to) in ranges.iter() {
+                match out.last_mut() {
+                    Some(last) if from <= last.1 => last.1 = last.1.max(to),
+                    _ => out.push((from, to)),
+                }
+            }
+            *ranges = out;
+        }
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = |bound: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % bound as u64) as usize
+        };
+        for round in 0..20_000 {
+            let span = [8, 64, 4096, usize::MAX][round % 4];
+            let mut random = |count: usize| -> Vec<(usize, usize)> {
+                (0..count)
+                    .map(|_| {
+                        let from = if span == usize::MAX { usize::MAX - next(64) } else { next(span) };
+                        let to = match next(4) {
+                            0 => from,
+                            1 => from.saturating_sub(next(8)),
+                            _ => from.saturating_add(next(span.min(64)) + 1),
+                        };
+                        (from, to)
+                    })
+                    .collect()
+            };
+            let written = random(round % 23);
+            let more = random(round % 7);
+            let mut expected = Vec::new();
+            old_join(&mut expected, written.clone());
+            let mut compacted = written;
+            super::compact_ranges(&mut compacted);
+            assert_eq!(compacted, expected, "round {round}");
+            assert!(compacted.windows(2).all(|w| w[0].1 < w[1].0), "round {round}: sorted, apart");
+            old_join(&mut expected, more.clone());
+            super::join_ranges(&mut compacted, more);
+            assert_eq!(compacted, expected, "round {round}");
+        }
+    }
+
     /// Ranges are found by what they hold, not by where they start, and a
     /// range that only touches another's end does not touch it.
     #[test]
