@@ -74,10 +74,13 @@ const BOTTOM_H: i32 = HEIGHT - BOTTOM_Y;
 /// The left edge of the right-hand column (checks, inspector).
 const RIGHT_X: i32 = 734;
 
-// The backdrop (an illustrated waterfront at dusk, under a night scrim) and
-// the Vicity app icon (the window's icon; made by scripts/vicity-logo.ps1).
-const BACKGROUND_BYTES: &[u8] = include_bytes!("../../assets/background.jpg");
+// The Vicity app icon (the window's icon; made by scripts/vicity-logo.ps1).
 const LOGO_BYTES: &[u8] = include_bytes!("../../assets/logo.png");
+/// The backdrop picture (shown under a night scrim), read from the data
+/// folder when one is there: a picture whose origin is not ours is not
+/// kept in the repository (docs/asset-policy.md). Without it the ground
+/// is the plain night colour.
+const BACKGROUND_FILE: &str = "launcher-background.jpg";
 
 // Vicity's palette: violet-black night, quiet greys for text, one sunset
 // accent (coral to orange) for what is chosen and what starts.
@@ -567,7 +570,9 @@ fn decode_bitmap(bytes: &[u8]) -> (usize, u32, u32) {
 
 fn assets() -> &'static Assets {
     ASSETS.get_or_init(|| {
-        let (background, _, _) = decode_bitmap(BACKGROUND_BYTES);
+        // (Tests leave the data folder alone.)
+        let picture = if cfg!(test) { None } else { super::home().ok().and_then(|h| std::fs::read(h.join(BACKGROUND_FILE)).ok()) };
+        let background = picture.filter(|b| !b.is_empty()).map_or(0, |b| decode_bitmap(&b).0);
         let (logo, _, _) = decode_bitmap(LOGO_BYTES);
         Assets { background, logo }
     })
@@ -4542,7 +4547,6 @@ mod tests {
             assert_eq!(GdiplusStartup(&mut token, &startup, null_mut()), Ok);
         }
         let a = assets();
-        assert_ne!(a.background, 0, "embedded background JPEG did not decode");
         assert_ne!(a.logo, 0, "embedded Vicity logo PNG did not decode");
         let (_, logo_w, logo_h) = decode_bitmap(LOGO_BYTES);
         assert!(logo_w >= 256 && logo_w == logo_h, "the app icon is square, 256 or more");
