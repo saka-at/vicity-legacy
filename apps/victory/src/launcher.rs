@@ -1000,13 +1000,29 @@ fn keep_controls(c: &Controls) -> Result<()> {
 /// What was kept; the game next to us where none was chosen or it is gone.
 fn kept() -> Choices {
     let mut c = Choices::read(&read("launcher.txt"), &read("overlay.txt"));
-    let beside = here().join(TITLE);
+    resolve_game(&mut c, &here());
+    c
+}
+
+fn resolve_game(c: &mut Choices, launcher_dir: &Path) {
+    let saved = Path::new(&c.exe);
+    if saved.is_absolute() && saved.is_file() {
+        return;
+    }
+    // A relative selection belongs to the startup directory, even when the child runs elsewhere.
+    if saved.is_relative()
+        && let Ok(path) = std::path::absolute(saved)
+        && path.is_file()
+    {
+        c.exe = path.to_string_lossy().into_owned();
+        return;
+    }
+    let beside = launcher_dir.join(TITLE);
     if beside.is_file() {
         c.exe = beside.to_string_lossy().into_owned();
-    } else if !Path::new(&c.exe).is_file() {
-        c.exe = String::new();
+    } else {
+        c.exe.clear();
     }
-    c
 }
 
 /// Shows the launcher until it is closed.
@@ -1035,6 +1051,49 @@ pub(crate) fn command(preset: Option<String>, start: bool, print: bool) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_game_takes_priority_over_portable_discovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let selected = dir.path().join("chosen.exe");
+        let beside = dir.path().join(TITLE);
+        std::fs::write(&selected, []).unwrap();
+        std::fs::write(&beside, []).unwrap();
+        let mut c = Choices { exe: selected.to_string_lossy().into_owned(), ..Choices::default() };
+        resolve_game(&mut c, dir.path());
+        assert_eq!(Path::new(&c.exe), selected);
+        std::fs::remove_file(selected).unwrap();
+        resolve_game(&mut c, dir.path());
+        assert_eq!(Path::new(&c.exe), beside);
+        std::fs::remove_file(beside).unwrap();
+        resolve_game(&mut c, dir.path());
+        assert!(c.exe.is_empty());
+    }
+
+    #[test]
+    fn saved_game_relative_paths_use_startup_directory() {
+        let startup = std::env::current_dir().unwrap();
+        let launcher = tempfile::tempdir().unwrap();
+        std::fs::write(launcher.path().join(TITLE), []).unwrap();
+
+        // Unique fixtures in the real startup directory avoid changing the process-wide cwd.
+        let bare = tempfile::Builder::new()
+            .suffix(".exe")
+            .tempfile_in(&startup)
+            .unwrap();
+        let subdir = tempfile::tempdir_in(&startup).unwrap();
+        let nested = subdir.path().join(TITLE);
+        std::fs::write(&nested, []).unwrap();
+        for selected in [bare.path(), nested.as_path()] {
+            let relative = selected.strip_prefix(&startup).unwrap();
+            let mut c = Choices {
+                exe: relative.to_string_lossy().into_owned(),
+                ..Choices::default()
+            };
+            resolve_game(&mut c, launcher.path());
+            assert_eq!(Path::new(&c.exe), selected);
+        }
+    }
 
     #[test]
     fn quotes_windows_arguments_and_builds_env_block() {
