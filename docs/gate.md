@@ -14,6 +14,24 @@ victory gate-compare a1.json b1.json a2.json b2.json a3.json b3.json
 victory adapters [--json]                              # the adapters, the one a run would take, the desktop's output
 ```
 
+## Checking a preset against an FPS target
+
+For an existing run, `victory gate-report <victory.log> --skip-s 30 --min-p5-fps 39.5`
+requires the fifth percentile of gameplay-window FPS to reach 39.5 after the
+first 30 seconds of gameplay. Pick the threshold and warm-up period for your
+comparison. The host averages FPS over roughly one second, resets its counters,
+and logs one such interval about every five seconds, rounded to one decimal place.
+Slowdowns between logged intervals can go unseen. This p5 cannot establish a
+frame-level 1% low or guarantee a minimum FPS for every frame. Use the separate
+pacing statistics for individual frame hitches.
+
+The optional threshold adds a FAIL reason when the p5 is below target or the
+measurement window has missing (empty) or invalid FPS data. Existing run-health
+checks still apply. The report shows the requested floor and records it as
+`thresholds.min_p5_fps` in JSON. To compare detail levels, judge logs from the
+same route and build with the same threshold and skip. This offline command
+reads the supplied log and writes JSON only when requested.
+
 ## Why the adapter is checked
 
 A PC with two adapters can go wrong in ways a run's log shows only when
