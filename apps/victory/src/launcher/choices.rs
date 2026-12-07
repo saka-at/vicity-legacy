@@ -633,6 +633,26 @@ mod tests {
         assert_eq!(std::fs::read(path).unwrap(), bytes);
     }
 
+    /// The launcher's own read and write of a file saved with a UTF-8
+    /// signature (Notepad's "UTF-8 with BOM"): the first binding is read,
+    /// edited in place, the signature stays and no second line appears.
+    #[test]
+    fn a_signed_controls_file_is_edited_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("controls.txt");
+        std::fs::write(&path, "\u{feff}a=Mouse5\r\n# mine\r\n").unwrap();
+        let mut c = read_controls(&path);
+        let jump = Controls::index("a").unwrap();
+        assert_eq!(c.names(jump), ["Mouse5"]);
+        c.set_first(jump, b'M');
+        write_controls(&path, &c).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with("\u{feff}a=M"), "{text:?}");
+        let jumps = text.lines().filter(|l| l.trim_start_matches('\u{feff}').starts_with("a=")).count();
+        assert_eq!(jumps, 1, "{text:?}");
+        assert_eq!(read_controls(&path), c);
+    }
+
     #[test]
     fn the_controls_are_kept_with_the_lines_of_others() {
         let dir = tempfile::tempdir().unwrap();
