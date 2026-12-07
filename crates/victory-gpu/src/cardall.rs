@@ -496,6 +496,7 @@ pub(crate) fn trace() -> bool {
 
 /// Whether title memory at `at` is owned now (from what is published, no
 /// lock of the state's).
+#[allow(dead_code, reason = "no caller in this tree yet; kept with the tracing it is named in")]
 pub(crate) fn owns_at(at: u64) -> bool {
     if !ANY.load(Relaxed) {
         return false;
@@ -2554,7 +2555,7 @@ fn fetcher() {
             if state.as_ref().is_some_and(|st| !st.wants.is_empty() || !st.noted.is_empty()) {
                 break state
                     .as_mut()
-                    .map(|st| (st.wants.drain(..).collect(), st.noted.drain(..).collect()))
+                    .map(|st| (std::mem::take(&mut st.wants), std::mem::take(&mut st.noted)))
                     .unwrap_or_default();
             }
             state = WANTED.wait(state).unwrap_or_else(|e| e.into_inner());
@@ -3836,7 +3837,7 @@ mod tests {
         assert!(keyed_meets(lines, 0x13f000, 0x150000));
         assert!(!keyed_meets(lines, 0x140000, 0x150000));
         assert!(!keyed_meets(lines, 0x100000, 0x120000));
-        assert!(keyed.get(&0x6604000).is_none());
+        assert!(!keyed.contains_key(&0x6604000));
     }
 
     /// What a copy owns whole, by the stretches published, and nothing if
@@ -4018,7 +4019,7 @@ mod tests {
     #[test]
     fn stretches_hold_what_was_set_last() {
         let mut runs = Runs::default();
-        let mut truth = vec![0u8; 64];
+        let mut truth = [0u8; 64];
         let mut seed = 0x2545_f491_4f6c_dd1du64;
         for _ in 0..2000 {
             seed ^= seed << 13;

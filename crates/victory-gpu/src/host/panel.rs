@@ -231,7 +231,7 @@ fn held(used: Option<u64>, counted: &[(ui::Held, u64)]) -> Vec<(ui::Held, u64)> 
     if let Some(rest) = used.map(|u| u.saturating_sub(sum)).filter(|&r| r >= 1 << 20) {
         out.push((ui::Held::Unnamed, rest));
     }
-    out.sort_by(|a, b| b.1.cmp(&a.1));
+    out.sort_by_key(|e| std::cmp::Reverse(e.1));
     out
 }
 

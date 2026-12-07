@@ -1152,7 +1152,7 @@ pub(crate) fn frame() {
             .filter(|p| p.0 > 0)
             .collect()
     };
-    picked.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    picked.sort_unstable_by_key(|p| std::cmp::Reverse(p.0));
     picked.truncate(guards());
     let mut guarded = GUARDED.lock().unwrap_or_else(|e| e.into_inner());
     for (from, to) in guarded.drain(..) {

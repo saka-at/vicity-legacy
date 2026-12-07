@@ -1634,7 +1634,7 @@ mod tests {
         assert_eq!(kept.len(), 2);
         assert!(kept.iter().all(|g| !Arc::ptr_eq(g.shadow(), &window)));
         drop(lane);
-        let busy = window.try_early_lock_why().ok().expect("its hold let go");
+        let busy = window.try_early_lock_why().expect("its hold let go");
         assert_eq!(window.try_early_lock_why().err(), Some(EarlyHeld::Busy));
         drop(busy);
         assert_eq!(buffer.try_early_lock_why().err(), Some(EarlyHeld::Held), "held until the flight lands");

@@ -234,7 +234,7 @@ fn kept_class(size: usize) -> Option<usize> {
     let top = (usize::BITS - 1 - size.leading_zeros()) as usize;
     let step = (1usize << top) / 4;
     let quarter = (size - (1 << top)) / step;
-    (size % step == 0).then_some((top - 16) * 4 + quarter)
+    size.is_multiple_of(step).then_some((top - 16) * 4 + quarter)
 }
 
 /// Kept blocks by class (a list of addresses each), their bytes (under

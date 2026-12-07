@@ -2966,7 +2966,7 @@ impl MappedShared {
     fn answer(&self, start: usize, len: usize, frame: u64, frames: u64, changes: impl Fn() -> u64, ask: impl FnOnce() -> u64) -> u64 {
         let now = changes();
         // (While a change is under way, nothing is kept.)
-        let steady = now % 2 == 0;
+        let steady = now.is_multiple_of(2);
         let shard = self.shard(start);
         if steady {
             let found = shard.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|kept| kept.get(&(start, len)).copied());

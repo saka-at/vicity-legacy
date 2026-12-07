@@ -1000,17 +1000,12 @@ fn sweep_per_heap() -> bool {
 /// What the heap buffer pass keeps of a view heap, on the heap
 /// ([`crate::descriptor::host::HostHeap`]), so that a heap made where one was
 /// let go starts afresh (codec-d/cool_fox c64fc9b4).
+#[derive(Default)]
 pub(crate) struct BufferSweep {
     passes: u64,
     ranges: HeapRanges<std::sync::Arc<crate::shadow::Shadow>>,
     // Last refresh frame and covered interval for throttled, unwatched copies.
     unwatched: std::collections::HashMap<u64, (u64, u64, u64)>,
-}
-
-impl Default for BufferSweep {
-    fn default() -> Self {
-        Self { passes: 0, ranges: HeapRanges::default(), unwatched: Default::default() }
-    }
 }
 
 impl<T> HeapRanges<T> {
@@ -2162,10 +2157,8 @@ impl State {
         }
         self.host_targets = Some(now);
         let mut rtvs = Few::<D3D12_CPU_DESCRIPTOR_HANDLE, 8>::default();
-        for entry in views.iter() {
-            if let Some((texture, desc)) = entry {
-                rtvs.push(host.rtv(*texture, desc.as_ref()));
-            }
+        for (texture, desc) in views.iter().flatten() {
+            rtvs.push(host.rtv(*texture, desc.as_ref()));
         }
         let dsv = dsv.map(|(texture, record)| host.dsv(texture, record.depth_desc().as_ref()));
         // SAFETY: an open list; the views were just made.
@@ -5955,7 +5948,7 @@ impl State {
             }
             let k = EVERY.get();
             EVERY.set(k.wrapping_add(1));
-            if k % 64 == 0 {
+            if k.is_multiple_of(64) {
                 host.slot_once_audit(index, handle, words);
             }
         }
@@ -7356,7 +7349,7 @@ impl State {
             // as the entries' are, 1 in 64; and every slot drained looked at
             // after: made from its record if that is still the one read.)
             if audit {
-                if did == SlotOnce::Made && AUDIT_EVERY.get() % 64 == 0 {
+                if did == SlotOnce::Made && AUDIT_EVERY.get().is_multiple_of(64) {
                     host.slot_once_audit(d.index, d.handle, d.words);
                 }
                 AUDIT_EVERY.set(AUDIT_EVERY.get().wrapping_add(u32::from(did == SlotOnce::Made)));
@@ -8267,7 +8260,7 @@ impl<T, const N: usize> std::ops::DerefMut for Few<T, N> {
 
 impl<T: PartialEq, const N: usize> PartialEq for Few<T, N> {
     fn eq(&self, other: &Self) -> bool {
-        &**self == &**other
+        **self == **other
     }
 }
 

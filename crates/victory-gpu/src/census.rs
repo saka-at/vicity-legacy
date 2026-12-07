@@ -760,7 +760,7 @@ pub(crate) fn line(frames: f64, tables: [u64; 3]) -> String {
         NOT_MADE.iter().enumerate().map(|(k, name)| format!("{name} {:.0}", f(n[ENTRY_NOT_MADE + k]))).collect();
     let mut epochs: Vec<(u64, &str)> =
         EPOCH_NAMES.iter().enumerate().map(|(k, name)| (n[EPOCH + k], *name)).filter(|&(c, _)| c > 0).collect();
-    epochs.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    epochs.sort_unstable_by_key(|e| std::cmp::Reverse(e.0));
     let epoch_total: u64 = epochs.iter().map(|e| e.0).sum();
     let epoch_parts: Vec<String> = epochs.iter().take(12).map(|(c, name)| format!("{name} {:.0}", f(*c))).collect();
     let [buffers, loose, scoped] = crate::shadow::copies_counts();
@@ -1053,11 +1053,11 @@ mod tests {
         assert_eq!(EPOCH, BINDS_WIDE + 1);
         assert_eq!(why::PLACED + 1, EPOCH_NAMES.len());
         assert_eq!(TIMED_NAMES.len(), TIMED);
-        assert!(T_INDIRECT < TIMED);
+        const { assert!(T_INDIRECT < TIMED) };
         // Round 26's counts after the epoch's, before the times.
         assert_eq!(CBV_QUICK, EPOCH + EPOCH_NAMES.len());
         assert_eq!(EP_TABLE_MOVED + 1, R27);
-        assert!(T_GROUP_MEMO < TIMED && T_KEPT_ENTRY > T_INDIRECT);
+        const { assert!(T_GROUP_MEMO < TIMED && T_KEPT_ENTRY > T_INDIRECT) };
         // Round 27's after round 26's, before the times.
         assert_eq!(SO_QUICK, R27);
         assert_eq!(SO_MISSED, SO_REFUSED + SO_REFUSED_NAMES.len());
@@ -1071,9 +1071,9 @@ mod tests {
         assert_eq!(UNMADE + UNMADE_NAMES.len(), RC);
         assert_eq!(TM_AUDIT_DIFFERS + 1, TIMES);
         assert_eq!(crate::descriptor::host::Unmade::Stale as usize + 2, UNMADE_NAMES.len());
-        assert!(SO_AUDIT_RACED < SO_AUDIT_UNMADE);
-        assert!(SO_DRAIN_WAIT_TICKS < SO_AUDIT_COMPARED);
-        assert!(T_SLOT_MADE < TIMED && T_SLOT_ONCE > T_GROUP_MEMO);
+        const { assert!(SO_AUDIT_RACED < SO_AUDIT_UNMADE) };
+        const { assert!(SO_DRAIN_WAIT_TICKS < SO_AUDIT_COMPARED) };
+        const { assert!(T_SLOT_MADE < TIMED && T_SLOT_ONCE > T_GROUP_MEMO) };
     }
 
     #[test]

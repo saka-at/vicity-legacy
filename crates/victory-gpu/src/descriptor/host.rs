@@ -2697,7 +2697,7 @@ impl TextureQueue {
     /// What [`TextureQueue::due`] says of `due` (with nothing held: some
     /// ten thousand slots are partially selected in O(N) rather than fully
     /// sorted when `max` is smaller than the backlog).
-    fn in_order([mut again, mut fresh]: Due, max: usize) -> Vec<(u32, u64)> {
+    fn in_order([mut again, fresh]: Due, max: usize) -> Vec<(u32, u64)> {
         if max == 0 {
             return Vec::new();
         }
@@ -8089,7 +8089,7 @@ fn constant_made(
         // raw, with no end on AMD.
         return constant_twinned(buffer, gpu, size, at, twin);
     }
-    if gpu % 256 != 0 {
+    if !gpu.is_multiple_of(256) {
         once!(
             address = format_args!("{address:#x}"),
             "constant buffer not 256-byte aligned on the host"
@@ -10443,7 +10443,7 @@ mod tests {
                 };
                 to(&mut walk);
                 to(&mut index);
-                to(&mut *shards.of(slot));
+                to(&mut shards.of(slot));
             }
             if next(40) == 0 {
                 let back = walk.room(frame);

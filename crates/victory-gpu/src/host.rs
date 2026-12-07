@@ -263,9 +263,7 @@ fn vram_idle_for(video_memory: Option<[u64; 4]>, keep: bool) -> u64 {
         HIGH_MS
     } else if used_pct >= 88 {
         MODERATE_MS
-    } else if used_pct >= 80 {
-        NORMAL_MS
-    } else if !keep {
+    } else if used_pct >= 80 || !keep {
         NORMAL_MS
     } else if used_pct >= 68 {
         LONG_MS
@@ -435,7 +433,7 @@ static MAPPED_BY: Mutex<std::collections::BTreeMap<(&'static str, u32), (u64, u6
 fn mapped_line() -> String {
     let by = MAPPED_BY.lock().unwrap_or_else(|e| e.into_inner());
     let mut all: Vec<_> = by.iter().collect();
-    all.sort_by(|a, b| b.1.1.cmp(&a.1.1));
+    all.sort_by_key(|e| std::cmp::Reverse(e.1.1));
     all.iter()
         .take(8)
         .map(|((file, line), (n, us, most))| {
@@ -4390,10 +4388,7 @@ fn sweep_settle_ms() -> u64 {
 /// [`sweep_settle_ms`] for a setting: 0, or 250 to 600000; 1500 for
 /// anything else.
 fn sweep_settle_for(ms: Option<u64>) -> u64 {
-    match ms {
-        Some(ms @ (0 | 250..=600_000)) => ms,
-        _ => 1500,
-    }
+    ms.filter(|&ms| matches!(ms, 0 | 250..=600_000)).unwrap_or(1500)
 }
 
 /// The settles made for the sweep since the start ([`sweep_settle_ms`]), for
@@ -8639,21 +8634,19 @@ impl Host {
         // (The textures on their way to the card first, for a moment at most.)
         crate::texture::ahead::land();
         let cuts: Vec<usize> = cuts.into_iter().filter(|&c| c > 0 && c < lists.len()).collect();
-        if join && !cuts.is_empty() {
-            if let Some(joints) = joints::take(self, cuts.len(), value) {
-                let mut all = Vec::with_capacity(lists.len() + joints.len());
-                let mut from = 0;
-                for (to, joint) in cuts.iter().zip(joints) {
-                    all.extend_from_slice(&lists[from..*to]);
-                    all.push(Some(joint));
-                    from = *to;
-                }
-                all.extend_from_slice(&lists[from..]);
-                joints::STATS[0].fetch_add(cuts.len() as u64, Ordering::Relaxed);
-                // SAFETY: the caller's; the joints are closed lists of ours.
-                unsafe { self.queue.ExecuteCommandLists(&all) };
-                return;
+        if join && !cuts.is_empty() && let Some(joints) = joints::take(self, cuts.len(), value) {
+            let mut all = Vec::with_capacity(lists.len() + joints.len());
+            let mut from = 0;
+            for (to, joint) in cuts.iter().zip(joints) {
+                all.extend_from_slice(&lists[from..*to]);
+                all.push(Some(joint));
+                from = *to;
             }
+            all.extend_from_slice(&lists[from..]);
+            joints::STATS[0].fetch_add(cuts.len() as u64, Ordering::Relaxed);
+            // SAFETY: the caller's; the joints are closed lists of ours.
+            unsafe { self.queue.ExecuteCommandLists(&all) };
+            return;
         }
         let mut from = 0;
         for to in cuts.into_iter().chain([lists.len()]) {
@@ -15314,9 +15307,7 @@ impl Host {
                     }
                 }
             }
-            let Some((queue, fence, value)) = slot.as_mut() else {
-                return None;
-            };
+            let (queue, fence, value) = slot.as_mut()?;
             // SAFETY: live reserved resource, resident heap, in-bounds tile range.
             unsafe {
                 queue.UpdateTileMappings(
@@ -15644,8 +15635,8 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
             lpfnWndProc: Some(window_proc),
             hInstance: instance.into(),
             lpszClassName: CLASS,
-            hIcon: LoadIconW(Some(instance.into()), PCWSTR(1 as *const u16)).unwrap_or_default(),
-            hIconSm: HICON(LoadImageW(Some(instance.into()), PCWSTR(1 as *const u16), IMAGE_ICON,
+            hIcon: LoadIconW(Some(instance.into()), PCWSTR(std::ptr::without_provenance(1))).unwrap_or_default(),
+            hIconSm: HICON(LoadImageW(Some(instance.into()), PCWSTR(std::ptr::without_provenance(1)), IMAGE_ICON,
                 GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED).unwrap_or_default().0),
             hCursor: LoadCursorW(None, IDC_ARROW)?,
             ..Default::default()

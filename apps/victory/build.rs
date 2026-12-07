@@ -23,4 +23,11 @@ fn main() {
     }).expect("running the Windows SDK resource compiler");
     assert!(status.success(), "compiling Vicity's icon resource");
     println!("cargo:rustc-link-arg-bin=victory={}", out.display());
+    // Unoptimised builds (the tests') need a little more than the default
+    // 1 MB of main-thread stack: with the diagnostics feature the command
+    // line's handling passes it ("thread 'main' has overflowed its stack"
+    // in tests/census.rs). Optimised builds keep the default.
+    if env::var("PROFILE").as_deref() == Ok("debug") && env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        println!("cargo:rustc-link-arg-bin=victory=/STACK:8388608");
+    }
 }

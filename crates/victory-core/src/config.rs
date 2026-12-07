@@ -244,11 +244,9 @@ fn root_at(base: &Path) -> Result<PathBuf> {
         #[cfg(not(windows))]
         let link = std::os::unix::fs::symlink("vicity", &old);
         if let Err(e) = link {
-            if migrated && metadata(&old)?.is_none() {
-                if std::fs::rename(&new, &old).is_ok() {
-                    tracing::warn!("Could not create compatibility link ({e}). Restored {} for this run", old.display());
-                    return Ok(old);
-                }
+            if migrated && metadata(&old)?.is_none() && std::fs::rename(&new, &old).is_ok() {
+                tracing::warn!("Could not create compatibility link ({e}). Restored {} for this run", old.display());
+                return Ok(old);
             }
             tracing::warn!("Could not create compatibility link {} ({e}). Will retry next start", old.display());
         }

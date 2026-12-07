@@ -683,9 +683,7 @@ pub(crate) fn executed(list: usize, name: &str, exec: Exec) {
     }
     {
         let mut names = NAMES.lock().unwrap_or_else(|e| e.into_inner());
-        if !names.contains_key(&exec.pipeline) {
-            names.insert(exec.pipeline, name.to_owned());
-        }
+        names.entry(exec.pipeline).or_insert_with(|| name.to_owned());
     }
     of_list(list, |l| l.execs.push(exec));
 }

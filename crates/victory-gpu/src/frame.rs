@@ -158,8 +158,7 @@ fn rebase(c: &mut Clock, interval: Duration) {
     let old = c.interval.as_nanos();
     if old == 0 {
         c.start = Instant::now();
-    } else {
-        let passed = c.start.elapsed().as_nanos() / old;
+    } else if let Some(passed) = c.start.elapsed().as_nanos().checked_div(old) {
         c.start += Duration::from_nanos((passed * old) as u64);
         c.first += passed as u64;
     }

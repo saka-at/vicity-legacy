@@ -682,14 +682,12 @@ fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
 fn gta_slider(ui: &mut egui::Ui, value: &mut f32, min: f32, max: f32, on_light: bool) -> egui::Response {
     let (rect, mut response) = ui.allocate_exact_size(vec2(114.0, 20.0), Sense::click_and_drag());
     let span = (max - min).max(f32::EPSILON);
-    if response.dragged() || response.clicked() {
-        if let Some(pos) = response.interact_pointer_pos() {
-            let t = ((pos.x - (rect.left() + 6.0)) / (rect.width() - 12.0)).clamp(0.0, 1.0);
-            let next = min + t * span;
-            if (next - *value).abs() > f32::EPSILON {
-                *value = next;
-                response.mark_changed();
-            }
+    if (response.dragged() || response.clicked()) && let Some(pos) = response.interact_pointer_pos() {
+        let t = ((pos.x - (rect.left() + 6.0)) / (rect.width() - 12.0)).clamp(0.0, 1.0);
+        let next = min + t * span;
+        if (next - *value).abs() > f32::EPSILON {
+            *value = next;
+            response.mark_changed();
         }
     }
     if ui.is_rect_visible(rect) {

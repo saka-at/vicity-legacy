@@ -5737,7 +5737,7 @@ mod tests {
                         x ^= x << 17;
                         // (The multiples of 16 stay.)
                         let at = (x as usize % N) & !3 | t;
-                        if at % 16 == 0 {
+                        if at.is_multiple_of(16) {
                             continue;
                         }
                         // Out of the table, then freed; then another there.
@@ -5761,7 +5761,7 @@ mod tests {
                     if state[at].load(SeqCst) != 1 {
                         dead.fetch_add(1, SeqCst);
                     }
-                    stayed += usize::from(at % 16 == 0);
+                    stayed += usize::from(at.is_multiple_of(16));
                     true
                 };
                 if snapshot {

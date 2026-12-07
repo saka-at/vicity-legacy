@@ -323,7 +323,7 @@ pub(crate) fn shared_line() {
         g.2.insert(base);
     }
     let mut groups: Vec<((String, usize), (u64, u64, HashSet<usize>))> = groups.into_iter().collect();
-    groups.sort_unstable_by(|a, b| b.1.1.cmp(&a.1.1));
+    groups.sort_unstable_by_key(|g| std::cmp::Reverse(g.1.1));
     let text: Vec<String> = groups
         .iter()
         .take(16)

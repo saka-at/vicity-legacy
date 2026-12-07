@@ -263,7 +263,7 @@ Others:
   the game and the input played, the source tree's commit, the frame cap
   (`VICTORY_FRAME_INTERVAL_MS` as the gate recorded it, else as the log
   mentions it), the title's own frame rate setting as the log shows it;
-- **settings**: what the gate recorded; also every `VICTORY_NAME=value` the
+- **settings**: what the gate recorded; also every `VICTORY_<NAME>=value` the
   log's own lines mention.
 
 ## An A/B
@@ -296,7 +296,7 @@ the reason (exit code 2), when:
 - the A runs differ among themselves, or the B runs do;
 - A and B differ in more than one thing (the build counts as one, each
   setting as one; the log file's and the input files' paths do not count),
-  or not in what `--intended build` / `--intended VICTORY_X,VICTORY_Y`
+  or not in what `--intended build` / `--intended VICTORY_<A>,VICTORY_<B>`
   names.
 
 `--force` compares anyway, with the reasons as warnings.

@@ -384,6 +384,6 @@ mod tests {
         for _ in 0..SMALL_BATCH {
             drop(Sized::new(100));
         }
-        assert!(counts()[small] >= before + 1);
+        assert!(counts()[small] > before);
     }
 }

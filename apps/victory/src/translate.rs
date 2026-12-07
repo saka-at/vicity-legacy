@@ -439,7 +439,7 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>, list: Option<PathBuf
         let mut total = 0usize;
         for root in &paths {
             for entry in walkdir::WalkDir::new(root).into_iter().filter_map(Result::ok) {
-                if entry.file_type().is_file() && entry.metadata().map_or(false, |m| m.len() <= MAX_FILE) {
+                if entry.file_type().is_file() && entry.metadata().is_ok_and(|m| m.len() <= MAX_FILE) {
                     total += 1;
                 }
             }

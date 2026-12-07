@@ -523,7 +523,7 @@ impl Load {
             return Ok(());
         }
         self.frame = frame;
-        if frame % 2 != 0 {
+        if !frame.is_multiple_of(2) {
             return Ok(());
         }
         if self.flying {

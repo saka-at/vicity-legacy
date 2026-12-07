@@ -1013,7 +1013,7 @@ fn summary_lines(s: &State) -> [String; 7] {
     };
     let (caps, at) = values(What::Cap, c);
     let cap = caps.get(at).cloned().unwrap_or_default();
-    let shown = if fsr_on && c.framegen { format!(" (about twice shown)") } else { String::new() };
+    let shown = if fsr_on && c.framegen { " (about twice shown)".to_string() } else { String::new() };
     let stats = match c.stats {
         1 => "  \u{00b7}  fps counter",
         2 => "  \u{00b7}  detailed stats",
@@ -2713,7 +2713,7 @@ fn draw_bottom_bar(c: &Canvas, s: &State) {
             let heading = if p.steps > 1 { format!("Step {} of {}  \u{00b7}  {}", p.step, p.steps, p.title) } else { p.title.clone() };
             c.text(&heading, [x + 16, row1_y, w - 116, 20], 13, 700, INK, LINE);
             let done = p.total > 0 && p.done >= p.total;
-            let pct_text = if p.total > 0 { format!("{}%", (p.done.min(p.total) * 100) / p.total) } else { "Working".to_owned() };
+            let pct_text = match (p.done.min(p.total) * 100).checked_div(p.total) { Some(pct) => format!("{pct}%"), None => "Working".to_owned() };
             c.text(&pct_text, [x + w - 96, row1_y, 96, 20], 13, 700, if done { GOOD } else { ACCENT_SOFT }, LINE | DT_RIGHT);
 
             let bar = [x, area.at[1] + 28, w, 8];
@@ -3340,8 +3340,8 @@ fn pressed(window: HWND, n: usize, x: i32, back: bool) {
                 let len = all.len().max(1);
                 choose(w.what, if back { (at + len - 1) % len } else { (at + 1) % len }, &mut s.choices);
             });
-            if w.what == What::RtQuality {
-                if let Some(extra) = with(|s| field_text(EXTRA, s)) { set_text(window, EXTRA, &extra); }
+            if w.what == What::RtQuality && let Some(extra) = with(|s| field_text(EXTRA, s)) {
+                set_text(window, EXTRA, &extra);
             }
             if matches!(w.what, What::RayTracing | What::BasicRt | What::Rate | What::BasicOutput | What::BasicFsr) {
                 refresh_cache(window);

@@ -200,7 +200,7 @@ mod tests {
     #[test]
     fn a_cushion_too_big_shrinks() {
         let (at, bytes) = reserve_below_4g(8 << 30).unwrap();
-        assert!(bytes < FOUR_GIB && bytes >= LEAST && at + bytes <= FOUR_GIB, "{at:#x} {bytes:#x}");
+        assert!((LEAST..FOUR_GIB).contains(&bytes) && at + bytes <= FOUR_GIB, "{at:#x} {bytes:#x}");
         // SAFETY: the reservation above.
         assert!(unsafe { VirtualFree(at as *mut c_void, 0, MEM_RELEASE) } != 0);
     }

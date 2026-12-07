@@ -188,7 +188,7 @@ mod tests {
         assert_eq!(find(dir.path(), "walk-hw.txt").unwrap(), p);
         assert_eq!(find(dir.path(), "walk with HARDWARE rt").unwrap(), p);
         assert!(find(dir.path(), "nothing").is_err());
-        assert_eq!(all(dir.path()), [p.clone()]);
+        assert_eq!(all(dir.path()), std::slice::from_ref(&p));
         // A file without `name=` is called by its file name.
         let bare = parse("cap=30\n", Path::new(r"C:\x\quick.txt"));
         assert_eq!((bare.name.as_str(), bare.choices.cap.as_str()), ("quick", "33.333"));

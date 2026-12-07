@@ -1294,7 +1294,7 @@ mod repeats {
             let window = std::mem::take(&mut kind.window);
             let top = if kind.name == "compressed" {
                 let mut files: Vec<(usize, u64)> = kind.files.iter().map(|(&f, &b)| (f, b)).collect();
-                files.sort_by(|a, b| b.1.cmp(&a.1));
+                files.sort_by_key(|e| std::cmp::Reverse(e.1));
                 let list: Vec<String> = files.iter().take(5).map(|&(f, b)| format!("{} {:.1} MB", name(f), mb(b))).collect();
                 format!("; files with the most MB again: {}", list.join(", "))
             } else {

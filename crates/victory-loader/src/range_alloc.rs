@@ -322,8 +322,8 @@ mod tests {
             assert_eq!(std::slice::from_raw_parts(image.add(0x200), want.len()), &want[..]);
             assert_eq!(*image.add(0x100), 0xe9, "slot_ensure begins with the jump to ours");
             // Ours with take and give of our own: the title's runs between them.
-            TAKE.store(take as usize, SeqCst);
-            GIVE.store(give as usize, SeqCst);
+            TAKE.store(take as *const () as usize, SeqCst);
+            GIVE.store(give as *const () as usize, SeqCst);
             assert_eq!(run(10, 20, 30), 60);
             assert_eq!(*SEEN.lock().unwrap(), ["take", "give"]);
             // Patched: it differs now, and nothing more is done.

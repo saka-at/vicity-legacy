@@ -529,7 +529,7 @@ fn give(sections: &[Arc<Section>], unlock: bool) {
         }
     }
     // The youngest kept; of the rest the oldest first.
-    free.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    free.sort_unstable_by_key(|e| std::cmp::Reverse(e.0));
     let mut picked: Vec<(usize, usize)> = free
         .iter()
         .skip(keep_pages())

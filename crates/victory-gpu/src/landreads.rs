@@ -800,7 +800,7 @@ impl Book {
 /// Whether `page` landed in `frame` is one of those sampled, one in `every`.
 fn sampled(page: usize, frame: u64, every: u64) -> bool {
     let h = ((page / PAGE) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32;
-    (h.wrapping_add(frame.wrapping_mul(0x632b_e5ab))) % every == 0
+    h.wrapping_add(frame.wrapping_mul(0x632b_e5ab)).is_multiple_of(every)
 }
 
 static BOOK: Mutex<Option<Book>> = Mutex::new(None);

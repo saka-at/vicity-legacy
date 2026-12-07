@@ -332,7 +332,7 @@ pub fn city_centre_point() -> usize {
 /// ends back at point 0).
 pub fn next_leg(goal: usize, legs: u32, n: usize) -> (usize, u32, bool) {
     let legs = legs + 1;
-    ((goal + 1) % n, legs, legs % n as u32 == 0)
+    ((goal + 1) % n, legs, legs.is_multiple_of(n as u32))
 }
 
 /// The city routes count a car that went less than [`CREEP_M`] in this
@@ -1713,6 +1713,7 @@ pub fn waypoints(route: Route) -> Vec<Point> {
     }
 }
 
+#[allow(clippy::large_enum_variant, reason = "one phase alive per run; boxing would add an allocation to every phase change")]
 enum Phase {
     /// Until the world is in, the player in it, and the count done.
     Wait,

@@ -480,7 +480,7 @@ fn start_rest() {
         let _ = std::thread::Builder::new().name("memory census".into()).spawn(|| {
             let mut last = None;
             let mut default_heap_asked = false;
-            for turn in 0u64.. {
+            for turn in 0u64..=u64::MAX {
                 rest_line(&mut last);
                 if turn % 6 == 0 {
                     crate::memmap::run();

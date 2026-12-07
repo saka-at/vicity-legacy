@@ -426,18 +426,18 @@ mod tests {
             let base = image as usize;
             let run: extern "system" fn(usize, usize, usize, usize, usize) -> usize = std::mem::transmute(image.add(0x100));
             // Other bytes there: refused, nothing written.
-            assert_eq!(apply_with(base, 0x10000, &checks, 0x100, MOVED, ours as usize), Patched::Differs(0x100));
+            assert_eq!(apply_with(base, 0x10000, &checks, 0x100, MOVED, ours as *const () as usize), Patched::Differs(0x100));
             assert_eq!(*image.add(0x100), 0);
             std::ptr::copy_nonoverlapping(body.as_ptr(), image.add(0x100), body.len());
             assert_eq!(run(1, 2, 3, 4, 5), 15);
-            assert_eq!(apply_with(base, 0x10000, &checks, 0x100, MOVED, ours as usize), Patched::Done);
+            assert_eq!(apply_with(base, 0x10000, &checks, 0x100, MOVED, ours as *const () as usize), Patched::Done);
             // The patched bytes: a jump, int3 for the rest of the pushes.
             assert_eq!(*image.add(0x100), 0xe9);
             assert_eq!(std::slice::from_raw_parts(image.add(0x105), 3), &[0xcc, 0xcc, 0xcc]);
             assert_eq!(run(1, 2, 3, 4, 5), 15, "held: the title's code with all its arguments");
             assert_eq!(run(1, 0xdead, 3, 4, 5), 0, "not held: returned at once");
             assert_eq!(run(10, 20, 30, 40, 50), 150);
-            assert_eq!(apply_with(base, 0x10000, &checks, 0x100, MOVED, ours as usize), Patched::Differs(0x100));
+            assert_eq!(apply_with(base, 0x10000, &checks, 0x100, MOVED, ours as *const () as usize), Patched::Differs(0x100));
             VirtualFree(image.cast(), 0, MEM_RELEASE);
         }
         BASE.store(0, Ordering::Release);

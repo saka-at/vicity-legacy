@@ -8896,7 +8896,7 @@ mod safe_reads_tests {
         assert!(pool_keep_of(Some("1")));
         assert!(pool_keep_of(Some(" 1 ")));
         assert!(!pool_keep_of(Some("0")));
-        assert!(POOL_KEEP_DEFAULT, "on by default");
+        const { assert!(POOL_KEEP_DEFAULT, "on by default") };
         assert!(pool_keep_of(None));
         assert_eq!(pool_keep_of(None), POOL_KEEP_DEFAULT);
         assert_eq!(pool_keep_of(Some("yes")), POOL_KEEP_DEFAULT);

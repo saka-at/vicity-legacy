@@ -473,6 +473,7 @@ fn with_book<T>(f: impl FnOnce(&Book) -> T) -> T {
 /// The final range holding byte `at` (where the card is given it), if any:
 /// the pager's chunk an ask lies in (`crate::chunkwin`). No lock outside the
 /// span final ranges ever had, and no vector made.
+#[allow(dead_code, reason = "for `crate::chunkwin`, which is not in this tree")]
 pub(crate) fn chunk_at(at: usize) -> Option<Piece> {
     if armed() == 0 || !touches(at, at.saturating_add(1)) {
         return None;
@@ -482,6 +483,7 @@ pub(crate) fn chunk_at(at: usize) -> Option<Piece> {
 
 /// The final ranges sharing a byte with `[from, to)`, in address order
 /// (`crate::chunkwin`: asks past a chunk's end, and its census of all).
+#[allow(dead_code, reason = "for `crate::chunkwin`, which is not in this tree")]
 pub(crate) fn chunks_in(from: usize, to: usize) -> Vec<Piece> {
     if armed() == 0 || !touches(from, to) {
         return Vec::new();
@@ -492,6 +494,7 @@ pub(crate) fn chunks_in(from: usize, to: usize) -> Vec<Piece> {
 /// The CPU's chunk (a map's virtual chunk, at its window-B address) holding
 /// byte `at`, if any (`crate::chunkwin`'s census). Kept with the audit only:
 /// `None` always with `1`.
+#[allow(dead_code, reason = "for `crate::chunkwin`, which is not in this tree")]
 pub(crate) fn cpu_chunk_at(at: usize) -> Option<Piece> {
     if armed() != AUDIT || !touches(at, at.saturating_add(1)) {
         return None;
@@ -529,6 +532,7 @@ fn keep_ended(met: &[Piece], from: usize, to: usize) {
 /// The newest released range holding byte `at` that the pager took back
 /// under a minute ago (with [`KEEP_ENDED`]), and how long ago in ms
 /// (`crate::chunkwin`'s census: views left over released chunks).
+#[allow(dead_code, reason = "for `crate::chunkwin`, which is not in this tree")]
 pub(crate) fn ended_lately(at: usize) -> Option<(Piece, u64)> {
     if armed() == 0 || !KEEP_ENDED.load(Relaxed) {
         return None;
@@ -1935,7 +1939,7 @@ mod tests {
     #[test]
     fn a_map_lists_its_virtual_chunks_then_its_physical_ones() {
         // Two virtual chunks, one physical: (source, destination, size) each.
-        let mut map = vec![0u8; 16 + 24 * 3];
+        let mut map = [0u8; 16 + 24 * 3];
         map[0] = 2;
         map[1] = 1;
         for (i, (s, d, n)) in [(1u64, 2u64, 3u64), (4, 5, 6), (7, 0x1234_0000, 0x8000)].into_iter().enumerate() {

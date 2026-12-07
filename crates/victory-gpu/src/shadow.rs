@@ -5870,7 +5870,7 @@ pub(crate) fn let_go_unmapped(windows: &[((u64, u64), usize)]) -> Vec<Going> {
     // the table is not taken from the translating threads.
     {
         let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
-        let answers: Vec<Going> = windows.iter().map(|(key, id)| look(&*map, key, *id)).collect();
+        let answers: Vec<Going> = windows.iter().map(|(key, id)| look(&map, key, *id)).collect();
         if !answers.iter().any(|a| matches!(a, Going::Gone(_))) {
             return answers;
         }
@@ -5878,7 +5878,7 @@ pub(crate) fn let_go_unmapped(windows: &[((u64, u64), usize)]) -> Vec<Going> {
     let mut gone: Vec<Arc<Shadow>> = Vec::new();
     let answers = {
         let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
-        let answers: Vec<Going> = windows.iter().map(|(key, id)| look(&*map, key, *id)).collect();
+        let answers: Vec<Going> = windows.iter().map(|(key, id)| look(&map, key, *id)).collect();
         if answers.iter().any(|a| matches!(a, Going::Gone(_))) {
             LOOSE_CHANGED.fetch_add(1, Ordering::SeqCst);
             LOOSE_GONE.fetch_add(1, Ordering::SeqCst);
@@ -10330,8 +10330,8 @@ mod echo_reset_tests {
     }
 
     /// 1. A landing leaves no kernel bit; the journal has a note of the
-    /// pages; the copy is noted as holding the block with that number, and
-    /// the next refresh copies nothing.
+    ///    pages; the copy is noted as holding the block with that number, and
+    ///    the next refresh copies nothing.
     #[test]
     fn a_landing_is_not_taken_again_by_its_copy() {
         let _one = crate::watch::one_test_at_a_time();
@@ -10353,7 +10353,7 @@ mod echo_reset_tests {
     }
 
     /// 2. A byte the title writes between the merge and the reset: the copy
-    /// is not noted, and its next refresh takes the byte.
+    ///    is not noted, and its next refresh takes the byte.
     #[test]
     fn a_title_write_before_the_reset_is_taken() {
         let _one = crate::watch::one_test_at_a_time();
@@ -10377,7 +10377,7 @@ mod echo_reset_tests {
     }
 
     /// 3. A byte the title writes after the reset: the next refresh takes
-    /// its 4 KiB alone.
+    ///    its 4 KiB alone.
     #[test]
     fn a_title_write_after_the_reset_is_taken() {
         let _one = crate::watch::one_test_at_a_time();
@@ -10394,7 +10394,7 @@ mod echo_reset_tests {
     }
 
     /// 4. Memory the kernel does not watch, and a view: the reset is
-    /// refused, and the copy is not noted, as before.
+    ///    refused, and the copy is not noted, as before.
     #[test]
     fn memory_not_watched_refuses_the_reset() {
         use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile};
@@ -10421,7 +10421,7 @@ mod echo_reset_tests {
     }
 
     /// 5. Another copy of the same memory takes the landed pages at its
-    /// next refresh.
+    ///    next refresh.
     #[test]
     fn another_copy_takes_what_was_landed() {
         let _one = crate::watch::one_test_at_a_time();
@@ -10435,7 +10435,7 @@ mod echo_reset_tests {
     }
 
     /// 6. A piece that begins and ends inside a 4 KiB page: those two pages
-    /// keep their kernel bit.
+    ///    keep their kernel bit.
     #[test]
     fn pages_partly_in_the_piece_keep_their_bit() {
         let _one = crate::watch::one_test_at_a_time();
@@ -10478,8 +10478,8 @@ mod echo_reset_tests {
     }
 
     /// 7. Landings on several threads, a writer of the title's in the same
-    /// pages (other dwords) and refreshes of another copy, all at once:
-    /// nothing is lost, for either copy.
+    ///    pages (other dwords) and refreshes of another copy, all at once:
+    ///    nothing is lost, for either copy.
     #[test]
     fn landings_writes_and_refreshes_at_once_lose_nothing() {
         let _one = crate::watch::one_test_at_a_time();
