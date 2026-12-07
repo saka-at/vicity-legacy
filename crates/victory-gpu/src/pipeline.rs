@@ -969,7 +969,7 @@ mod tests {
     #[test]
     fn an_unknown_kind_still_hands_off_the_prefix() {
         let ps = [4u8; 5];
-        let mut stream = vec![0u8; 40];
+        let mut stream = [0u8; 40];
         for (at, v) in [(0, 2), (8, ps.as_ptr() as u64), (16, ps.len() as u64), (24, 100)] {
             stream[at..at + 8].copy_from_slice(&v.to_le_bytes());
         }
