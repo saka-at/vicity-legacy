@@ -653,6 +653,29 @@ mod tests {
         assert_eq!(read_controls(&path), c);
     }
 
+    /// Another program holds the file open and lets nobody read it (share
+    /// mode write only, or nothing): the edit is refused and the file is
+    /// left as it was. With write sharing the write alone would succeed, so
+    /// a failed read taken as an empty file would have cut the file down to
+    /// our lines.
+    #[cfg(windows)]
+    #[test]
+    fn editing_controls_refuses_a_file_another_program_will_not_let_us_read() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_WRITE: u32 = 2;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("controls.txt");
+        let text = "# mine\nsomething_else=1\na=Space\n";
+        std::fs::write(&path, text).unwrap();
+        for share in [FILE_SHARE_WRITE, 0] {
+            let holder = std::fs::OpenOptions::new().read(true).share_mode(share).open(&path).unwrap();
+            assert!(std::fs::read_to_string(&path).is_err(), "share {share}: reading is refused");
+            assert!(write_controls(&path, &Controls::default()).is_err(), "share {share}");
+            drop(holder);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text, "share {share}");
+        }
+    }
+
     #[test]
     fn the_controls_are_kept_with_the_lines_of_others() {
         let dir = tempfile::tempdir().unwrap();
