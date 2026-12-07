@@ -26,7 +26,7 @@ set VICTORY_RELAY_COPY=1
 set VICTORY_CARD_STEPS=2
 set VICTORY_INDIRECT_BATCH=2
 set VICTORY_MAP_THREADS=1
-set VICTORY_TITLE_PRIORITIES=0
+set VICTORY_TITLE_PRIORITIES=jobs
 set VICTORY_CARD_AWAKE=1
 set VICTORY_SHOW_AFTER=1
 rem A workaround for trees vanishing for a frame (scripts/play.ps1 says more).

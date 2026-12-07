@@ -178,6 +178,18 @@ pub(crate) fn report() {
         "hang report: the host's fence is at {done}, the last value given to a submission sent ahead {handed}; {stage}; {up}{}",
         removed.map(|e| format!("; the device is removed: {e}")).unwrap_or_default()
     );
+    // (The stall of 2026-12-06, ab123: a list thread held the BLAS queue's
+    // lock while it waited for a change of mapping whose thread waited for
+    // that lock.)
+    tracing::warn!(
+        "hang report: change of mapping: {}; the BLAS queue lock (HwRtManager.queue): {}",
+        crate::watch::change_state(),
+        match crate::hwrt::queue_held() {
+            Some(true) => "held",
+            Some(false) => "free",
+            None => "no hardware RT manager",
+        }
+    );
     match tried(&LINE) {
         Some(line) => {
             let flights = flights(&line);

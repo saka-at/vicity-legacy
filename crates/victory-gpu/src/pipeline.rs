@@ -830,6 +830,8 @@ pub mod known;
 mod library;
 #[cfg(windows)]
 mod make;
+#[cfg(windows)]
+pub(crate) mod samplers;
 
 /// Lets the pipeline library's mapped file go from memory when no pipeline
 /// has loaded for a while (`library::trim`); called by the host's sweep.
@@ -877,6 +879,54 @@ pub fn use_pipeline_cache(dir: std::path::PathBuf) {
 pub fn save_pipeline_cache() {
     library::save(true);
     known::flush();
+}
+
+/// At the run's end (the loader's last save before the threads end, and
+/// after the title's main thread): the pipeline book written
+/// ([`known::flush`]), the drop counts since the start and the mesh
+/// dispatches over the host's limit said.
+#[cfg(windows)]
+pub fn at_exit() {
+    known::flush();
+    make::tally_at_exit();
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| tracing::info!("{}", crate::draw::mesh_over_line()));
+}
+
+/// `VICTORY_PIPELINE_HOLD=1`: whether the title is to be held where it has
+/// built its render phases (`victory_loader::pipeline_hold`).
+#[cfg(windows)]
+pub fn hold_asked() -> bool {
+    make::hold_on()
+}
+
+/// `VICTORY_PIPELINE_LASTING_WAIT=1`: whether dispatches and lasting draws
+/// wait for their pipeline past the frame's budget.
+#[cfg(windows)]
+pub fn lasting_wait_asked() -> bool {
+    make::lasting_wait()
+}
+
+/// In the title's thread right after its render phases are built (the
+/// loader's detour): returns when the pipeline queue is empty
+/// (`VICTORY_PIPELINE_HOLD=1`; at once without it).
+#[cfg(windows)]
+pub extern "system" fn hold_until_made() {
+    make::hold_until_made();
+}
+
+/// The title's watchdog heartbeat is at `at` (compared by the loader): fed
+/// while a lasting wait or the hold is under way.
+#[cfg(windows)]
+pub fn feed_watchdog_at(at: usize) {
+    make::feed_watchdog_at(at);
+}
+
+/// Half seconds a lasting wait or the hold was under way, for the hang
+/// watch's progress beside the frames begun.
+#[cfg(windows)]
+pub fn wait_ticks() -> u64 {
+    make::wait_ticks()
 }
 
 #[cfg(test)]

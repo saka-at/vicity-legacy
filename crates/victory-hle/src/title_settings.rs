@@ -26,7 +26,7 @@ use std::time::Duration;
 
 use victory_gpu::overlay::feed::TitleKnob;
 use victory_loader::settings_hook;
-use victory_loader::title_quality::{KNOBS, TITLE};
+use victory_loader::title_quality::{FIELDS, KNOBS, TITLE};
 
 /// The manager's global and the virtual function the getter expects.
 const MANAGER: usize = 0xaad_3ce0;
@@ -69,6 +69,15 @@ fn levels(collection: usize) -> Option<Vec<u32>> {
     KNOBS.iter().map(|k| peek(collection + k.offset, 4).map(|v| v as u32)).collect()
 }
 
+/// `name=value` for each detail member of [`FIELDS`] (`?` where unread).
+fn fields(collection: usize) -> String {
+    FIELDS
+        .iter()
+        .map(|f| format!("{}={}", f.name, victory_loader::title_quality::show_field(f, collection, peek).unwrap_or_else(|| "?".into())))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// `name=value` for each level.
 fn describe(levels: &[u32]) -> String {
     KNOBS.iter().zip(levels).map(|(k, v)| format!("{}={v}", k.name)).collect::<Vec<_>>().join(", ")
@@ -93,10 +102,15 @@ fn run(base: usize) {
     }
     let mut last: Option<Vec<u32>> = None;
     let mut start: Option<Vec<u32>> = None;
+    let mut last_fields = String::new();
+    let mut settings_seen: Option<std::time::Instant> = None;
+    let mut play_at: Option<std::time::Instant> = None;
+    let mut proofs = 0u64;
     loop {
         // Once a second, for the overlay's menu.
         std::thread::sleep(Duration::from_secs(1));
-        let Some(now) = collection(base).and_then(levels) else { continue };
+        let Some(at) = collection(base) else { continue };
+        let Some(now) = levels(at) else { continue };
         // Before the settings are loaded the object is all zeros but for
         // what the constructor set: the first values that are not all zero
         // and hold still over two looks are the run's start.
@@ -115,9 +129,54 @@ fn run(base: usize) {
             if last.is_some() || now.iter().any(|&v| v != 0) {
                 tracing::info!(levels = %describe(&now), "title settings: the live quality levels (VICTORY_TITLE_QUALITY can set them)");
             }
-            last = Some(now);
+            last = Some(now.clone());
+        }
+        // The detail members, once the settings are there.
+        if now.iter().any(|&v| v != 0) {
+            let line = fields(at);
+            if line != last_fields {
+                tracing::info!(fields = %line, "title settings: the live detail fields (VICTORY_TITLE_QUALITY can set them)");
+                last_fields = line;
+            }
+            settings_seen.get_or_insert_with(std::time::Instant::now);
+        }
+        // The proof line: ten seconds into play (or 90 s after the settings
+        // are there, for a session without the play clock), then every 30 s.
+        if play_at.is_none()
+            && (crate::modules::gameinput::play_clock_started() || settings_seen.is_some_and(|t| t.elapsed() >= Duration::from_secs(90)))
+        {
+            play_at = Some(std::time::Instant::now());
+        }
+        if let Some(t) = play_at
+            && t.elapsed() >= Duration::from_secs(10 + 30 * proofs)
+        {
+            proofs += 1;
+            proof_line(base, at);
         }
     }
+}
+
+/// One line with the renderer's detail globals and the live detail members,
+/// so a run's log says whether what `VICTORY_TITLE_QUALITY` asked (`lodScale`
+/// above all: the title stores 1.0 into its scale again after the apply) is
+/// in force, and what `VICTORY_TITLE_PATCH` asked.
+fn proof_line(base: usize, collection: usize) {
+    use victory_loader::title_quality;
+    let quality = std::env::var("VICTORY_TITLE_QUALITY").unwrap_or_default();
+    let patch = std::env::var("VICTORY_TITLE_PATCH").unwrap_or_default();
+    let lod = match title_quality::lod_scale_in_force(&quality, base, peek) {
+        Some((true, said)) => format!("lodScale in force: {said}"),
+        Some((false, said)) => format!("lodScale NOT in force: {said}"),
+        None => "no lodScale asked".to_owned(),
+    };
+    tracing::info!(
+        globals = %title_quality::show_globals(base, peek),
+        fields = %fields(collection),
+        quality = %quality,
+        patch = %patch,
+        put_back = title_quality::put_backs(),
+        "title detail: {lod}"
+    );
 }
 
 /// Whether the overlay's menu can change the levels, or why not.

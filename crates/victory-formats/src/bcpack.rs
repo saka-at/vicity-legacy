@@ -20,6 +20,7 @@
 //! one to byte for byte.
 
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 mod avx2;
 #[cfg(test)]
@@ -110,6 +111,8 @@ pub struct Tables {
     bc5: Vec<Plain>,
     bc6: Vec<(Bc6Ep, Bc6Ix)>,
     bc7: Vec<(Bc7Ep, Bc7Ix)>,
+    /// The BC7 dictionary's indices read the new way ([`Tables::parse_with`]).
+    new_bc7: bool,
 }
 
 /// A bucket of a model, for decoding.
@@ -153,9 +156,17 @@ impl Tables {
     /// alpha 64 B and colour 256 B, BC4 64 B, BC5 64 B), 512 u16 BC7 control
     /// words, then 255 dictionary entries per format in format order: BC1
     /// 6 + 16 B, BC3 8 + 32 B, BC4 2 + 16 B, BC5 4 + 32 B, BC6H (u8 mode,
-    /// 12 u16, u8 mode, 16 i16), BC7 (u16 control, 24 u16, 2 u8, 2 B,
-    /// 16 + 15 i16). Little-endian, no padding. Every model must tile 65536.
+    /// 12 u16, u8 mode, 16 i16), BC7 (u16 control, 24 u16, 2 u8, 32 words
+    /// of indices, read as [`bc7_new_reading`] says). Little-endian, no
+    /// padding. Every model must tile 65536.
     pub fn parse(bytes: &[u8]) -> Result<Tables, Error> {
+        Tables::parse_with(bytes, bc7_new_reading())
+    }
+
+    /// [`Tables::parse`], with the BC7 dictionary's index words read the new
+    /// way (`new_bc7`: all 32, pixel 0 first) or the old (the first skipped,
+    /// 31 from pixel 0 on).
+    pub fn parse_with(bytes: &[u8], new_bc7: bool) -> Result<Tables, Error> {
         if bytes.len() != TABLES_SIZE {
             return Err(Error("table file has the wrong size"));
         }
@@ -260,11 +271,21 @@ impl Tables {
                     bits: [r.u8(), r.u8()],
                     ..Default::default()
                 };
-                // Unused: the widths again in all entries but the first.
-                r.u16();
-                // Only 15 slots for set 1, which no entry uses (0 bits).
-                for v in &mut ix.ix.as_flattened_mut()[..31] {
-                    *v = r.u16() as i16;
+                // 32 words follow the widths; the first holds the widths
+                // again in all entries but the first. Read the old way it is
+                // skipped and the 31 after it are pixels 0-30; read the new
+                // way (as BCPack.dll does, by larp 7aecddd and VIctory
+                // v0.2.0) it is pixel 0's index and every index lands one
+                // pixel later, the last in set 1, which no entry gives bits.
+                if new_bc7 {
+                    for v in ix.ix.as_flattened_mut() {
+                        *v = r.u16() as i16;
+                    }
+                } else {
+                    r.u16();
+                    for v in &mut ix.ix.as_flattened_mut()[..31] {
+                        *v = r.u16() as i16;
+                    }
                 }
                 (ep, ix)
             })
@@ -285,7 +306,73 @@ impl Tables {
             bc5,
             bc6,
             bc7,
+            new_bc7,
         })
+    }
+
+    /// How these tables read the BC7 dictionary's indices: "new" or "old".
+    pub fn bc7_reading(&self) -> &'static str {
+        if self.new_bc7 { "new" } else { "old" }
+    }
+}
+
+/// `VICTORY_BCPACK_BC7=new`: read the BC7 dictionary's 32 index words as
+/// BCPack.dll does (larp 7aecddd, ported from cool_fox 7243ed8f, and
+/// VIctory v0.2.0 report that this reading matches the console's decoder
+/// byte for byte, where the old one made 3.85 M of 4.70 M and 2.10 M of
+/// 2.87 M of the title's BC7 blocks differently). Anything else, or unset:
+/// the old reading, which skips the first word. Opt-in: nothing in this
+/// repository holds the console decoder's output to prove either. Read once.
+pub fn bc7_new_reading() -> bool {
+    static NEW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *NEW.get_or_init(|| {
+        std::env::var("VICTORY_BCPACK_BC7").is_ok_and(|v| v.trim().eq_ignore_ascii_case("new"))
+    })
+}
+
+/// BC7 blocks made since the last [`take_bc7_counts`]: per mode, and those
+/// whose indices built on a dictionary entry (the blocks the dictionary's
+/// reading, [`bc7_new_reading`], changes directly; blocks predicted from
+/// them change too).
+static BC7_MODES: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+static BC7_FROM_DICTIONARY: AtomicU64 = AtomicU64::new(0);
+
+/// BC7 blocks made, per mode, and how many took their indices from the
+/// dictionary.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Bc7Counts {
+    pub modes: [u64; 8],
+    pub from_dictionary: u64,
+}
+
+impl Bc7Counts {
+    pub fn total(&self) -> u64 {
+        self.modes.iter().sum()
+    }
+}
+
+/// The BC7 counts since the last call, and starts them again.
+pub fn take_bc7_counts() -> Bc7Counts {
+    Bc7Counts {
+        modes: std::array::from_fn(|m| BC7_MODES[m].swap(0, Ordering::Relaxed)),
+        from_dictionary: BC7_FROM_DICTIONARY.swap(0, Ordering::Relaxed),
+    }
+}
+
+/// One decode's BC7 counts, added to the totals once at its end.
+#[derive(Default)]
+struct Bc7Tally(Bc7Counts);
+
+impl Drop for Bc7Tally {
+    fn drop(&mut self) {
+        for (total, &n) in BC7_MODES.iter().zip(&self.0.modes) {
+            if n > 0 {
+                total.fetch_add(n, Ordering::Relaxed);
+            }
+        }
+        if self.0.from_dictionary > 0 {
+            BC7_FROM_DICTIONARY.fetch_add(self.0.from_dictionary, Ordering::Relaxed);
+        }
     }
 }
 
@@ -346,7 +433,10 @@ fn decode_with(
             plain(&t.bc5, &BC5, |s| bc5_residual(t, s), bc5_pack),
         ),
         6 => blocks(t, lanes, dst, block, bc6(&t.bc6)),
-        _ => blocks(t, lanes, dst, block, bc7(t)),
+        _ => {
+            let mut tally = Bc7Tally::default();
+            blocks(t, lanes, dst, block, bc7(t, &mut tally.0))
+        }
     }
 }
 
@@ -1018,8 +1108,11 @@ fn bc7_precision(ctrl: u16) -> [u8; 4] {
     p
 }
 
-/// Makes the blocks of BC7 (block `i` from its record).
-fn bc7(t: &Tables) -> impl FnMut(usize, &[u8], &mut [u8]) -> Result<(), Error> + '_ {
+/// Makes the blocks of BC7 (block `i` from its record), counted in `counts`.
+fn bc7<'a>(
+    t: &'a Tables,
+    counts: &'a mut Bc7Counts,
+) -> impl FnMut(usize, &[u8], &mut [u8]) -> Result<(), Error> + 'a {
     let mut history = vec![(Bc7Ep::default(), Bc7Ix::default()); HISTORY];
     let zero = (Bc7Ep::default(), Bc7Ix::default());
     move |i, s, block| {
@@ -1080,6 +1173,8 @@ fn bc7(t: &Tables) -> impl FnMut(usize, &[u8], &mut [u8]) -> Result<(), Error> +
             }
         }
         let bits = BC7_INDEX[mode];
+        counts.modes[mode] += 1;
+        counts.from_dictionary += u64::from(ix_ref > i);
         let rx = &pick(i, ix_ref, &history, &t.bc7, &zero).1;
         let mut ix = Bc7Ix {
             bits,
@@ -1892,14 +1987,104 @@ mod tests {
 
     /// A dictionary entry stands in for a block the decoder made: a set with
     /// 0 index bits holds no indices, and pixel 0 is the anchor (top bit clear).
+    /// Both readings pass this; the new one puts its 32nd word in set 1's
+    /// slot 0, which no entry gives bits, so it never reaches a block.
     #[test]
     fn bc7_dictionary_indices_line_up() {
-        let t = Tables::builtin().unwrap();
-        for (k, (_, ix)) in t.bc7.iter().enumerate() {
-            let anchor = 0..1 << (ix.bits[0] - 1);
-            let ok = (ix.bits[1] != 0 || ix.ix[1] == [0; 16]) && anchor.contains(&ix.ix[0][0]);
-            assert!(ok, "entry {k}: {:?}", ix.ix);
+        let bytes = include_bytes!("bcpack-tables.bin");
+        for new in [false, true] {
+            let t = Tables::parse_with(bytes, new).unwrap();
+            for (k, (_, ix)) in t.bc7.iter().enumerate() {
+                let anchor = 0..1 << (ix.bits[0] - 1);
+                let unused = ix.ix[1][1..] == [0; 15] && (new || ix.ix[1][0] == 0);
+                let ok = (ix.bits[1] != 0 || unused) && anchor.contains(&ix.ix[0][0]);
+                assert!(ok, "new {new} entry {k}: {:?}", ix.ix);
+            }
         }
+    }
+
+    /// The new reading of the shipped dictionary: every index one pixel
+    /// later than in the old, pixel 0's the widths word (entries 1-254), the
+    /// last old one in set 1; endpoints and control words do not move.
+    #[test]
+    fn bc7_dictionary_new_reading_is_the_old_one_pixel_later() {
+        let bytes = include_bytes!("bcpack-tables.bin");
+        let (new, old) = (Tables::parse_with(bytes, true).unwrap(), Tables::parse_with(bytes, false).unwrap());
+        assert_eq!((new.bc7_reading(), old.bc7_reading()), ("new", "old"));
+        assert_eq!(new.bc7[0].1.ix[0][..3], [2, 1, 0]);
+        for (k, ((ep, ix), (was_ep, was))) in new.bc7.iter().zip(&old.bc7).enumerate() {
+            assert_eq!((ix.bits, ep.ctrl, ep.rows), (was.bits, was_ep.ctrl, was_ep.rows), "entry {k}");
+            if k > 0 {
+                let widths = i16::from(ix.bits[0]) | i16::from(ix.bits[1]) << 8;
+                assert_eq!(ix.ix[0][0], widths, "entry {k}");
+            }
+            assert_eq!(ix.ix.as_flattened()[1..], was.ix.as_flattened()[..31], "entry {k}");
+        }
+        assert_eq!(new.ctrl7, old.ctrl7);
+    }
+
+    /// Hand-made blocks of every BC7 mode, each taking its indices from a
+    /// dictionary entry of 4-bit indices with the words 0, 1, .. 15, 9 and
+    /// zeros: read the new way pixel p builds on word p, the old way on word
+    /// p + 1 (zero residuals, so the indices are those words cut to the
+    /// mode's widths). This shows what the switch changes in each mode; which
+    /// reading the console's decoder uses cannot be shown from the format,
+    /// only against its output.
+    #[test]
+    fn bc7_blocks_of_every_mode_take_the_dictionary_words_each_reading_names() {
+        const SUBSETS: [u16; 8] = [3, 2, 3, 2, 1, 1, 1, 2];
+        let mut words = [0i16; 32];
+        for (p, w) in words.iter_mut().enumerate().take(16) {
+            *w = p as i16;
+        }
+        words[16] = 9;
+        let mut bytes = tables();
+        // Control code m + 1: mode m, partition 0, no rotation.
+        let ctrl7 = MODELS * BUCKETS * 2 + 256 + 64 + 256 + 64 + 64;
+        for m in 0..8u16 {
+            let at = ctrl7 + 2 * usize::from(m + 1);
+            bytes[at..at + 2].copy_from_slice(&(m | SUBSETS[usize::from(m)] << 6).to_le_bytes());
+        }
+        // Dictionary entry 0 of BC7: mode 6, endpoints 0, widths 4 and 0.
+        let entry = TABLES_SIZE - DICTIONARY * (2 + 48 + 2 + 64);
+        bytes[entry..entry + 2].copy_from_slice(&0x46u16.to_le_bytes());
+        bytes[entry + 50] = 4;
+        for (k, w) in words.iter().enumerate() {
+            bytes[entry + 52 + 2 * k..entry + 54 + 2 * k].copy_from_slice(&w.to_le_bytes());
+        }
+        let lanes = [3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4];
+        let _ = take_bc7_counts();
+        for mode in 0..8u8 {
+            // Index reference 1 (block 0: dictionary entry 0), endpoints too.
+            let mut s = vec![0u8; 32];
+            s[2] = 1;
+            s[30] = mode + 1;
+            let src = stream(&lanes, 2, &[s]);
+            let ctrl = u16::from(mode) | SUBSETS[usize::from(mode)] << 6;
+            let bits = BC7_INDEX[usize::from(mode)];
+            let mut got = [[0u8; 16]; 2];
+            for (new, got) in [false, true].into_iter().zip(&mut got) {
+                let t = Tables::parse_with(&bytes, new).unwrap();
+                let first = usize::from(!new);
+                // A 4-bit word cut to the mode's width, signed.
+                let ix: [i16; 16] = std::array::from_fn(|p| ((words[first + p] as u16) << 12) as i16 >> (16 - bits[0]));
+                let mut want = [0u8; 16];
+                let ep = Bc7Ep { ctrl, ..Default::default() };
+                bc7_pack(&ep, &Bc7Ix { bits, ix: [ix, [0; 16]] }, bc7_precision(ctrl), &mut want);
+                for vector in paths() {
+                    let mut out = [0u8; 16];
+                    decode_with(7, &src, &mut out, &t, vector).unwrap();
+                    assert_eq!(out, want, "mode {mode} new {new} vector {vector}");
+                    *got = out;
+                }
+            }
+            assert_ne!(got[0], got[1], "mode {mode}: the readings make the same block");
+        }
+        let counts = take_bc7_counts();
+        for (m, &n) in counts.modes.iter().enumerate() {
+            assert!(n >= 2, "mode {m}: {counts:?}");
+        }
+        assert!(counts.from_dictionary >= 16, "{counts:?}");
     }
 
     /// The decoder as first written ([`reference`]) on the same input: its

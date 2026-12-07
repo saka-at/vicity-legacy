@@ -97,8 +97,73 @@ pub(crate) extern "system" fn set_interval(
     TITLE_INTERVAL_US.store(asked_by_title.as_micros() as u64, Ordering::Relaxed);
     let interval = ours().unwrap_or(asked_by_title);
     tracing::info!(?interval, title = ?asked_by_title, "frame interval");
-    restart(interval);
+    restart(locked_or(interval));
     S_OK
+}
+
+/// `VICTORY_PRESENT_ALIGN=1` (`crate::present_align`): while the interval
+/// the clock is asked for is the first, it ticks at the second instead (a
+/// whole number of the display's refreshes, a hair longer). `None`: no lock,
+/// the clock as without the switch.
+static LOCKED: Mutex<Option<(Duration, Duration)>> = Mutex::new(None);
+
+/// Intervals this close are the same asked interval (the menu's is an f32).
+const SAME: Duration = Duration::from_micros(10);
+
+/// The interval the clock ticks at for `interval` asked: the display's lock
+/// of it, if there is one for it, else itself.
+fn locked_or(interval: Duration) -> Duration {
+    match *LOCKED.lock().unwrap_or_else(|e| e.into_inner()) {
+        Some((asked, locked)) if asked.abs_diff(interval) <= SAME => locked,
+        _ => interval,
+    }
+}
+
+/// Our interval in place of the title's (`VICTORY_FRAME_INTERVAL_MS`, or
+/// the overlay's menu), as asked; `None` without one.
+pub(crate) fn base_interval() -> Option<Duration> {
+    ours()
+}
+
+/// `crate::present_align`: while our interval is `asked`, the clock ticks
+/// at `locked` (`None`: at `asked` again). The ticks go on from the last one
+/// passed, at the new interval: no tick is lost or doubled.
+pub(crate) fn lock_to_display(asked: Duration, locked: Option<Duration>) {
+    *LOCKED.lock().unwrap_or_else(|e| e.into_inner()) = locked.map(|l| (asked, l));
+    let base = ours().unwrap_or_else(|| match TITLE_INTERVAL_US.load(Ordering::Relaxed) {
+        0 => SIXTIETH,
+        us => Duration::from_micros(us),
+    });
+    let want = locked_or(base);
+    let mut clock = clock();
+    if let Some(c) = clock.as_mut()
+        && c.interval != want
+    {
+        rebase(c, want);
+    }
+}
+
+/// `crate::present_align`: the display took a picture `by` later than the
+/// clock's ticks were in step with (a late frame, or pictures up later than
+/// foreseen): the ticks from the next one on come `by` later, so presents do
+/// not pile up ahead of their refreshes.
+pub(crate) fn follow_display(by: Duration) {
+    if let Some(c) = clock().as_mut() {
+        c.start += by;
+    }
+}
+
+/// `c` ticks at `interval` from its last tick passed on.
+fn rebase(c: &mut Clock, interval: Duration) {
+    let old = c.interval.as_nanos();
+    if old == 0 {
+        c.start = Instant::now();
+    } else {
+        let passed = c.start.elapsed().as_nanos() / old;
+        c.start += Duration::from_nanos((passed * old) as u64);
+        c.first += passed as u64;
+    }
+    c.interval = interval;
 }
 
 /// The interval the title set last (us; 0: none yet).
@@ -137,7 +202,7 @@ pub(crate) fn interval_changed() {
     };
     let interval = ours().unwrap_or(title);
     tracing::info!(?interval, ?title, "frame interval (the overlay's menu)");
-    restart(interval);
+    restart(locked_or(interval));
     // (The title's own rate is 30.)
     let ms = ours().map_or(1000.0 / 30.0, |d| d.as_secs_f64() * 1000.0);
     crate::overlay::frame_interval(ms);
@@ -199,7 +264,7 @@ fn next_tick(kind: u32) -> (u64, Duration) {
     let mut clock = clock();
     let c = clock.get_or_insert_with(|| Clock {
         start: Instant::now(),
-        interval: ours().unwrap_or(SIXTIETH),
+        interval: locked_or(ours().unwrap_or(SIXTIETH)),
         first: 0,
     });
     if c.interval.is_zero() {
@@ -959,6 +1024,32 @@ mod tests {
         if !follow::on() {
             assert!(follow::untouched());
         }
+    }
+
+    /// `VICTORY_PRESENT_ALIGN`: the lock applies to its asked interval only,
+    /// and a rebased clock goes on from its last tick passed at the new
+    /// interval (no tick lost or doubled).
+    #[test]
+    fn the_display_lock_keeps_the_ticks() {
+        let asked = Duration::from_micros(77_700);
+        let locked = Duration::from_micros(77_777);
+        assert_eq!(locked_or(asked), asked);
+        *LOCKED.lock().unwrap() = Some((asked, locked));
+        assert_eq!(locked_or(asked), locked);
+        assert_eq!(locked_or(asked + Duration::from_micros(5)), locked);
+        assert_eq!(locked_or(Duration::from_micros(33_333)), Duration::from_micros(33_333));
+        *LOCKED.lock().unwrap() = None;
+        assert_eq!(locked_or(asked), asked);
+
+        let interval = Duration::from_millis(100);
+        let start = Instant::now() - Duration::from_millis(350);
+        let mut c = Clock { start, interval, first: 7 };
+        rebase(&mut c, Duration::from_millis(200));
+        // Three ticks passed (at 100, 200, 300 ms): numbered on from there,
+        // the next one 200 ms after the last passed.
+        assert_eq!(c.first, 10);
+        assert_eq!(c.start, start + Duration::from_millis(300));
+        assert_eq!(c.interval, Duration::from_millis(200));
     }
 
     use super::follow::{Counts, Rule, Tune};

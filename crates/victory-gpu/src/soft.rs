@@ -278,7 +278,13 @@ static STAMP_FRAMES: RwLock<std::collections::BTreeMap<usize, u64>> =
 /// it was opened again since it was looked at ([`settle`]). Taken inside the
 /// guards' lock (a fault opening a view tells of it here), never the other
 /// way round.
-static PENDING: std::sync::Mutex<std::collections::BTreeMap<usize, u64>> =
+///
+/// With `VICTORY_TABLE_GRAIN` ([`table_grain`]) each page also has the 4 KiB
+/// parts of its physical page that views opened since it came into the set
+/// may have written ([`pending_as`]: a whole opening all of them, a part
+/// opened by `crate::watch`'s grain the part), kept until it leaves the set
+/// ([`settle`]): what a stamp of it is for ([`pending_parts`]).
+static PENDING: std::sync::Mutex<std::collections::BTreeMap<usize, (u64, u16)>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 /// Numbers the notices put into [`PENDING`].
@@ -416,6 +422,11 @@ fn note_as(pages: &[usize], seen: Seen, stamped: bool) {
     if pages.is_empty() {
         return;
     }
+    // `VICTORY_STREAM_FINALS` (`crate::finals`, off by default: one load):
+    // whatever changed, nothing in these pages is final any more. First, so
+    // that a refresh that would pass them over runs the old path, which the
+    // stamp below then answers.
+    crate::finals::seen(pages);
     match seen {
         Seen::Done => {
             if !stamped {
@@ -428,7 +439,9 @@ fn note_as(pages: &[usize], seen: Seen, stamped: bool) {
             if !stamped {
                 stamp(pages);
             }
-            pending(pages);
+            // (Not an opening: a view opened before rests or is claimed.
+            // What opened it told its parts, `VICTORY_TABLE_GRAIN`.)
+            pending_as(pages, 0);
         }
     }
 }
@@ -446,6 +459,13 @@ fn note_as(pages: &[usize], seen: Seen, stamped: bool) {
 /// lower than that of an asker who had read the stamps already: the change
 /// would never be newer than that asking.
 fn stamp(pages: &[usize]) {
+    stamp_as(pages, None);
+}
+
+/// [`stamp`]; `parts` (with `VICTORY_TABLE_GRAIN`, one for each page): the
+/// 4 KiB parts of the page this stamp is for ([`PART_STAMPS`]); none, or a
+/// page's [`GRAIN_WHOLE`] or 0, all of it.
+fn stamp_as(pages: &[usize], parts: Option<&[u16]>) {
     {
         let mut stamps = STAMPS.write().unwrap_or_else(|e| e.into_inner());
         let now = crate::watch::next_asking();
@@ -453,11 +473,42 @@ fn stamp(pages: &[usize]) {
         for &page in pages {
             STAMP_NEWEST[(page >> STAMP_NEWEST_SHIFT) % STAMP_NEWEST.len()].fetch_max(now, Ordering::AcqRel);
         }
-        for &page in pages {
+        // (Taken inside the stamps' lock, a leaf after it: who reads the
+        // parts after a stamp's number finds them as that stamp left them.)
+        let mut part_stamps = (parts.is_some() || PART_ANY.load(Ordering::Acquire)).then(|| PART_STAMPS.write().unwrap_or_else(|e| e.into_inner()));
+        for (k, &page) in pages.iter().enumerate() {
+            let before = stamps.get(&page).copied().unwrap_or(0);
             let at = stamps.entry(page).or_insert(now);
             *at = (*at).max(now);
             STAMPED.set(page, true);
+            if let Some(part_stamps) = part_stamps.as_mut() {
+                // Only for a page of the table stamped before: a page with no
+                // stamp (out of the table and back, or never its) has no
+                // history to keep parts of, and one the table does not show
+                // is the guards' and the journal's (`crate::watch`), whose
+                // notes a stamp of parts would hide: all of it, as without.
+                // (Run grain-audit2: a page stamped for one part after it had
+                // no stamp, and its 15 others taken for unchanged.)
+                let mask = parts.and_then(|p| p.get(k).copied()).filter(|&p| p != 0 && p != GRAIN_WHOLE);
+                match mask.filter(|_| before != 0 && SOFT.get(page)) {
+                    Some(mask) => {
+                        // A page with no parts of its own had all of them
+                        // stamped at its stamp.
+                        let each = part_stamps.entry(page).or_insert([before; 16]);
+                        for (bit, at) in each.iter_mut().enumerate() {
+                            if mask >> bit & 1 != 0 {
+                                *at = (*at).max(now);
+                            }
+                        }
+                        PART_ANY.store(true, Ordering::Release);
+                    }
+                    None => {
+                        part_stamps.remove(&page);
+                    }
+                }
+            }
         }
+        drop(part_stamps);
         // `crate::synctell` (its switches; nothing without): which parts of
         // the pages this stamp is for, noted with the lock held, so that who
         // reads the stamps under it reads those too ([`settled_stamps`]). Its
@@ -478,7 +529,137 @@ fn stamp(pages: &[usize]) {
 /// (`crate::watch::guard_soft_aliases`); [`guard_views`] and [`look_again`]
 /// then note them as stamped ([`note_stamped`]).
 pub(crate) fn stamp_now(pages: &[usize]) {
+    // (`crate::finals`: as [`note_as`], ahead of the stamp.)
+    crate::finals::seen(pages);
     stamp(pages);
+}
+
+/// [`stamp_now`] with `VICTORY_TABLE_GRAIN`: each page's stamp for the parts
+/// in `parts` (in the same order; [`GRAIN_WHOLE`]: all of it).
+pub(crate) fn stamp_now_parts(pages: &[usize], parts: &[u16]) {
+    crate::finals::seen(pages);
+    stamp_as(pages, Some(parts));
+}
+
+/// Table pages (page numbers) whose views are all read-only again, though
+/// not by the asking that stamps them now ([`guard_views`], [`look_again`]):
+/// stamped, with `VICTORY_TABLE_GRAIN` for the parts each waits with
+/// ([`pending_parts`]: every view of it was opened, in part or whole, by
+/// what told it so since it began to wait). Then noted as stamped.
+fn stamp_waited(pages: &[usize]) {
+    if pages.is_empty() {
+        return;
+    }
+    if table_grain() == GRAIN_OFF {
+        stamp(pages);
+        return;
+    }
+    let parts: Vec<u16> = pages.iter().map(|&page| pending_parts(page)).collect();
+    stamp_as(pages, Some(&parts));
+}
+
+/// The 4 KiB parts of table pages stamped for parts only
+/// (`VICTORY_TABLE_GRAIN`, [`stamp_as`]): for each, the number of the
+/// latest stamp of each part. A page with none here had all of its parts
+/// stamped at its stamp ([`STAMPS`]); a stamp of all of it takes it out.
+/// Changed holding the stamps' lock (taken after it); read alone.
+static PART_STAMPS: RwLock<std::collections::BTreeMap<usize, [u64; 16]>> = RwLock::new(std::collections::BTreeMap::new());
+/// Whether [`PART_STAMPS`] ever held a page: before, it is never taken.
+static PART_ANY: AtomicBool = AtomicBool::new(false);
+
+/// All 16 parts of a page.
+pub(crate) const GRAIN_WHOLE: u16 = u16::MAX;
+/// [`table_grain`]'s modes.
+pub(crate) const GRAIN_OFF: u8 = 0;
+pub(crate) const GRAIN_ON: u8 = 1;
+pub(crate) const GRAIN_AUDIT: u8 = 2;
+
+/// `VICTORY_TABLE_GRAIN` (read once; off by default): a view of a table
+/// page's physical page (the title's page pool) that a write of the title's
+/// opens is opened only for the 4 KiB part written (`crate::watch`'s grain:
+/// a write to another part faults and opens that one too), the table's pages
+/// wait with those parts ([`PENDING`]), and are stamped for those parts only
+/// when the view is read-only again ([`stamp_as`]). `1`: a copy takes only
+/// those parts of such a page again (`crate::watch::parts_written`);
+/// `audit`: all of it, as without, and the parts left out by the noted ones
+/// are compared with what the copy held before it takes them (none may
+/// differ: `crate::shadow`'s grain line). `0`, unset or anything else: off,
+/// as before.
+///
+/// Run copyB census-1 (the club): of the windows' 24 MB a frame of table
+/// pages taken again whole, 94-96 % of their 4 KiB parts were as the copy
+/// held them: some 370 blocks of 64 KiB a frame whose pool view the title
+/// opened to write a little of each.
+pub(crate) fn table_grain() -> u8 {
+    #[cfg(test)]
+    {
+        let test = GRAIN_IN_TEST.load(Ordering::Relaxed);
+        if test != u8::MAX {
+            return test;
+        }
+    }
+    static MODE: OnceLock<u8> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = grain_of(std::env::var("VICTORY_TABLE_GRAIN").ok().as_deref());
+        if mode != GRAIN_OFF {
+            tracing::info!(
+                "table grain (VICTORY_TABLE_GRAIN={}): the title's pool views opened by 4 KiB parts, table pages stamped for the parts \
+                 opened{}",
+                if mode == GRAIN_ON { "1" } else { "audit" },
+                if mode == GRAIN_AUDIT { "; audit: copies take them whole and compare the parts left out" } else { "; copies take those parts" }
+            );
+        }
+        mode
+    })
+}
+
+/// [`table_grain`]'s value.
+fn grain_of(value: Option<&str>) -> u8 {
+    match value.map(str::trim) {
+        Some("1") => GRAIN_ON,
+        Some(v) if v.eq_ignore_ascii_case("audit") => GRAIN_AUDIT,
+        _ => GRAIN_OFF,
+    }
+}
+
+/// Tests: [`table_grain`] as set here (`u8::MAX`: as the variable says).
+#[cfg(test)]
+pub(crate) static GRAIN_IN_TEST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
+
+/// `VICTORY_TABLE_GRAIN`: of table page `page` (a page number), stamped
+/// after the asking `taken` (the caller looked), the parts stamped after it,
+/// if its stamps were for parts; `None`: all of it.
+pub(crate) fn grain_parts(page: usize, taken: u64) -> Option<u16> {
+    // (A page the table does not show: all of it; see [`stamp_as`].)
+    if !PART_ANY.load(Ordering::Acquire) || !SOFT.get(page) {
+        return None;
+    }
+    let part_stamps = PART_STAMPS.read().unwrap_or_else(|e| e.into_inner());
+    let each = part_stamps.get(&page)?;
+    let parts = each.iter().enumerate().filter(|(_, at)| **at > taken).fold(0u16, |m, (bit, _)| m | 1 << bit);
+    // (None newer: a stamp of all of it is being made; all of it.)
+    (parts != 0).then_some(parts)
+}
+
+/// `VICTORY_TABLE_GRAIN`: a write of the title's faulted on part(s) `parts`
+/// of the guarded view block at `at` (not the table's), which is opened for
+/// those parts only (`crate::watch`): [`view_opened`] for the table pages that
+/// show its physical page, waiting with those parts. False if none does (the
+/// caller opens the block whole, as before).
+pub(crate) fn view_part_opened(at: usize, parts: u16) -> bool {
+    if !ANY.load(Ordering::Acquire) {
+        return false;
+    }
+    let pages = shown_with(at - at % PAGE, PAGE);
+    if pages.is_empty() {
+        return false;
+    }
+    COUNTS[4].fetch_add(pages.len() as u64, Ordering::Relaxed);
+    quiet_lost(&pages);
+    // (As [`note_as`] of [`Seen::Opening`].)
+    crate::finals::seen(&pages);
+    pending_as(&pages, parts);
+    true
 }
 
 /// Textures placed in the table's `pages` (page numbers, in order) that
@@ -515,14 +696,40 @@ fn tell_textures(pages: &[usize]) {
 static TOLD: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
 
 fn pending(pages: &[usize]) {
+    pending_as(pages, GRAIN_WHOLE);
+}
+
+/// [`pending`], the page's parts ([`PENDING`]) or-ed with `parts` (0: a
+/// notice that adds none, [`Seen::Open`]'s).
+fn pending_as(pages: &[usize], parts: u16) {
     if pages.is_empty() {
         return;
     }
     let mut set = PENDING.lock().unwrap_or_else(|e| e.into_inner());
     for &page in pages {
-        set.insert(page, NOTICES.fetch_add(1, Ordering::Relaxed) + 1);
+        let at = set.entry(page).or_insert((0, 0));
+        at.0 = NOTICES.fetch_add(1, Ordering::Relaxed) + 1;
+        at.1 |= parts;
         WAITING.set(page, true);
     }
+}
+
+/// `VICTORY_TABLE_GRAIN`: the parts table page `page` (a page number) waits
+/// with ([`PENDING`]), all of them if it waits with none or does not wait.
+pub(crate) fn pending_parts(page: usize) -> u16 {
+    PENDING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&page)
+        .map(|at| at.1)
+        .filter(|&parts| parts != 0)
+        .unwrap_or(GRAIN_WHOLE)
+}
+
+/// `VICTORY_TABLE_GRAIN=audit`: the parts table page `page` (a page number)
+/// waits with now ([`PENDING`]; 0: a notice without parts), if it waits.
+pub(crate) fn waits_with(page: usize) -> Option<u16> {
+    PENDING.lock().unwrap_or_else(|e| e.into_inner()).get(&page).map(|at| at.1)
 }
 
 /// The [`PENDING`] pages of pages `[first, last)` as they are now, each with
@@ -541,7 +748,7 @@ fn waiting(first: usize, last: usize) -> Vec<(usize, u64)> {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .range(first..last)
-        .map(|(&page, &n)| (page, n))
+        .map(|(&page, &(n, _))| (page, n))
         .collect()
 }
 
@@ -554,7 +761,7 @@ fn settle(waiting: &[(usize, u64)], keep: impl Fn(usize) -> bool) {
     }
     let mut set = PENDING.lock().unwrap_or_else(|e| e.into_inner());
     for &(page, n) in waiting {
-        if !keep(page) && set.get(&page) == Some(&n) {
+        if !keep(page) && set.get(&page).map(|at| at.0) == Some(n) {
             set.remove(&page);
             WAITING.set(page, false);
         }
@@ -575,6 +782,12 @@ fn unstamp(at: usize, len: usize) {
     for &page in &pages {
         stamps.remove(&page);
         STAMPED.set(page, false);
+    }
+    if PART_ANY.load(Ordering::Acquire) {
+        let mut part_stamps = PART_STAMPS.write().unwrap_or_else(|e| e.into_inner());
+        for page in &pages {
+            part_stamps.remove(page);
+        }
     }
     if crate::synctell::recording() {
         crate::synctell::unstamped(&pages);
@@ -794,6 +1007,9 @@ pub(crate) fn coming_waits() -> bool {
 /// the same physical pages see what is written here ([`Seen::Opening`]).
 /// Called from the fault's handling.
 pub fn title_memory_soft_mapped(at: usize, len: usize, section: usize, offset: u64) {
+    // (`crate::finals`: no longer the table's, so the guards answer for it;
+    // what is final there goes, before the page can be written.)
+    crate::finals::seen(&(at / PAGE..at.saturating_add(len).div_ceil(PAGE)).collect::<Vec<_>>());
     for page in at / PAGE..at.saturating_add(len).div_ceil(PAGE) {
         SOFT.set(page, false);
     }
@@ -1022,10 +1238,16 @@ fn guard_views(start: usize, end: usize, told: bool) {
         .filter(|page| SOFT.get(*page) && !done.contains(page) && !open.contains(page))
         .collect();
     if told {
-        note(&guarded_by_another, Seen::Done);
+        if table_grain() == GRAIN_OFF {
+            note(&guarded_by_another, Seen::Done);
+        } else {
+            crate::finals::seen(&guarded_by_another);
+            stamp_waited(&guarded_by_another);
+            note_stamped(&guarded_by_another, Seen::Done);
+        }
         note_stamped(&done, Seen::Done);
     } else {
-        stamp(&guarded_by_another);
+        stamp_waited(&guarded_by_another);
     }
     note_stamped(&open, Seen::Open);
     settle(&waiting, |page| open.contains(&page));
@@ -1112,7 +1334,13 @@ fn look_again() {
             still.push(page);
         }
     }
-    note(&guarded_by_another, Seen::Done);
+    if table_grain() == GRAIN_OFF {
+        note(&guarded_by_another, Seen::Done);
+    } else {
+        crate::finals::seen(&guarded_by_another);
+        stamp_waited(&guarded_by_another);
+        note_stamped(&guarded_by_another, Seen::Done);
+    }
     note_stamped(&done, Seen::Done);
     // (`still` in page order, as `waiting` is.)
     settle(&waiting, |page| still.binary_search(&page).is_ok());
@@ -1683,6 +1911,239 @@ mod tests {
         );
         assert!(!PENDING.lock().unwrap().contains_key(&page));
         assert!(crate::watch::guard_soft_aliases(heap, heap + PAGE).is_empty());
+
+        crate::watch::title_memory_unmapping(heap, 2 * PAGE);
+        title_memory_soft(heap, PAGE, false);
+        crate::watch::title_memory_unmapping(pool, 2 * PAGE);
+        // SAFETY: ours, and nothing uses them any more.
+        unsafe {
+            UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
+                Value: pool as *mut _,
+            });
+            CloseHandle(section);
+            VirtualFree(heap as *mut _, 0, MEM_RELEASE);
+        }
+    }
+
+    /// `VICTORY_TABLE_GRAIN`'s value: `1`, `audit`, else off.
+    #[test]
+    fn table_grain_reads_its_switch() {
+        assert_eq!(grain_of(None), GRAIN_OFF);
+        assert_eq!(grain_of(Some("1")), GRAIN_ON);
+        assert_eq!(grain_of(Some(" 1 ")), GRAIN_ON);
+        assert_eq!(grain_of(Some("audit")), GRAIN_AUDIT);
+        assert_eq!(grain_of(Some("AUDIT")), GRAIN_AUDIT);
+        assert_eq!(grain_of(Some("0")), GRAIN_OFF);
+        assert_eq!(grain_of(Some("2")), GRAIN_OFF);
+        assert_eq!(grain_of(Some("")), GRAIN_OFF);
+    }
+
+    /// Stamps for parts ([`stamp_as`], `VICTORY_TABLE_GRAIN`): a copy that
+    /// took the page before is given the parts stamped after it, all of them
+    /// for a stamp of all of it, and a part stamp after a stamp of all of it
+    /// still gives all of it to a copy older than that.
+    #[test]
+    fn part_stamps_give_the_parts_stamped_since_and_a_whole_stamp_all() {
+        let _one = crate::watch::one_test_at_a_time();
+        // Far from any real memory and from the other tests' pages.
+        let base = 0x7b40_0000_0000usize;
+        let page = base / PAGE;
+        title_memory_soft(base, PAGE, true);
+        let t0 = crate::watch::next_asking();
+        assert_eq!(grain_parts(page, t0), None, "no parts of its own: all of it");
+        stamp_as(&[page], Some(&[1 << 3]));
+        let t1 = crate::watch::next_asking();
+        assert_eq!(grain_parts(page, t0), Some(1 << 3));
+        assert_eq!(grain_parts(page, t1), None, "nothing since: (all of it, never asked)");
+        stamp_as(&[page], Some(&[1 << 5 | 1 << 6]));
+        assert_eq!(grain_parts(page, t0), Some(1 << 3 | 1 << 5 | 1 << 6));
+        assert_eq!(grain_parts(page, t1), Some(1 << 5 | 1 << 6));
+        // A part notice of nothing (0) or all: a stamp of all of it.
+        stamp_as(&[page], Some(&[0]));
+        assert_eq!(grain_parts(page, t1), None);
+        let t2 = crate::watch::next_asking();
+        stamp_as(&[page], Some(&[1]));
+        assert_eq!(grain_parts(page, t1), Some(GRAIN_WHOLE), "the stamp of all of it is newer than t1");
+        assert_eq!(grain_parts(page, t2), Some(1));
+        stamp_as(&[page], Some(&[GRAIN_WHOLE]));
+        assert_eq!(grain_parts(page, t2), None);
+        stamp_as(&[page], None);
+        assert!(stamp_of(page).is_some_and(|w| w > t2));
+        // Two pages, one by parts and one whole, in one stamp.
+        let t3 = crate::watch::next_asking();
+        title_memory_soft(base + PAGE, PAGE, true);
+        stamp_as(&[page, page + 1], Some(&[1 << 15, GRAIN_WHOLE]));
+        assert_eq!(grain_parts(page, t3), Some(1 << 15));
+        assert_eq!(grain_parts(page + 1, t3), None);
+        // A page that leaves the table takes its parts with it.
+        title_memory_soft(base, 2 * PAGE, false);
+        assert!(stamp_of(page).is_none());
+        assert_eq!(grain_parts(page, 0), None);
+        // A page with no stamp, or not the table's, stamped for parts: all
+        // of it (run grain-audit2).
+        let t4 = crate::watch::next_asking();
+        stamp_as(&[page], Some(&[1 << 4]));
+        assert!(stamp_of(page).is_some_and(|w| w > t4));
+        assert_eq!(grain_parts(page, t4), None);
+        stamp_as(&[page], Some(&[1 << 5]));
+        assert_eq!(grain_parts(page, t4), None, "not the table's");
+        title_memory_soft(base, PAGE, true);
+        let t5 = crate::watch::next_asking();
+        stamp_as(&[page], Some(&[1 << 6]));
+        assert_eq!(grain_parts(page, t5), Some(1 << 6), "the table's again, stamped whole as it came");
+        title_memory_soft(base, PAGE, false);
+        assert!(stamp_of(page).is_none());
+    }
+
+    /// The parts a table page waits with ([`PENDING`]) are those of every
+    /// opening since it began to wait, or-ed; a notice without parts keeps
+    /// them; a notice of all of it, all; the page leaves the set as before.
+    #[test]
+    fn pages_wait_with_the_parts_opened_until_they_settle() {
+        let _one = crate::watch::one_test_at_a_time();
+        let _alone = LOOKS_AGAIN.lock().unwrap_or_else(|e| e.into_inner());
+        let page = 0x7b48_0000_0000usize / PAGE;
+        assert_eq!(pending_parts(page), GRAIN_WHOLE, "not waiting: all of it");
+        assert_eq!(waits_with(page), None);
+        pending_as(&[page], 1);
+        assert_eq!(pending_parts(page), 1);
+        assert_eq!(waits_with(page), Some(1));
+        pending_as(&[page], 1 << 9);
+        pending_as(&[page], 0);
+        assert_eq!(pending_parts(page), 1 | 1 << 9);
+        // Settled as it was looked at: out, and all of it again.
+        let looked = waiting(page, page + 1);
+        assert_eq!(looked.len(), 1);
+        settle(&looked, |_| false);
+        assert_eq!(pending_parts(page), GRAIN_WHOLE);
+        // Opened again after the look: stays, with all its parts.
+        pending_as(&[page], 1 << 2);
+        let looked = waiting(page, page + 1);
+        pending_as(&[page], 1 << 4);
+        settle(&looked, |_| false);
+        assert_eq!(pending_parts(page), 1 << 2 | 1 << 4);
+        // Opened whole: all of it.
+        pending(&[page]);
+        assert_eq!(pending_parts(page), GRAIN_WHOLE);
+        let looked = waiting(page, page + 1);
+        settle(&looked, |_| false);
+        assert!(!PENDING.lock().unwrap().contains_key(&page));
+        assert_eq!(waits_with(page), None);
+    }
+
+    /// `VICTORY_TABLE_GRAIN=1` with renderer port #6: the title's writes
+    /// through the pool open its view by 4 KiB parts, and the copies of the
+    /// heap's table page take only the parts written; a kernel's write to
+    /// a view opened in part opens it whole (all of the page again); at
+    /// `audit` the copies take all of it, as without.
+    #[test]
+    fn pool_writes_with_table_grain_are_taken_by_their_parts() {
+        let _one = crate::watch::one_test_at_a_time();
+        let _alone = LOOKS_AGAIN.lock().unwrap_or_else(|e| e.into_inner());
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_WRITE, MEM_RELEASE, MEM_RESERVE,
+            MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, PAGE_READWRITE, UnmapViewOfFile,
+            VirtualAlloc, VirtualFree,
+        };
+        struct Back;
+        impl Drop for Back {
+            fn drop(&mut self) {
+                GRAIN_IN_TEST.store(u8::MAX, Ordering::Relaxed);
+                crate::watch::PORT_GUARD_IN_TEST.set(false);
+            }
+        }
+        let _back = Back;
+        crate::watch::PORT_GUARD_IN_TEST.set(true);
+        GRAIN_IN_TEST.store(GRAIN_ON, Ordering::Relaxed);
+        use_soft_pages(SoftHooks {
+            read_write: fake_read_write,
+            fault: fake_fault,
+        });
+        // As the test above: a pool of two physical pages, the heap's first
+        // page the table's, showing the pool's first.
+        // SAFETY: a pagefile-backed section of our own.
+        let section = unsafe {
+            CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                PAGE_READWRITE,
+                0,
+                (2 * PAGE) as u32,
+                std::ptr::null(),
+            )
+        };
+        assert!(!section.is_null());
+        // SAFETY: the whole of it.
+        let pool = unsafe { MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, 2 * PAGE) }.Value as usize;
+        assert_ne!(pool, 0);
+        // SAFETY: a plain reservation of our own.
+        let heap = unsafe { VirtualAlloc(std::ptr::null(), 2 * PAGE, MEM_RESERVE, PAGE_READWRITE) }
+            as usize;
+        assert_ne!(heap, 0);
+        crate::inplace::title_memory_view(pool, 2 * PAGE, section as usize, 0);
+        FAKE.lock()
+            .unwrap()
+            .get_or_insert_with(Default::default)
+            .insert(heap, vec![0; PAGE]);
+        crate::watch::title_memory_unmapping(heap, PAGE);
+        title_memory_soft(heap, PAGE, true);
+        crate::watch::title_memory_remapped(heap, PAGE);
+        crate::inplace::title_memory_view(heap, PAGE, section as usize, 0);
+        let page = heap / PAGE;
+        let newer = |answer: &(u64, Vec<(usize, u64)>), than: u64| {
+            answer.1.iter().any(|&(p, w)| p == page && w > than)
+        };
+        let part = |n: usize| pool + n * 4096;
+
+        let first = crate::watch::writes(heap, heap + PAGE, true).expect("the table's");
+        let again = crate::watch::writes(heap, heap + PAGE, true).unwrap();
+        assert!(!newer(&again, first.0), "nothing new");
+        // Writes to parts 3 and 5 (and 3 again): two faults, two parts.
+        // SAFETY: the pool is mapped read-write (read-only for the moment by
+        // guards of ours, which the faults open part by part).
+        unsafe {
+            (part(3) as *mut u64).write_volatile(1);
+            ((part(5) + 8) as *mut u64).write_volatile(2);
+            ((part(3) + 16) as *mut u64).write_volatile(3);
+        }
+        let after = crate::watch::writes(heap, heap + PAGE, true).unwrap();
+        assert!(newer(&after, again.0), "a write through the pool is a change of the heap's page");
+        assert_eq!(crate::watch::parts_written(&[(page, again.0)]), vec![1 << 3 | 1 << 5]);
+        let calm = crate::watch::writes(heap, heap + PAGE, true).unwrap();
+        assert!(!newer(&calm, after.0), "and nothing new after that");
+        assert!(!PENDING.lock().unwrap().contains_key(&page), "settled");
+
+        // Opened in part (part 7), then written by the kernel: whole.
+        // SAFETY: as above.
+        unsafe { (part(7) as *mut u64).write_volatile(4) };
+        let kernel = crate::watch::kernel_writing(pool + 64, 8);
+        // SAFETY: open whole while the kernel writes it.
+        unsafe { ((part(12) + 64) as *mut u64).write_volatile(5) };
+        drop(kernel);
+        let whole = crate::watch::writes(heap, heap + PAGE, true).unwrap();
+        assert!(newer(&whole, calm.0));
+        assert_eq!(crate::watch::parts_written(&[(page, calm.0)]), vec![u16::MAX], "a kernel's write: all of it");
+
+        // At `audit`: noted by parts, taken whole.
+        GRAIN_IN_TEST.store(GRAIN_AUDIT, Ordering::Relaxed);
+        // SAFETY: as above.
+        unsafe { (part(2) as *mut u64).write_volatile(6) };
+        let audited = crate::watch::writes(heap, heap + PAGE, true).unwrap();
+        assert!(newer(&audited, whole.0));
+        assert_eq!(crate::watch::parts_written(&[(page, whole.0)]), vec![u16::MAX]);
+        assert_eq!(grain_parts(page, whole.0), Some(1 << 2), "noted by parts");
+        GRAIN_IN_TEST.store(GRAIN_ON, Ordering::Relaxed);
+
+        // What was written through the pool is in the section (the heap's
+        // view shows it): nothing lost by the parts' protections.
+        // SAFETY: the pool is mapped; reads.
+        unsafe {
+            assert_eq!((part(3) as *const u64).read_volatile(), 1);
+            assert_eq!(((part(3) + 16) as *const u64).read_volatile(), 3);
+            assert_eq!(((part(5) + 8) as *const u64).read_volatile(), 2);
+            assert_eq!(((part(12) + 64) as *const u64).read_volatile(), 5);
+        }
 
         crate::watch::title_memory_unmapping(heap, 2 * PAGE);
         title_memory_soft(heap, PAGE, false);

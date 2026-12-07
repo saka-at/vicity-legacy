@@ -32,6 +32,7 @@ use windows_sys::core::BOOL;
 
 use crate::{HleModule, hle_export};
 
+pub mod cushion;
 mod giveback;
 mod legacy;
 mod soft;
@@ -143,6 +144,9 @@ pub extern "system" fn XMemVirtualAlloc(
             kind |= MEM_WRITE_WATCH;
         }
     }
+    // Memory below 4 GiB: the cushion is given back first, and the free
+    // space told (`VICTORY_LOW4G_CUSHION_MB`).
+    let low = constrained && flags & ADDRESS_32BIT != 0 && cushion::before_low_request(size);
     // SAFETY: the title's own arguments, cleaned of console bits; the
     // parameter points at `requirements`, which outlives the call.
     let at = unsafe {
@@ -160,6 +164,9 @@ pub extern "system" fn XMemVirtualAlloc(
             constrained.into(),
         )
     };
+    if low {
+        cushion::after_low_request(size, at as usize);
+    }
     if at.is_null() {
         let error = std::io::Error::last_os_error();
         if kind & MEM_COMMIT != 0 {
@@ -191,6 +198,12 @@ pub extern "system" fn XMemVirtualAlloc(
     if !at.is_null() && !placeholder {
         victory_gpu::title_memory_allocated(at as usize, size);
     }
+    // The title's heaps (its reservations of its own memory, not the pool's
+    // views): for the memory census (`VICTORY_MEM_CENSUS`), which samples
+    // their pages in the working set. Only kept with the census on.
+    if !at.is_null() && constrained && !placeholder {
+        victory_gpu::title_memory_heap(at as usize, size);
+    }
     // (Grand Theft Auto VI asks for its 32-bit heap with kind 0x42000,
     // without the 64 KiB page bits: not `placeholder` above, though the host
     // makes a placeholder of it all the same.)
@@ -211,6 +224,13 @@ pub extern "system" fn XMemVirtualAlloc(
     if !at.is_null() && asked & WRITE_COMBINED != 0 {
         victory_gpu::title_memory_write_combined(at as usize, size);
     }
+    // The title's write-combined heap (memtype 2, 2,199 MB on a Series X):
+    // the one call of its 23 with this kind, these flags and this
+    // protection. Only noted, for the censuses (`VICTORY_HEAP_CENSUS`,
+    // `VICTORY_MEM_CENSUS`).
+    if !at.is_null() && asked == WC_HEAP_PROTECTION && asked_kind == WC_HEAP_KIND && flags == WC_HEAP_FLAGS {
+        victory_gpu::title_memory_wc_heap(at as usize, size);
+    }
     note_protection(asked, kind, flags, at as usize, size);
     at
 }
@@ -220,6 +240,11 @@ pub extern "system" fn XMemVirtualAlloc(
 const GPU_ONLY_PROTECTION: u32 = 0x2404;
 const GPU_ONLY_KIND: u32 = 0x2040_2000;
 const GPU_ONLY_FLAGS: u64 = 0x23;
+/// What the title asks for its write-combined heap ([`XMemVirtualAlloc`]):
+/// protection, kind (2 MiB pages, commit and reserve), flags.
+const WC_HEAP_PROTECTION: u32 = 0x2404;
+const WC_HEAP_KIND: u32 = 0x2000_3000;
+const WC_HEAP_FLAGS: u64 = 0x283;
 /// The console protection's bit for memory the CPU reaches write-combined.
 const WRITE_COMBINED: u32 = 0x400;
 

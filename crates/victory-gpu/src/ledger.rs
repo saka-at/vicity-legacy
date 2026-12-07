@@ -87,10 +87,35 @@ struct Entry {
     bytes: u64,
     /// Its number among the big ones; 0: not one.
     big: u64,
+    /// Where the CPU maps it, if it is noted there ([`MAPPED`]); 0: not.
+    mapped: usize,
+}
+
+/// With the memory census's split (`VICTORY_MEM_CENSUS=2`): the buffers
+/// shared with the card alive, by where the CPU maps them: their slot and
+/// bytes ([`note_mapped`]).
+static MAPPED: std::sync::LazyLock<Mutex<HashMap<usize, (usize, u64)>>> = std::sync::LazyLock::new(Default::default);
+
+/// [`note`] for a buffer the CPU maps at `mapped`, which the memory census
+/// asks Windows about (`VICTORY_MEM_CENSUS=2`: which allocation it lies in).
+pub(crate) fn note_mapped(object: &impl Interface, slot: usize, bytes: u64, mapped: *mut u8, what: impl FnOnce() -> String) {
+    let mapped = if crate::wccensus::level() >= 2 { mapped as usize } else { 0 };
+    note_at(object, slot, bytes, mapped, what);
+}
+
+/// The buffers noted with [`note_mapped`] alive now: where the CPU maps
+/// each, its maker and bytes.
+pub(crate) fn mapped_now() -> Vec<(usize, String, u64)> {
+    let mapped: Vec<(usize, usize, u64)> = lock(&MAPPED).iter().map(|(&at, &(slot, bytes))| (at, slot, bytes)).collect();
+    let names = lock(&NAMES);
+    mapped
+        .into_iter()
+        .map(|(at, slot, bytes)| (at, names.get(slot).map_or_else(|| "other makers".to_string(), |n| n.0.clone()), bytes))
+        .collect()
 }
 
 impl Entry {
-    fn new(slot: usize, bytes: u64, what: impl FnOnce() -> String) -> Box<Entry> {
+    fn new(slot: usize, bytes: u64, mapped: usize, what: impl FnOnce() -> String) -> Box<Entry> {
         let slot = slot.min(SLOTS - 1);
         let c = &COUNTS[slot];
         c[0].fetch_add(1, Relaxed);
@@ -104,7 +129,10 @@ impl Entry {
         } else {
             0
         };
-        Box::new(Entry { methods: &METHODS.0, references: AtomicU32::new(1), slot, bytes, big })
+        if mapped != 0 {
+            lock(&MAPPED).insert(mapped, (slot, bytes));
+        }
+        Box::new(Entry { methods: &METHODS.0, references: AtomicU32::new(1), slot, bytes, big, mapped })
     }
 }
 
@@ -115,6 +143,14 @@ impl Drop for Entry {
         c[1].fetch_sub(self.bytes, Relaxed);
         if self.big != 0 {
             lock(&BIGS).remove(&self.big);
+        }
+        if self.mapped != 0 {
+            let mut mapped = lock(&MAPPED);
+            // (Only if it is still this buffer's: another may be mapped there
+            // since, if this one was noted again.)
+            if mapped.get(&self.mapped).is_some_and(|&(slot, bytes)| slot == self.slot && bytes == self.bytes) {
+                mapped.remove(&self.mapped);
+            }
         }
     }
 }
@@ -162,12 +198,17 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
 /// `slot`; `what` names it if it is a big one. Noting the same object again
 /// takes the place of the note before (its count goes).
 pub(crate) fn note(object: &impl Interface, slot: usize, bytes: u64, what: impl FnOnce() -> String) {
+    note_at(object, slot, bytes, 0, what);
+}
+
+/// [`note`], with where the CPU maps it (0: not noted there).
+fn note_at(object: &impl Interface, slot: usize, bytes: u64, mapped: usize, what: impl FnOnce() -> String) {
     const KEY: GUID = GUID::from_u128(0x3c1d_9b7e_51a4_4f0e_8e62_a0b5_17c4_d2f9);
     if !on() || bytes == 0 {
         return;
     }
     let Ok(object) = object.cast::<ID3D12Object>() else { return };
-    let made = Box::into_raw(Entry::new(slot, bytes, what));
+    let made = Box::into_raw(Entry::new(slot, bytes, mapped, what));
     // SAFETY: a COM object of ours with one reference, which this takes and
     // drops at the end; the resource takes its own. If the resource does
     // not take it, the drop is its last release: the counts are as before.
@@ -324,7 +365,7 @@ mod tests {
 
     /// An entry as `note` makes it, released as the resource would.
     fn noted(slot: usize, bytes: u64, what: &str) -> *mut c_void {
-        Box::into_raw(Entry::new(slot, bytes, || what.to_owned())).cast()
+        Box::into_raw(Entry::new(slot, bytes, 0, || what.to_owned())).cast()
     }
 
     #[test]

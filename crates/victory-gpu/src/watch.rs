@@ -583,8 +583,12 @@ pub(crate) fn parts_written(pages: &[(usize, u64)]) -> Vec<u16> {
         .iter()
         .map(|&(page, taken)| {
             // A page the runtime's table changed since (`crate::soft`): all of
-            // it (its notes here may be of what was mapped there before).
+            // it (its notes here may be of what was mapped there before); with
+            // `VICTORY_TABLE_GRAIN=1` the parts its stamps since were for.
             if crate::soft::stamp_of(page).is_some_and(|w| w > taken) {
+                if crate::soft::table_grain() == crate::soft::GRAIN_ON {
+                    return crate::soft::grain_parts(page, taken).unwrap_or(WHOLE);
+                }
                 return WHOLE;
             }
             j.notes.parts_since(page, taken)
@@ -1752,6 +1756,8 @@ impl Drop for OurWriteGuard {
 
 /// Begins a direct write of ours into title memory `[at, at + len)`.
 pub(crate) fn our_write_guard(at: usize, len: usize) -> OurWriteGuard {
+    // (Final ranges there end before the write, `crate::finals`.)
+    crate::finals::wrote(at, len);
     if len != 0 && our_writes_noted() {
         OUR_WRITES_ACTIVE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
@@ -1760,6 +1766,8 @@ pub(crate) fn our_write_guard(at: usize, len: usize) -> OurWriteGuard {
 
 /// Notes that our own code directly wrote or remapped `[at, at + len)`.
 pub(crate) fn note_our_write(at: usize, len: usize) {
+    // (Our writes, landings, remaps and frees end final ranges, `crate::finals`.)
+    crate::finals::wrote(at, len);
     if len == 0 || !our_writes_noted() {
         return;
     }
@@ -1804,6 +1812,9 @@ fn note_beside_write(spans: &[(usize, usize)], aliases: &[(usize, Vec<usize>)]) 
 /// nothing for the write watch to know: fills made ahead from it are made
 /// again.
 pub(crate) fn note_other_bytes(at: usize, len: usize) {
+    // (The card's writes in place end final ranges there, `crate::finals`;
+    // the finals port did not need it, as no chunk was in place then.)
+    crate::finals::wrote(at, len);
     if len != 0 && our_writes_noted() {
         note_beside_write(&[(at, len)], &elsewhere(at, len));
     }
@@ -1813,6 +1824,8 @@ pub(crate) fn note_other_bytes(at: usize, len: usize) {
 /// made ahead from there are made again. (No lock is taken: the runtime holds
 /// its table's.)
 pub(crate) fn note_other_pages(at: usize, len: usize) {
+    // (Other pages there: nothing there is final, `crate::finals`.)
+    crate::finals::wrote(at, len);
     if len != 0 {
         note_beside_write(&[(at, len)], &[]);
     }
@@ -3082,7 +3095,7 @@ pub(crate) fn nothing_put(block: usize) -> bool {
 
 /// The title is about to write block by block around `at`: as by a fault.
 pub(crate) fn opened_for_writing(at: usize) {
-    open_faulted(at);
+    open_faulted_as(at, false);
 }
 
 /// Opens the guarded block at `at` for a write of the title's that faulted
@@ -3094,6 +3107,13 @@ pub(crate) fn opened_for_writing(at: usize) {
 /// and of its page's other views are waited for, in order: the block's state
 /// is changed by nobody else meanwhile, and other faults go on beside this.
 fn open_faulted(at: usize) -> (usize, std::time::Duration) {
+    open_faulted_as(at, true)
+}
+
+/// [`open_faulted`]; `fault`: a write of the title's faulted at `at` (with
+/// `VICTORY_TABLE_GRAIN`, a view of the runtime's table's pages is opened for
+/// the 4 KiB part written, [`open_part`]), not one about to be made.
+fn open_faulted_as(at: usize, fault: bool) -> (usize, std::time::Duration) {
     let block = at / BLOCK;
     let began = std::time::Instant::now();
     if !port_guard() {
@@ -3108,7 +3128,7 @@ fn open_faulted(at: usize) -> (usize, std::time::Duration) {
     let g = guards_shared();
     let waited = began.elapsed();
     port6_count(P6_FAULT_WAIT_NS, waited.as_nanos() as u64);
-    let opened = open_one_shared(&g, block);
+    let opened = open_one_shared(&g, block, fault.then_some(at));
     if opened != 0 {
         g.opened(block);
         port6_count(P6_FAULTS, 1);
@@ -3120,12 +3140,24 @@ fn open_faulted(at: usize) -> (usize, std::time::Duration) {
 /// clean) while holding [`GUARDS`] shared and the claims of the block and its
 /// aliases in sorted order. Returns 1 if `block` was guarded and opened, 0
 /// otherwise.
-fn open_one_shared(g: &Guards, block: usize) -> usize {
+///
+/// `fault`: where a write of the title's faulted (`VICTORY_TABLE_GRAIN`: a
+/// view guarded for the runtime's table's pages is opened for that 4 KiB part
+/// alone, [`open_part`], and a block so opened for another part when it is
+/// written there, [`open_part_more`]); `None` (a kernel's write to come): a
+/// block opened in part is opened whole ([`open_part_whole`]).
+fn open_one_shared(g: &Guards, block: usize, fault: Option<usize>) -> usize {
     let mut views: Vec<usize> = vec![block];
     loop {
         let _claims = Claims::wait_for(&views);
         if !g.protected.contains(block) {
-            return 0;
+            if !PARTIAL_BITS.any(block, block + 1) {
+                return 0;
+            }
+            return match fault {
+                Some(at) => open_part_more(block, at),
+                None => open_part_whole(block),
+            };
         }
         let given = if g.aliased.contains(block) {
             // (The views as the table has them now, as `open` looks them up;
@@ -3144,8 +3176,209 @@ fn open_one_shared(g: &Guards, block: usize) -> usize {
         } else {
             None
         };
+        if let (Some(at), Some(given)) = (fault, given.as_deref())
+            && grain_opens()
+            && open_one_view()
+            && open_part(g, block, at, given)
+        {
+            return 1;
+        }
         return open_given(g, block * BLOCK, (block + 1) * BLOCK, given.as_deref());
     }
+}
+
+/// Whether a write of the title's to a view guarded for the runtime's
+/// table's pages opens it by 4 KiB parts ([`open_part`]):
+/// `VICTORY_TABLE_GRAIN` on or at `audit` (`crate::soft::table_grain`), with
+/// renderer port #6 (whose claims keep a block's parts and protection
+/// together).
+fn grain_opens() -> bool {
+    crate::soft::table_grain() != crate::soft::GRAIN_OFF && port_guard()
+}
+
+/// Blocks opened by 4 KiB parts ([`open_part`]): the parts made writable, a
+/// bit each. A block is here exactly while its other parts are read-only by
+/// our hand and it is noted open: who makes it read-only (or writable) whole
+/// takes it out ([`partial_forget`]). Changed holding the block's claim.
+static PARTIAL: std::sync::Mutex<std::collections::BTreeMap<usize, u16>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+/// The blocks in [`PARTIAL`]: set before the entry is made, cleared after it
+/// goes.
+static PARTIAL_BITS: Bits = Bits::new();
+
+/// Since the last grain line (`crate::shadow`): blocks opened for a part,
+/// further parts opened, blocks opened in part made writable whole (a
+/// kernel's write, a change of mapping, no table page any more), blocks
+/// opened in part made read-only again, and their parts.
+static GRAIN_COUNTS: Counts<5> = Counts::new();
+
+/// [`GRAIN_COUNTS`], taken.
+pub(crate) fn grain_counts() -> [u64; 5] {
+    GRAIN_COUNTS.take()
+}
+
+/// The parts of `block` opened ([`PARTIAL`]), if it is opened in part.
+fn partial_get(block: usize) -> Option<u16> {
+    if !PARTIAL_BITS.any(block, block + 1) {
+        return None;
+    }
+    PARTIAL.lock().unwrap_or_else(|e| e.into_inner()).get(&block).copied()
+}
+
+/// Notes `parts` of `block` opened ([`PARTIAL`]), before they are writable.
+fn partial_note(block: usize, parts: u16) {
+    PARTIAL_BITS.set(block);
+    *PARTIAL.lock().unwrap_or_else(|e| e.into_inner()).entry(block).or_insert(0) |= parts;
+}
+
+/// `block`'s protection is changed whole (read-only, or writable): it is no
+/// longer opened in part. Its parts, if it was.
+fn partial_forget(block: usize) -> Option<u16> {
+    if !PARTIAL_BITS.any(block, block + 1) {
+        return None;
+    }
+    let parts = PARTIAL.lock().unwrap_or_else(|e| e.into_inner()).remove(&block);
+    PARTIAL_BITS.clear(block);
+    if let Some(parts) = parts {
+        GRAIN_COUNTS.add(3, 1);
+        GRAIN_COUNTS.add(4, u64::from(parts.count_ones()));
+    }
+    parts
+}
+
+/// [`partial_forget`] of the blocks `[first, last)`.
+fn partial_forget_in(first: usize, last: usize) {
+    if !PARTIAL_BITS.any(first, last) {
+        return;
+    }
+    let blocks: Vec<usize> = PARTIAL_BITS.set_in(first, last).collect();
+    for block in blocks {
+        partial_forget(block);
+    }
+}
+
+thread_local! {
+    /// The parts of the block [`alias_read_only`] made read-only last on
+    /// this thread, if it was opened in part ([`guard_soft_aliases_in`]).
+    static FORGOT: std::cell::Cell<Option<u16>> = const { std::cell::Cell::new(None) };
+}
+
+/// Makes 4 KiB `part` of `block` (`at % BLOCK / KERNEL_PAGE`) writable, the
+/// rest left read-only by our hand: whether it was (or is) read-only, as
+/// [`unguard`] checks the protection it found.
+fn part_writable(block: usize, part: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
+    let at = block * BLOCK + part * KERNEL_PAGE;
+    let mut old = 0;
+    let counted = protect_counted();
+    // SAFETY: a part of a block we made read-only.
+    let done = unsafe { VirtualProtect(at as *const _, KERNEL_PAGE, PAGE_READWRITE, &mut old) } != 0;
+    protect_count(counted);
+    if done && !matches!(old, PAGE_READONLY | PAGE_READWRITE) {
+        // Not what we left there: as it was.
+        // SAFETY: as above.
+        unsafe { VirtualProtect(at as *const _, KERNEL_PAGE, old, &mut old) };
+        return false;
+    }
+    done
+}
+
+/// Makes `block` writable whole (one opened in part).
+fn block_writable(block: usize) {
+    use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
+    let mut old = 0;
+    // SAFETY: a block opened in part by us: its parts read-only by our hand
+    // or writable.
+    unsafe {
+        if VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READWRITE, &mut old) != 0
+            && !matches!(old, PAGE_READONLY | PAGE_READWRITE)
+        {
+            VirtualProtect((block * BLOCK) as *const _, BLOCK, old, &mut old);
+        }
+    }
+}
+
+/// `VICTORY_TABLE_GRAIN` ([`grain_opens`]): [`open_given`] of guarded, aliased
+/// `block` for a write of the title's that faulted at `at`, with
+/// [`open_one_view`] (`given`: the block and its page's other views, whose
+/// claims are held): the same notes, but only the 4 KiB part written is made
+/// writable, and the table's pages of its physical page wait with that part
+/// (`crate::soft::view_part_opened`). The block is noted opened, as any; its
+/// other parts stay read-only, and a write to one opens it too
+/// ([`open_part_more`]). False, nothing done, if no table page shows the
+/// page: the caller opens it as before.
+///
+/// What the title writes through the pool view of a page is a little of it,
+/// and the table's pages were stamped whole for it: their copies took all of
+/// 64 KiB again (run copyB census-1, the club: ~370 blocks a frame, 22.7 MB
+/// of 24 MB taken as the copy held it).
+fn open_part(g: &Guards, block: usize, at: usize, given: &[usize]) -> bool {
+    let part = at % BLOCK / KERNEL_PAGE;
+    // The table's pages first, before the part can be written.
+    if !crate::soft::view_part_opened(block * BLOCK, 1 << part) {
+        return false;
+    }
+    // As [`open_given`] with one view opened, and [`unguard`] of the block.
+    g.aliased.remove(block);
+    for &other in given {
+        g.clean.remove(other);
+        PUBLISHED.clear(other);
+    }
+    g.protected.remove(block);
+    g.clean.remove(block);
+    PUBLISHED.clear(block);
+    partial_note(block, 1 << part);
+    #[cfg(test)]
+    in_flight(Step::Opening);
+    if !part_writable(block, part) {
+        // Not ours to open by parts: whole, as [`unguard`] would.
+        partial_forget(block);
+        block_writable(block);
+    }
+    PROTECTED.clear(block);
+    GRAIN_COUNTS.add(0, 1);
+    true
+}
+
+/// A write of the title's faulted at `at`, in `block`, opened in part
+/// ([`open_part`]) and not guarded since (its claim held): its part opened
+/// too, the table's pages told first. 1 if a part was opened, 0 if the part
+/// is open already (another thread's write opened it: the store is made
+/// again) or the block is not opened in part.
+fn open_part_more(block: usize, at: usize) -> usize {
+    let part = at % BLOCK / KERNEL_PAGE;
+    let Some(parts) = partial_get(block) else {
+        return 0;
+    };
+    if parts >> part & 1 != 0 {
+        return 0;
+    }
+    if !crate::soft::view_part_opened(block * BLOCK, 1 << part) {
+        // No table page shows its page any more: whole.
+        partial_forget(block);
+        block_writable(block);
+        GRAIN_COUNTS.add(2, 1);
+        return 1;
+    }
+    partial_note(block, 1 << part);
+    if !part_writable(block, part) {
+        partial_forget(block);
+        block_writable(block);
+    }
+    GRAIN_COUNTS.add(1, 1);
+    1
+}
+
+/// A block opened in part ([`open_part`]), its claim held, is to be written
+/// by the kernel (which does not fault into our handler) or shows something
+/// new: writable whole, the table's pages told of all of it. 1 if it was.
+fn open_part_whole(block: usize) -> usize {
+    if partial_forget(block).is_none() {
+        return 0;
+    }
+    crate::soft::view_opened(block * BLOCK, BLOCK);
+    block_writable(block);
+    GRAIN_COUNTS.add(2, 1);
+    1
 }
 
 /// Opens all guarded blocks of `[start, end)` while holding [`GUARDS`] shared
@@ -3166,7 +3399,14 @@ fn open_range_shared(g: &Guards, start: usize, end: usize) -> usize {
     }
     let mut opened = 0;
     for block in PROTECTED.set_in(first, last) {
-        opened += open_one_shared(g, block);
+        opened += open_one_shared(g, block, None);
+    }
+    // `VICTORY_TABLE_GRAIN`: blocks opened by parts, writable whole.
+    if PARTIAL_BITS.any(first, last) {
+        let blocks: Vec<usize> = PARTIAL_BITS.set_in(first, last).collect();
+        for block in blocks {
+            opened += open_one_shared(g, block, None);
+        }
     }
     opened
 }
@@ -3922,6 +4162,8 @@ pub(crate) fn landing(at: usize, len: usize) {
 /// Returns the note's number, and for each 64 KiB block noted the number of
 /// the block's last write before (0: none is known).
 pub(crate) fn landed_beside(pages: &[usize], spans: &[(usize, usize)]) -> (u64, Vec<(usize, u64)>) {
+    // (Shader writes put back or made in place end final ranges, `crate::finals`.)
+    spans.iter().for_each(|&(at, len)| crate::finals::wrote(at, len));
     // The same pages at other addresses: copies of the memory there have not
     // what was put in either.
     let elsewhere: Vec<(usize, Vec<usize>)> = spans.iter().flat_map(|&(at, len)| elsewhere(at, len)).collect();
@@ -4629,6 +4871,7 @@ fn alias_ahead(g: &Guards, block: usize, claims: Option<&mut Claims>) -> Option<
 fn alias_made_read_only(g: &Guards, block: usize) {
     #[cfg(test)]
     in_flight(Step::AliasReadOnly);
+    partial_forget(block);
     g.protected.insert(block);
     #[cfg(feature = "diagnostics")]
     crate::faultbook::note(crate::faultbook::What::Alias, block, 0, 0);
@@ -4654,6 +4897,8 @@ fn alias_read_only(g: &Guards, block: usize) -> (bool, bool) {
     if done && matches!(old, PAGE_READWRITE | PAGE_READONLY) {
         #[cfg(test)]
         in_flight(Step::AliasReadOnly);
+        // (Opened by parts until now: which, for [`guard_soft_aliases_in`].)
+        FORGOT.set(partial_forget(block));
         g.protected.insert(block);
         #[cfg(feature = "diagnostics")]
         crate::faultbook::note(crate::faultbook::What::Alias, block, 0, 0);
@@ -4965,6 +5210,12 @@ fn guard_soft_aliases_in(start: usize, end: usize, pages: &mut Vec<(usize, usize
     }
     install();
     let mut written = Vec::new();
+    // `VICTORY_TABLE_GRAIN` ([`grain_opens`]): for each page of `written`,
+    // whether each view of it found open was opened by parts until now (as
+    // found under its claim): then the page is stamped for the parts it
+    // waits with (`crate::soft::pending_parts`), else whole.
+    let grain = grain_opens();
+    let mut grained: Vec<bool> = Vec::new();
     let mut each = |g: &Guards, mut claims: Option<&mut Claims>| {
         // With `VICTORY_GUARD_RUNS=1`: the views' changes at the end, by runs
         // ([`AliasBatch`]); per page its place there.
@@ -4992,27 +5243,43 @@ fn guard_soft_aliases_in(start: usize, end: usize, pages: &mut Vec<(usize, usize
                 continue;
             }
             let (mut covered, mut opened) = (true, false);
+            let mut by_parts = grain;
             for &other in others {
                 // Read-only since before (or a page of the table itself,
                 // which faults): nothing came through it unseen. (As found
                 // under the block's claim.)
+                if grain {
+                    FORGOT.set(None);
+                }
                 let (now, guarded) = protect_alias_was(g, other / BLOCK, claims.as_deref_mut());
+                if grain {
+                    let block = other / BLOCK;
+                    if now && !guarded {
+                        // Made read-only now: opened by parts until then?
+                        by_parts &= FORGOT.take().is_some();
+                    } else if !now {
+                        // Left open (resting): opened by parts, its claim held?
+                        by_parts &= claims.as_deref().is_some_and(|c| c.holds(block)) && partial_get(block).is_some();
+                    }
+                }
                 covered &= now;
                 opened |= now && !guarded;
             }
             if !covered || opened {
                 written.push((page, opened, covered));
+                grained.push(by_parts);
             }
         }
         if let Some(batch) = batch {
             table_pages_answered(batch, g, &asked, &mut written);
+            grained.resize(written.len(), false);
         }
     };
     if port_guard() {
         let g = guards_timed_shared();
         let mut claims = Claims::none();
         each(&g, Some(&mut claims));
-        stamp_soft_written(&written);
+        stamp_soft_written_as(&written, &grained);
     } else {
         let g = guards_timed();
         each(&g, None);
@@ -5058,6 +5325,21 @@ fn stamp_soft_written(written: &[(usize, bool, bool)]) {
     }
     let pages: Vec<usize> = written.iter().map(|w| w.0 / BLOCK).collect();
     crate::soft::stamp_now(&pages);
+}
+
+/// [`stamp_soft_written`]; `grained` (one for each, `VICTORY_TABLE_GRAIN`):
+/// whether the page is stamped for the parts it waits with
+/// (`crate::soft::pending_parts`), every view of it found open having been
+/// opened by parts ([`open_part`]).
+fn stamp_soft_written_as(written: &[(usize, bool, bool)], grained: &[bool]) {
+    if !grained.iter().any(|&g| g) {
+        stamp_soft_written(written);
+        return;
+    }
+    let pages: Vec<usize> = written.iter().map(|w| w.0 / BLOCK).collect();
+    let parts: Vec<u16> =
+        pages.iter().zip(grained).map(|(&page, &g)| if g { crate::soft::pending_parts(page) } else { crate::soft::GRAIN_WHOLE }).collect();
+    crate::soft::stamp_now_parts(&pages, &parts);
 }
 
 /// [`guard_soft_aliases`] as it was before [`soft_guard_quick`].
@@ -5209,6 +5491,8 @@ fn protect_here(g: &Guards, from: usize, to: usize) {
         done
     };
     let note = |g: &Guards, from: usize, to: usize| {
+        // (Blocks opened by parts are read-only whole from here on.)
+        partial_forget_in(from, to);
         g.protected.insert_all(from..to);
         g.clean.insert_all(from..to);
     };
@@ -5651,6 +5935,7 @@ fn unguard(g: &Guards, blocks: &[usize]) {
         g.protected.remove(block);
         g.clean.remove(block);
         PUBLISHED.clear(block);
+        partial_forget(block);
         // (What opened it through `open_given` told the table's pages of the
         // view it took out of `aliased`.)
         if g.aliased.contains(block) {
@@ -5703,7 +5988,7 @@ pub fn writing(at: usize, len: usize) {
     // The length is the title's (`fread`'s size times count, saturated).
     let end = at.saturating_add(len);
     let last = end.div_ceil(BLOCK);
-    if !light() || PROTECTED.any(at / BLOCK, last) {
+    if !light() || PROTECTED.any(at / BLOCK, last) || PARTIAL_BITS.any(at / BLOCK, last) {
         let opened = if port_guard() {
             let g = guards_timed_shared();
             open_range_shared(&g, at, end)
@@ -5758,7 +6043,7 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
     }
     if port_guard() {
         let g = guards_timed_shared();
-        if PROTECTED.any(first, last) {
+        if PROTECTED.any(first, last) || PARTIAL_BITS.any(first, last) {
             open_range_shared(&g, at, end);
         }
         let has_absent = len != 0 && g.absent.range(first..last).next().is_some();
@@ -6010,6 +6295,7 @@ impl Drop for Remapping {
         if CHANGING.replace((false, false)).1 {
             guards().changing.clear();
         }
+        CHANGE_OPENED.store(0, std::sync::atomic::Ordering::Relaxed);
         CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
@@ -6017,6 +6303,120 @@ impl Drop for Remapping {
 /// How often the runtime began or ended a change of what title memory
 /// shows: odd while one is under way.
 static CHANGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// For the hang report ([`change_state`]): when the change under way began
+/// (microseconds past [`since_start`], plus one; 0: none), and the thread
+/// that holds it.
+static CHANGE_OPENED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CHANGE_HOLDER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Microseconds since the first time asked, plus one (never 0).
+fn since_start() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64 + 1
+}
+
+/// How long the change of mapping under way has been, in milliseconds
+/// (0 with none).
+fn change_open_ms() -> f64 {
+    match CHANGE_OPENED.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => 0.0,
+        at => since_start().saturating_sub(at) as f64 / 1000.0,
+    }
+}
+
+/// Whether this thread holds the change of mapping under way
+/// ([`Remapping`]): one it waited for would never end while it waits.
+pub(crate) fn holding_change() -> bool {
+    CHANGING.get().0
+}
+
+/// For the hang report: whether a change of mapping is under way, since
+/// when and on which thread, and the waits for one that ran their full
+/// second ([`change_done`]), by thread.
+pub(crate) fn change_state() -> String {
+    let n = changes();
+    let state = if n.is_multiple_of(2) {
+        format!("none open (count {n:#x})")
+    } else {
+        format!(
+            "open for {:.1} ms, held by thread {} (count {n:#x})",
+            change_open_ms(),
+            CHANGE_HOLDER.load(std::sync::atomic::Ordering::Relaxed)
+        )
+    };
+    let waits = match FULL_WAITS.try_lock() {
+        Ok(w) => full_waits_text(&w),
+        Err(std::sync::TryLockError::Poisoned(p)) => full_waits_text(&p.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => "(their lock held)".to_owned(),
+    };
+    let title = FULL_WAITS_TITLE.load(std::sync::atomic::Ordering::Relaxed);
+    format!("{state}; waits of a full second for its end: {waits}, title threads' faults {title}")
+}
+
+/// Waits for the end of a change of mapping that ran their full second
+/// ([`change_done`]), by the waiting thread's name.
+static FULL_WAITS: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
+
+/// As [`FULL_WAITS`], of title threads whose access faulted ([`came_back`]:
+/// counted only, nothing taken in the handler).
+static FULL_WAITS_TITLE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+thread_local! {
+    /// This thread's waits that ran their full second ([`full_waits_here`]).
+    static FULL_HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// This thread's waits for the end of a change of mapping that ran their
+/// full second, since it began.
+pub(crate) fn full_waits_here() -> u64 {
+    FULL_HERE.get()
+}
+
+fn full_waits_text(w: &[(String, u64)]) -> String {
+    if w.is_empty() {
+        return "none".to_owned();
+    }
+    w.iter().map(|(name, n)| format!("{name} {n}")).collect::<Vec<_>>().join(", ")
+}
+
+/// A wait in [`change_done`] ran its full second, the change still open:
+/// counted by the thread's name, said at the 1st, 2nd, 4th and so on of a
+/// thread. `tell`: not on a title thread in the fault handler (nothing
+/// taken there but the count).
+fn waited_full_second(tell: bool) {
+    FULL_HERE.set(FULL_HERE.get() + 1);
+    if !tell {
+        FULL_WAITS_TITLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return;
+    }
+    let name = std::thread::current().name().map_or_else(
+        // SAFETY: a plain query of this thread.
+        || format!("thread {}", unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }),
+        str::to_owned,
+    );
+    let n = {
+        let mut w = FULL_WAITS.lock().unwrap_or_else(|e| e.into_inner());
+        match w.iter_mut().find(|(t, _)| *t == name) {
+            Some((_, n)) => {
+                *n += 1;
+                *n
+            }
+            None => {
+                w.push((name.clone(), 1));
+                1
+            }
+        }
+    };
+    if n.is_power_of_two() {
+        tracing::warn!(
+            "a wait for the end of a change of mapping ran its full second: {name}, {n} such waits on this thread (the change \
+             open {:.1} ms, held by thread {})",
+            change_open_ms(),
+            CHANGE_HOLDER.load(std::sync::atomic::Ordering::Relaxed)
+        );
+    }
+}
 
 thread_local! {
     /// This thread holds [`Remapping`]; and put blocks in
@@ -6033,10 +6433,29 @@ pub(crate) fn changes() -> u64 {
 /// said `since`. If the runtime changed a mapping in that time, the pages
 /// may have been away for that moment only ([`MAPPING`]): again, when the
 /// change is done. Whether `f` did it.
-pub(crate) fn again_after_change(since: u64, mut f: impl FnMut() -> bool) -> bool {
+///
+/// On the thread that holds the change itself ([`holding_change`]) nothing
+/// is waited for: it cannot end while that thread waits.
+pub(crate) fn again_after_change(since: u64, f: impl FnMut() -> bool) -> bool {
+    again_after_change_told(since, f, true)
+}
+
+/// [`again_after_change`] with no wait: again only if a change that was
+/// under way, or begun, since `since` is over now. For a caller that has
+/// waited a full second already ([`full_waits_here`]).
+pub(crate) fn again_if_changed(since: u64, mut f: impl FnMut() -> bool) -> bool {
+    let now = changes();
+    now != since && now.is_multiple_of(2) && f()
+}
+
+/// [`again_after_change`]; `tell`: as [`waited_full_second`].
+fn again_after_change_told(since: u64, mut f: impl FnMut() -> bool, tell: bool) -> bool {
+    if holding_change() {
+        return false;
+    }
     let mut since = since;
     for _ in 0..4 {
-        let now = change_done();
+        let now = change_done(tell);
         if now == since {
             return false;
         }
@@ -6064,8 +6483,9 @@ pub(crate) fn change_over() {
     }
 }
 
-/// [`changes`], when no change is under way (or one has been for a second).
-fn change_done() -> u64 {
+/// [`changes`], when no change is under way (or one has been for a second:
+/// counted, [`waited_full_second`]).
+fn change_done(tell: bool) -> u64 {
     let mut tries = 0;
     let mut started = None;
     loop {
@@ -6079,6 +6499,7 @@ fn change_done() -> u64 {
             continue;
         }
         if started.get_or_insert_with(std::time::Instant::now).elapsed().as_secs() >= 1 {
+            waited_full_second(tell);
             return now;
         }
         // SAFETY: gives the processor to another thread.
@@ -6108,7 +6529,7 @@ fn came_back(at: usize, write: bool) -> bool {
         open_faulted(at).0 != 0 || writable(at)
     };
     let before = changes();
-    if there() || again_after_change(before, there) {
+    if there() || again_after_change_told(before, there, false) {
         MET.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return true;
     }
@@ -6160,6 +6581,9 @@ pub fn title_memory_remapping() -> Remapping {
         }
     }
     let changing = MAPPING.write().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: a plain query of this thread.
+    CHANGE_HOLDER.store(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }, std::sync::atomic::Ordering::Relaxed);
+    CHANGE_OPENED.store(since_start(), std::sync::atomic::Ordering::Relaxed);
     CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     CHANGING.set((true, false));
     Remapping(changing)
@@ -6207,7 +6631,18 @@ pub fn title_memory_remapped(at: usize, len: usize) {
     crate::synctell::told(at, len, crate::synctell::Who::Mapper);
     note_our_write(at, len);
     crate::texback::remapped(at, len);
-    open(&title_memory_changed(at, len), at, at.saturating_add(len));
+    let g = title_memory_changed(at, len);
+    open(&g, at, at.saturating_add(len));
+    // `VICTORY_TABLE_GRAIN`: what was opened by parts there is writable whole
+    // (with the guards alone: no claim is held of it).
+    let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+    if PARTIAL_BITS.any(first, last) {
+        let blocks: Vec<usize> = PARTIAL_BITS.set_in(first, last).collect();
+        for block in blocks {
+            open_part_whole(block);
+        }
+    }
+    drop(g);
 }
 
 /// The runtime is about to unmap title memory `[at, at + len)`: it is
@@ -6240,6 +6675,8 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
         PUBLISHED.clear(block);
         PROTECTED.clear(block);
     }
+    // (Its protection goes with it: so do the parts opened, `VICTORY_TABLE_GRAIN`.)
+    partial_forget_in(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
 }
 
 /// The title is about to free or decommit memory of its own,
@@ -6256,6 +6693,10 @@ pub fn title_memory_freed(at: usize, len: usize) {
     }
     gpu_only_freed(at, len);
     write_combined_freed(at, len);
+    // (`VICTORY_TABLE_GRAIN`: the parts opened there are of the memory gone.)
+    if len != 0 {
+        partial_forget_in(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+    }
     // Title memory in place there (`crate::inplace`): let go first, so the
     // heap on its pages does not refuse the call. (Asked of Windows only
     // with something in place.)

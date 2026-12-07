@@ -19,39 +19,118 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 
-/// Blocks of this many bytes and more are asked of the system directly.
+/// Blocks of this many bytes and more are asked of the system directly
+/// (unless `VICTORY_BIG_KB` says less, [`Decision`]).
 pub(crate) const BIG: usize = 1 << 20;
-/// The system's granularity: alignments up to it are met.
+/// The system's granularity: alignments up to it are met. Also the least
+/// threshold `VICTORY_BIG_KB` sets.
 const GRANULE: usize = 64 << 10;
 
-/// Bit 0: decided; bit 1: blocks asked directly; bit 2: kept for reuse
-/// ([`kept`]). Decided once, at the first allocation that asks.
-static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-
-fn state() -> u8 {
-    use std::sync::atomic::Ordering::Relaxed;
-    let state = ON.load(Relaxed);
-    if state & 1 != 0 {
-        return state;
-    }
-    let mut decided = 1;
-    if !switched_off("VICTORY_BIG_DIRECT") {
-        decided |= 2;
-        if !switched_off("VICTORY_BIG_KEEP") {
-            decided |= 4;
-        }
-    }
-    // (Before the decision is seen: nothing keeps a block until then.)
-    if let Some(mb) = env_number("VICTORY_BIGALLOC_KEEP_MB") {
-        KEPT_MOST.store(mb.saturating_mul(1 << 20), Relaxed);
-    }
-    // The first reader decides; every later call sees that.
-    let _ = ON.compare_exchange(0, decided, Relaxed, Relaxed);
-    ON.load(Relaxed)
+/// What the allocator does, decided once ([`decision`]) and never changed
+/// after: whether blocks are asked directly (`VICTORY_BIG_DIRECT`, on) and
+/// kept for reuse (`VICTORY_BIG_KEEP`, on), the size from which they are
+/// asked directly (`threshold`: `VICTORY_BIG_KB=<n>`, n KiB from 64 to 1024;
+/// [`BIG`] unless set) and the most bytes kept in each of the two groups
+/// (`kept_most`: `VICTORY_BIGALLOC_KEEP_MB`, [`KEPT_BYTES`] unless set).
+///
+/// A block's release is told whether it is a direct one by its size alone,
+/// so the threshold must be the same for its making and its release: all of
+/// it is published as one value by the first thread to decide, and every
+/// thread routes by that value only, also one that decided otherwise
+/// meanwhile (a variable changed while two threads read it).
+///
+/// Blocks of 64 KiB to 1 MiB come from the process heap otherwise, and they
+/// are the heap's churn: 3,840 alive (781 MB) and some 355,000 made in 420 s
+/// of the downtown flight, most by the lists' table maps, window refreshes
+/// and the heap pass (`flight-memory-fable-1206.md`, A3). Asked directly
+/// they leave the heap, and those let go are kept by size class
+/// ([`keep`]) so that the next of their class costs no call of the system.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Decision {
+    direct: bool,
+    keep: bool,
+    threshold: usize,
+    kept_most: usize,
 }
 
-fn on() -> bool {
-    state() & 2 != 0
+impl Decision {
+    /// One word: bit 0 decided, bit 1 direct, bit 2 kept; bits 8 to 23 the
+    /// threshold in KiB; bits 32 to 63 the most kept in MiB.
+    fn pack(self) -> u64 {
+        1 | u64::from(self.direct) << 1
+            | u64::from(self.keep) << 2
+            | ((self.threshold >> 10) as u64 & 0xffff) << 8
+            | ((self.kept_most >> 20).min(u32::MAX as usize) as u64) << 32
+    }
+
+    fn unpack(word: u64) -> Decision {
+        Decision {
+            direct: word & 2 != 0,
+            keep: word & 4 != 0,
+            threshold: (((word >> 8) & 0xffff) as usize) << 10,
+            kept_most: ((word >> 32) as usize) << 20,
+        }
+    }
+
+    /// Whether a block of `layout` is asked of the system directly by this
+    /// decision: of the threshold or more, aligned to at most 64 KiB.
+    fn routes(self, layout: &Layout) -> bool {
+        self.direct && layout.size() >= self.threshold && layout.align() <= GRANULE
+    }
+}
+
+/// The decision from the switches' values: `VICTORY_BIG_DIRECT=0`,
+/// `VICTORY_BIG_KEEP=0`, `VICTORY_BIG_KB`, `VICTORY_BIGALLOC_KEEP_MB`.
+fn decide(direct_off: bool, keep_off: bool, big_kb: Option<usize>, keep_mb: Option<usize>) -> Decision {
+    Decision {
+        direct: !direct_off,
+        keep: !direct_off && !keep_off,
+        threshold: threshold_for(big_kb),
+        kept_most: keep_mb.map_or(KEPT_BYTES, |mb| mb.min(u32::MAX as usize) << 20),
+    }
+}
+
+/// The published decision ([`Decision::pack`]; 0 until decided).
+static DECISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Publishes `mine` in `cell` unless a decision is there already; the one
+/// that holds, either way.
+fn publish(cell: &std::sync::atomic::AtomicU64, mine: u64) -> u64 {
+    use std::sync::atomic::Ordering::{AcqRel, Acquire};
+    match cell.compare_exchange(0, mine, AcqRel, Acquire) {
+        Ok(_) => mine,
+        Err(won) => won,
+    }
+}
+
+/// The decision, made at the first allocation that asks, without
+/// allocating.
+fn decision() -> Decision {
+    let word = DECISION.load(std::sync::atomic::Ordering::Acquire);
+    if word & 1 != 0 {
+        return Decision::unpack(word);
+    }
+    let mine = decide(
+        switched_off("VICTORY_BIG_DIRECT"),
+        switched_off("VICTORY_BIG_KEEP"),
+        env_number("VICTORY_BIG_KB"),
+        env_number("VICTORY_BIGALLOC_KEEP_MB"),
+    );
+    Decision::unpack(publish(&DECISION, mine.pack()))
+}
+
+/// The threshold for `VICTORY_BIG_KB`: 64 to 1024 KiB, [`BIG`] for anything
+/// else.
+fn threshold_for(kb: Option<usize>) -> usize {
+    match kb {
+        Some(kb @ 64..=1024) => kb << 10,
+        _ => BIG,
+    }
+}
+
+/// The size from which blocks are asked of the system directly.
+pub(crate) fn threshold() -> usize {
+    decision().threshold
 }
 
 /// Whether big blocks let go are kept for the next of their size class
@@ -67,7 +146,7 @@ fn on() -> bool {
 /// of their class (four classes for each power of two: at most a quarter
 /// more), and up to [`KEPT_BYTES`] of them kept, none over [`KEPT_LARGEST`].
 fn keeping() -> bool {
-    state() & 4 != 0
+    decision().keep
 }
 
 /// `name=0` in the environment, read without allocating.
@@ -92,7 +171,7 @@ fn switched_off(_: &str) -> bool {
 
 /// `name=N` in the environment, a decimal number, read without allocating.
 #[cfg(windows)]
-fn env_number(name: &str) -> Option<usize> {
+pub(crate) fn env_number(name: &str) -> Option<usize> {
     use windows_sys::Win32::System::Environment::GetEnvironmentVariableW;
     let mut wide = [0u16; 64];
     for (to, from) in wide.iter_mut().take(63).zip(name.encode_utf16()) {
@@ -120,78 +199,144 @@ fn env_number(name: &str) -> Option<usize> {
 }
 
 #[cfg(not(windows))]
-fn env_number(_: &str) -> Option<usize> {
+pub(crate) fn env_number(_: &str) -> Option<usize> {
     None
 }
 
-/// The size a block of `size` bytes (at least [`BIG`]) is made at: rounded
-/// up to a quarter of its power of two.
+/// The size a block of `size` bytes (at least 64 KiB, the threshold) is
+/// made at: rounded up to a quarter of its power of two.
 fn class(size: usize) -> usize {
     let top = usize::BITS - 1 - size.leading_zeros();
     let step = (1usize << top) / 4;
     size.div_ceil(step) * step
 }
 
-/// Bytes of kept blocks at most (`VICTORY_BIGALLOC_KEEP_MB`, 256 unless set;
-/// read with the other switches, at the first big allocation), and the
+/// Bytes of kept blocks at most in each group (`VICTORY_BIGALLOC_KEEP_MB`,
+/// 256 unless set; decided with the other switches, [`Decision`]), and the
 /// largest block kept.
 const KEPT_BYTES: usize = 256 << 20;
-static KEPT_MOST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(KEPT_BYTES);
 const KEPT_LARGEST: usize = 64 << 20;
-/// Places for kept blocks.
+/// Places for kept blocks of [`BIG`] bytes and more, all classes together
+/// (as before the kept lists by class).
 const KEPT_PLACES: usize = 128;
+/// Places for kept blocks of one class.
+const CLASS_PLACES: usize = 128;
+/// Classes kept: four for each power of two from 64 KiB to 32 MiB, and 64
+/// MiB ([`KEPT_LARGEST`]).
+const KEPT_CLASSES: usize = 41;
 
-/// Kept blocks (address and size; 0: a free place) and their bytes, under a
-/// lock of its own that never allocates.
-struct Kept {
-    blocks: [(usize, usize); KEPT_PLACES],
-    bytes: usize,
+/// The kept list of a class size (made by [`class`]) from 64 KiB to
+/// [`KEPT_LARGEST`]; `None` for any other size.
+fn kept_class(size: usize) -> Option<usize> {
+    if !(GRANULE..=KEPT_LARGEST).contains(&size) {
+        return None;
+    }
+    let top = (usize::BITS - 1 - size.leading_zeros()) as usize;
+    let step = (1usize << top) / 4;
+    let quarter = (size - (1 << top)) / step;
+    (size % step == 0).then_some((top - 16) * 4 + quarter)
 }
 
-static KEPT: std::sync::Mutex<Kept> = std::sync::Mutex::new(Kept { blocks: [(0, 0); KEPT_PLACES], bytes: 0 });
+/// Kept blocks by class (a list of addresses each), their bytes (under
+/// [`BIG`], and of [`BIG`] and more) and the blocks of [`BIG`] and more,
+/// under a lock of its own that never allocates.
+///
+/// The most kept (`VICTORY_BIGALLOC_KEEP_MB`, [`Decision`]) holds for the blocks of
+/// [`BIG`] and more as before (with at most [`KEPT_PLACES`] of them), and
+/// once more, apart, for the blocks under [`BIG`] that `VICTORY_BIG_KB`
+/// makes direct: so the many small ones never push the few large ones out,
+/// nor these them. Within each, a block let go is kept if its class has a
+/// place left ([`CLASS_PLACES`]) and the bytes stay under the limit, first
+/// come first kept; past that it goes back to the system at once.
+struct Kept {
+    lists: [[usize; CLASS_PLACES]; KEPT_CLASSES],
+    lens: [usize; KEPT_CLASSES],
+    bytes: [usize; 2],
+    big_blocks: usize,
+}
+
+static KEPT: std::sync::Mutex<Kept> =
+    std::sync::Mutex::new(Kept { lists: [[0; CLASS_PLACES]; KEPT_CLASSES], lens: [0; KEPT_CLASSES], bytes: [0; 2], big_blocks: 0 });
 
 /// Since the start: big blocks taken from the kept ones, made, kept, given
 /// back.
 pub(crate) static KEPT_COUNTS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+/// The same of the blocks under [`BIG`] (`VICTORY_BIG_KB`), counted apart
+/// (and in [`KEPT_COUNTS`] too); made and given back are counted also when
+/// nothing is kept: each is one call to the system.
+pub(crate) static MEDIUM_COUNTS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 fn kept() -> std::sync::MutexGuard<'static, Kept> {
     KEPT.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// For the memory line: the blocks kept now and their bytes, the most kept
-/// ([`KEPT_MOST`]), and whether blocks are asked directly and kept at all.
+/// (in each group, [`Decision`]), and whether blocks are asked directly and
+/// kept at all.
 pub(crate) fn kept_now() -> (usize, usize, usize, bool, bool) {
     let (blocks, bytes) = {
         let kept = kept();
-        (kept.blocks.iter().filter(|&&(at, _)| at != 0).count(), kept.bytes)
+        (kept.lens.iter().sum(), kept.bytes[0] + kept.bytes[1])
     };
-    let state = state();
-    (blocks, bytes, KEPT_MOST.load(std::sync::atomic::Ordering::Relaxed), state & 2 != 0, state & 4 != 0)
+    let d = decision();
+    (blocks, bytes, d.kept_most, d.direct, d.keep)
+}
+
+/// The kept bytes under [`BIG`] and of [`BIG`] and more.
+pub(crate) fn kept_split() -> [usize; 2] {
+    kept().bytes
+}
+
+/// The kept blocks' addresses, for the memory census's map
+/// (`crate::memmap`).
+pub(crate) fn kept_blocks() -> Vec<usize> {
+    // (Made before the lock: a block made directly takes it.)
+    let mut out = Vec::with_capacity(KEPT_CLASSES * CLASS_PLACES);
+    let kept = kept();
+    for (list, &len) in kept.lists.iter().zip(&kept.lens) {
+        out.extend_from_slice(&list[..len]);
+    }
+    out
 }
 
 /// A kept block of exactly `size` bytes (a class size), if there is one.
 fn take_kept(size: usize) -> Option<*mut u8> {
+    let c = kept_class(size)?;
     let mut kept = kept();
-    let place = kept.blocks.iter().position(|&(at, s)| at != 0 && s == size)?;
-    let (at, _) = std::mem::replace(&mut kept.blocks[place], (0, 0));
-    kept.bytes -= size;
+    if kept.lens[c] == 0 {
+        return None;
+    }
+    kept.lens[c] -= 1;
+    let at = kept.lists[c][kept.lens[c]];
+    kept.bytes[usize::from(size >= BIG)] -= size;
+    if size >= BIG {
+        kept.big_blocks -= 1;
+    }
     Some(at as *mut u8)
 }
 
-/// Keeps the block at `at` of `size` bytes if there is room; whether it did.
+/// Keeps the block at `at` of `size` bytes (a class size) if there is room
+/// ([`Kept`]); whether it did.
 fn keep(at: *mut u8, size: usize) -> bool {
-    if size > KEPT_LARGEST {
-        return false;
-    }
-    let mut kept = kept();
-    if kept.bytes + size > KEPT_MOST.load(std::sync::atomic::Ordering::Relaxed) {
-        return false;
-    }
-    let Some(place) = kept.blocks.iter().position(|&(at, _)| at == 0) else {
+    let Some(c) = kept_class(size) else {
         return false;
     };
-    kept.blocks[place] = (at as usize, size);
-    kept.bytes += size;
+    let big = size >= BIG;
+    let most = decision().kept_most;
+    let mut kept = kept();
+    if kept.bytes[usize::from(big)] + size > most
+        || (big && kept.big_blocks >= KEPT_PLACES)
+        || kept.lens[c] >= CLASS_PLACES
+    {
+        return false;
+    }
+    let len = kept.lens[c];
+    kept.lists[c][len] = at as usize;
+    kept.lens[c] += 1;
+    kept.bytes[usize::from(big)] += size;
+    if big {
+        kept.big_blocks += 1;
+    }
     true
 }
 
@@ -199,11 +344,23 @@ fn keep(at: *mut u8, size: usize) -> bool {
 fn make(size: usize, zeroed: bool) -> *mut u8 {
     use std::sync::atomic::Ordering::Relaxed;
     if !keeping() {
-        return system_alloc(size);
+        if class(size) < BIG {
+            MEDIUM_COUNTS[1].fetch_add(1, Relaxed);
+        }
+        let at = system_alloc(size);
+        if at.is_null() {
+            MAKE_FAILED[0].fetch_add(1, Relaxed);
+            MAKE_FAILED[2].fetch_add(1, Relaxed);
+        }
+        return at;
     }
     let size = class(size);
+    let medium = size < BIG;
     if let Some(at) = take_kept(size) {
         KEPT_COUNTS[0].fetch_add(1, Relaxed);
+        if medium {
+            MEDIUM_COUNTS[0].fetch_add(1, Relaxed);
+        }
         if zeroed {
             // SAFETY: a block of ours of `size` bytes, nobody else's now.
             unsafe { std::ptr::write_bytes(at, 0, size) };
@@ -211,23 +368,90 @@ fn make(size: usize, zeroed: bool) -> *mut u8 {
         return at;
     }
     KEPT_COUNTS[1].fetch_add(1, Relaxed);
-    system_alloc(size)
+    if medium {
+        MEDIUM_COUNTS[1].fetch_add(1, Relaxed);
+    }
+    let at = system_alloc(size);
+    if !at.is_null() {
+        return at;
+    }
+    // The system said no (commit or address space short): kept blocks of
+    // other classes hold some of both. A bounded batch goes back, outside
+    // the lock, and the system is asked once more; never the process heap,
+    // whose blocks the release would not tell apart.
+    MAKE_FAILED[0].fetch_add(1, Relaxed);
+    let (batch, n) = detach_kept(size.saturating_mul(2));
+    for &at in &batch[..n] {
+        system_free(at as *mut u8);
+    }
+    MAKE_FAILED[1].fetch_add(n as u64, Relaxed);
+    let at = system_alloc(size);
+    if at.is_null() {
+        MAKE_FAILED[2].fetch_add(1, Relaxed);
+    }
+    at
 }
+
+/// Kept blocks let go at most at once when the system says no ([`make`]).
+const DETACHED_MOST: usize = 32;
+
+/// Takes kept blocks out of their lists, the largest classes first, until
+/// `enough` bytes or [`DETACHED_MOST`] blocks: their addresses (the first
+/// of them) for the caller to give back outside the lock.
+fn detach_kept(enough: usize) -> ([usize; DETACHED_MOST], usize) {
+    let mut batch = [0usize; DETACHED_MOST];
+    let (mut n, mut bytes) = (0, 0usize);
+    let mut kept = kept();
+    for c in (0..KEPT_CLASSES).rev() {
+        let size = class_size(c);
+        while kept.lens[c] > 0 && n < DETACHED_MOST && bytes < enough {
+            kept.lens[c] -= 1;
+            batch[n] = kept.lists[c][kept.lens[c]];
+            n += 1;
+            bytes += size;
+            kept.bytes[usize::from(size >= BIG)] -= size;
+            if size >= BIG {
+                kept.big_blocks -= 1;
+            }
+        }
+    }
+    (batch, n)
+}
+
+/// The class size of kept list `c` ([`kept_class`]'s inverse).
+fn class_size(c: usize) -> usize {
+    let top = 16 + c / 4;
+    (1usize << top) + (c % 4) * ((1usize << top) / 4)
+}
+
+/// Since the start: blocks the system would not make at the first ask, kept
+/// blocks given back for them, and those it would not make the second time
+/// either (the allocation failed).
+pub(crate) static MAKE_FAILED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 /// Lets go of a block [`make`] made for `size` bytes.
 fn let_go(at: *mut u8, size: usize) {
     use std::sync::atomic::Ordering::Relaxed;
+    let medium = class(size) < BIG;
     if keeping() && keep(at, class(size)) {
         KEPT_COUNTS[2].fetch_add(1, Relaxed);
+        if medium {
+            MEDIUM_COUNTS[2].fetch_add(1, Relaxed);
+        }
         return;
     }
     KEPT_COUNTS[3].fetch_add(1, Relaxed);
+    if medium {
+        MEDIUM_COUNTS[3].fetch_add(1, Relaxed);
+    }
     system_free(at);
 }
 
-/// Whether a block of `layout` is asked of the system directly.
+/// Whether a block of `layout` is asked of the system directly, by the one
+/// published [`Decision`]: of its threshold or more (never under 64 KiB, so
+/// smaller blocks look at nothing).
 fn direct(layout: &Layout) -> bool {
-    layout.size() >= BIG && layout.align() <= GRANULE && on()
+    layout.size() >= GRANULE && decision().routes(layout)
 }
 
 /// [`GlobalAlloc::alloc`] (`zeroed`: `alloc_zeroed`).
@@ -307,32 +531,61 @@ fn system_free(_: *mut u8) {}
 
 /// The process's allocator in builds without the counting one
 /// (`crate::copystat`, diagnostics builds): the system's, with the big
-/// blocks asked for directly.
+/// blocks asked for directly. With `VICTORY_MEM_CENSUS=2` every block is
+/// counted beside it (`crate::allocount`; without it one load and a branch
+/// a call).
 #[cfg(not(feature = "diagnostics"))]
 struct Direct;
 
 // SAFETY: blocks go to the system's allocator or to its virtual memory, and
-// each comes back to the one it came from (decided by its layout).
+// each comes back to the one it came from (decided by its layout); the
+// counts beside them never allocate.
 #[cfg(not(feature = "diagnostics"))]
 unsafe impl GlobalAlloc for Direct {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
-        unsafe { alloc(layout, false) }
+        let at = unsafe { alloc(layout, false) };
+        if crate::allocount::counting() && !at.is_null() {
+            crate::allocount::made(at, layout.size(), direct(&layout));
+        }
+        at
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
-        unsafe { alloc(layout, true) }
+        let at = unsafe { alloc(layout, true) };
+        if crate::allocount::counting() && !at.is_null() {
+            crate::allocount::made(at, layout.size(), direct(&layout));
+        }
+        at
     }
 
     unsafe fn dealloc(&self, at: *mut u8, layout: Layout) {
+        // (Counted before it goes: a block made at the same place by another
+        // thread meanwhile is another block.)
+        if crate::allocount::counting() {
+            crate::allocount::gone(at, layout.size(), direct(&layout));
+        }
         // SAFETY: the caller's contract, passed on.
         unsafe { dealloc(at, layout) }
     }
 
     unsafe fn realloc(&self, at: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        if !crate::allocount::counting() {
+            // SAFETY: the caller's contract, passed on.
+            return unsafe { realloc(at, layout, size) };
+        }
+        let site = crate::allocount::moving(at, layout.size(), direct(&layout));
         // SAFETY: the caller's contract, passed on.
-        unsafe { realloc(at, layout, size) }
+        let moved = unsafe { realloc(at, layout, size) };
+        // (A failed reallocation leaves the block as it was.)
+        if moved.is_null() {
+            crate::allocount::moved(at, layout.size(), site, direct(&layout));
+        } else {
+            let new = Layout::from_size_align(size, layout.align()).is_ok_and(|new| direct(&new));
+            crate::allocount::moved(moved, size, site, new);
+        }
+        moved
     }
 }
 
@@ -355,6 +608,81 @@ mod tests {
         for size in [BIG, BIG + 4095, 3 * BIG + 1, 33 * BIG + 5, 1000 * BIG + 3] {
             assert!(class(size) >= size && class(size) <= size + size / 4, "{size}");
         }
+    }
+
+    /// `VICTORY_BIG_KB`: 64 to 1024 KiB, else 1 MiB as before; every class
+    /// size from 64 KiB to 64 MiB has a kept list of its own, in order.
+    #[test]
+    fn the_threshold_is_64_kib_to_1_mib_and_each_class_has_a_list() {
+        assert_eq!(threshold_for(None), BIG);
+        assert_eq!(threshold_for(Some(64)), 64 << 10);
+        assert_eq!(threshold_for(Some(256)), 256 << 10);
+        assert_eq!(threshold_for(Some(1024)), BIG);
+        assert_eq!(threshold_for(Some(63)), BIG);
+        assert_eq!(threshold_for(Some(4096)), BIG);
+        assert_eq!(threshold_for(Some(0)), BIG);
+        let mut sizes: Vec<usize> = (GRANULE..=KEPT_LARGEST).step_by(4096).map(class).collect();
+        sizes.dedup();
+        let lists: Vec<usize> = sizes.iter().map(|&s| kept_class(s).unwrap()).collect();
+        assert_eq!(lists, (0..KEPT_CLASSES).collect::<Vec<_>>());
+        assert_eq!(kept_class(GRANULE - 4096), None);
+        assert_eq!(kept_class(KEPT_LARGEST + (16 << 20)), None);
+        assert_eq!(kept_class(GRANULE + 4096), None, "not a class size");
+        assert_eq!(class(80 << 10), 80 << 10);
+        assert_eq!(class((64 << 10) + 1), 80 << 10);
+    }
+
+    /// The decision packs into one word and back unchanged, for every
+    /// threshold and keep limit the switches allow.
+    #[test]
+    fn the_decision_is_one_word() {
+        for direct_off in [false, true] {
+            for keep_off in [false, true] {
+                for kb in [None, Some(64), Some(80), Some(512), Some(1024), Some(4096)] {
+                    for mb in [None, Some(0), Some(64), Some(256), Some(1 << 20)] {
+                        let d = decide(direct_off, keep_off, kb, mb);
+                        assert_eq!(Decision::unpack(d.pack()), d, "{direct_off} {keep_off} {kb:?} {mb:?}");
+                        assert!(d.pack() & 1 != 0, "decided");
+                        assert!(!d.keep || d.direct, "nothing kept without direct blocks");
+                    }
+                }
+            }
+        }
+        assert_eq!(decide(false, false, None, None), Decision { direct: true, keep: true, threshold: BIG, kept_most: KEPT_BYTES });
+        assert_eq!(decide(false, false, Some(64), Some(64)).kept_most, 64 << 20);
+    }
+
+    /// The first decision published holds: a later one, made from other
+    /// values, gets the first back, and routes by it.
+    #[test]
+    fn the_first_decision_holds_and_routes_every_block() {
+        let cell = std::sync::atomic::AtomicU64::new(0);
+        let low = decide(false, false, Some(64), None).pack();
+        let high = decide(false, false, None, None).pack();
+        assert_eq!(publish(&cell, low), low);
+        assert_eq!(publish(&cell, high), low, "the first holds");
+        let held = Decision::unpack(publish(&cell, high));
+        let medium = Layout::from_size_align(200 << 10, 16).unwrap();
+        // Made and released by the same decision: direct both times.
+        assert!(held.routes(&medium));
+        assert!(!Decision::unpack(high).routes(&medium), "the loser's own value would not route it");
+        assert!(!held.routes(&Layout::from_size_align(32 << 10, 16).unwrap()));
+        assert!(!held.routes(&Layout::from_size_align(BIG, 2 * GRANULE).unwrap()), "larger alignment: the heap");
+        assert!(!decide(true, false, Some(64), None).routes(&medium), "direct blocks off");
+        // The process's own decision routes the same block the same way each time.
+        let d = decision();
+        assert_eq!(direct(&medium), d.routes(&medium));
+        assert_eq!(decision(), d);
+    }
+
+    /// Kept lists' class sizes run back from their numbers.
+    #[test]
+    fn class_sizes_run_back_from_their_lists() {
+        for c in 0..KEPT_CLASSES {
+            assert_eq!(kept_class(class_size(c)), Some(c));
+        }
+        assert_eq!(class_size(0), 64 << 10);
+        assert_eq!(class_size(KEPT_CLASSES - 1), KEPT_LARGEST);
     }
 
     /// A block let go is kept and made again for one of its class, zeroed

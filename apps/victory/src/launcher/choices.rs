@@ -19,7 +19,7 @@ const BASE: Set = &[
     ("VICTORY_CARD_STEPS", "2"),
     ("VICTORY_INDIRECT_BATCH", "2"),
     ("VICTORY_MAP_THREADS", "1"),
-    ("VICTORY_TITLE_PRIORITIES", "0"),
+    ("VICTORY_TITLE_PRIORITIES", "jobs"),
     ("VICTORY_CARD_AWAKE", "1"),
     ("VICTORY_SHOW_AFTER", "1"),
     ("VICTORY_AMBIENT", "0.8"),
@@ -64,6 +64,9 @@ const FAST: Set = &[
     ("VICTORY_PLACED_ORDER", "1"),
     ("VICTORY_GPU_ONLY", "1"),
     ("VICTORY_ASYNC_ALIAS", "1"),
+    // (Ordinary draws only once VICTORY_PIPELINE_LASTING_WAIT=1 is set:
+    // dispatches, one-time tables, the culling chain and passes over the
+    // screen then wait past it, up to 25 s a pipeline.)
     ("VICTORY_PIPELINE_WAIT_MS", "50"),
     ("VICTORY_PIPELINE_BOOK", "1"),
     ("VICTORY_DSTORAGE_PRIORITY", "below"),

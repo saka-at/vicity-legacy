@@ -1,6 +1,8 @@
 //! The title's 16-bit range allocator made safe for long sessions
-//! (`VICTORY_RANGE_ALLOC_FIX=1`, off by default). After VIctory-xmem a8df01c
-//! (range_allocator.rs), checked against our image.
+//! (`VICTORY_RANGE_ALLOC_FIX`, on by default; `=0` off: every byte is
+//! compared before anything is written, below). After VIctory-xmem a8df01c
+//! (range_allocator.rs), checked against our image; GIMZZY larp 2.0.0
+//! applies the same always.
 //!
 //! What the title does (game_scarlett_master.exe 1.0.2.1, image offsets): a
 //! node array (address at +0x908f020, 20-byte nodes, u16 links), set up by
@@ -77,13 +79,14 @@ pub const CHECKS: [Site; 5] = [
     Site { at: 0x82_cd41, what: "the call of slot_ensure", bytes: &[0xe8, 0x3a, 0x36, 0x39, 0x00] },
 ];
 
-/// Whether `VICTORY_RANGE_ALLOC_FIX` asks for it (`1`, `on`, `true`).
+/// Whether `VICTORY_RANGE_ALLOC_FIX` asks for it: unless `0`, `off` or
+/// `false`.
 pub fn asked() -> bool {
     parse(std::env::var("VICTORY_RANGE_ALLOC_FIX").ok().as_deref())
 }
 
 pub fn parse(set: Option<&str>) -> bool {
-    matches!(set.map(str::trim), Some("1" | "on" | "true"))
+    !matches!(set.map(str::trim), Some("0" | "off" | "false"))
 }
 
 /// The lock's address and its two functions (absolute), and the trampoline
@@ -183,14 +186,15 @@ pub unsafe fn apply_with(
     }
 }
 
-/// Applies the patches if `VICTORY_RANGE_ALLOC_FIX` asks for them, saying
-/// what was done (one line).
+/// Applies the patches unless `VICTORY_RANGE_ALLOC_FIX=0`, saying what was
+/// done (one line).
 ///
 /// # Safety
 /// The image stays mapped and no thread runs its code yet.
 #[cfg(windows)]
 pub unsafe fn apply_asked(base: usize, size: usize) -> Option<Patched> {
     if !asked() {
+        tracing::info!("range allocator: left as the title has it (VICTORY_RANGE_ALLOC_FIX=0)");
         return None;
     }
     // SAFETY: as the caller says.
@@ -220,9 +224,10 @@ mod tests {
 
     #[test]
     fn env_parsing() {
-        assert!(!parse(None));
+        assert!(parse(None), "on by default");
         assert!(!parse(Some("0")));
-        assert!(!parse(Some("off")));
+        assert!(!parse(Some(" off ")));
+        assert!(!parse(Some("false")));
         assert!(parse(Some("1")));
         assert!(parse(Some(" on ")));
     }

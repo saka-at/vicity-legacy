@@ -1,5 +1,5 @@
-//! The benchmark routes (`VICTORY_BENCH_ROUTE=downtown|drive|night`, or
-//! `file:<path>` for a route read from a file): once the player is in the
+//! The benchmark routes (`VICTORY_BENCH_ROUTE=downtown|drive|night|citydrive|
+//! citywander`, or `file:<path>` for a route read from a file): once the player is in the
 //! world, the game's own script natives take the player along a fixed route,
 //! so every run sees the same places the same way. Off, and nothing hooked,
 //! without the variable. `VICTORY_BENCH_ROUTE_RECORD=<file>` instead writes
@@ -72,6 +72,19 @@ pub enum Route {
     /// `night`: the downtown flight at 23:00 (street and window lights, their
     /// reflections: the card's heaviest case).
     Night,
+    /// `citydrive`: the car made on a road the AI drove in an earlier run
+    /// (the first of [`CITY_POINTS`]), then the game's AI drives it through
+    /// the other points, places across the dense city, in order and around
+    /// again, with traffic; a car that went under [`CREEP_M`] in
+    /// [`STUCK_S`] is sent on to the next point (again every [`STUCK_S`]),
+    /// and only after [`BREADCRUMB_S`] put back on its own track
+    /// ([`StuckWatch`]); one that stops near a point counts it reached; one
+    /// in the water is put back ([`out_of_bounds`]), each counted.
+    CityDrive,
+    /// `citywander`: the car made at the first of [`CITY_POINTS`] (a road),
+    /// then the game's AI wanders the streets with it
+    /// (TASK_VEHICLE_DRIVE_WANDER), with the same stuck answers and bounds.
+    CityWander,
     /// `file:<path>`: a route read from a file ([`plan`]; the one in [`PLAN`]).
     File,
     /// `VICTORY_BENCH_ROUTE_RECORD`: no route, the player's position written
@@ -86,6 +99,8 @@ impl Route {
             "downtown" => Some(Route::Downtown),
             "drive" => Some(Route::Drive),
             "night" => Some(Route::Night),
+            "citydrive" => Some(Route::CityDrive),
+            "citywander" => Some(Route::CityWander),
             _ => None,
         }
     }
@@ -96,6 +111,8 @@ impl Route {
             Route::Downtown => "downtown",
             Route::Drive => "drive",
             Route::Night => "night",
+            Route::CityDrive => "citydrive",
+            Route::CityWander => "citywander",
             Route::File => route_name(),
             Route::Record => "record",
         }
@@ -104,6 +121,17 @@ impl Route {
     /// Whether it is the flight (downtown's square).
     pub fn flies(self) -> bool {
         matches!(self, Route::Downtown | Route::Night)
+    }
+
+    /// Whether it drives the city's points ([`CITY_POINTS`]).
+    pub fn city(self) -> bool {
+        matches!(self, Route::CityDrive | Route::CityWander)
+    }
+
+    /// Whether the game's AI drives a car the route makes (the built-in
+    /// drives).
+    pub fn drives(self) -> bool {
+        matches!(self, Route::Drive | Route::CityDrive | Route::CityWander)
     }
 
     /// The hour the clock is set to and held at.
@@ -153,6 +181,31 @@ pub fn parse_speed(set: Option<&str>) -> f32 {
     set.and_then(|v| v.trim().parse::<f32>().ok()).filter(|s| s.is_finite() && (5.0..=120.0).contains(s)).unwrap_or(DOWNTOWN_SPEED)
 }
 
+/// Seconds a flight waits for the ground at its start before it starts
+/// anyway (at [`FLIGHT_START_Z`] for the built-in flights), by default.
+pub const GROUND_S: f64 = 20.0;
+
+/// `VICTORY_BENCH_ROUTE_GROUND_S`: seconds, 1 to 600; anything else the
+/// default.
+pub fn parse_ground_s(set: Option<&str>) -> f64 {
+    set.and_then(|v| v.trim().parse::<f64>().ok()).filter(|s| s.is_finite() && (1.0..=600.0).contains(s)).unwrap_or(GROUND_S)
+}
+
+/// `VICTORY_BENCH_ROUTE_STYLE`: the AI's driving style flags, decimal (0 to
+/// 4294967295, the 32 bits as the native takes them); anything else none
+/// (the route's default: [`CITY_STYLE`] for the city routes, else
+/// [`DRIVING_STYLE`]).
+pub fn parse_style(set: Option<&str>) -> Option<i32> {
+    set.and_then(|v| v.trim().parse::<u32>().ok()).map(|v| v as i32)
+}
+
+/// `VICTORY_BENCH_ROUTE_STUCK_S`: seconds in which a car of the city routes
+/// that went less than [`CREEP_M`] is stuck (and between two answers), 5 to
+/// 600; anything else the default ([`STUCK_S`]).
+pub fn parse_stuck_s(set: Option<&str>) -> f64 {
+    set.and_then(|v| v.trim().parse::<f64>().ok()).filter(|s| s.is_finite() && (5.0..=600.0).contains(s)).unwrap_or(STUCK_S)
+}
+
 // ---------------------------------------------------------------------------
 // The routes' geometry (absolute map metres; the game's headings are
 // degrees, 0 north, counter-clockwise)
@@ -177,6 +230,454 @@ pub const GROUND_TAU: f32 = 0.33;
 /// comes back. (Its first loop, (-2399, 7172) and (-2566, 7202), left the
 /// road network into trees: batch 108's car stood 3 minutes against one.)
 pub const DRIVE_WAYPOINTS: [(f32, f32); 2] = [(-2556.0, 6948.0), (-2405.0, 6862.5)];
+
+/// The city routes' points (x, y, z): `citydrive` drives them in this order
+/// and around again; `citywander` starts at the first, facing the second.
+/// All are road points: where the game's AI drove the car at 40 to 80 km/h
+/// in an earlier run (its status lines and breadcrumbs), 420 to 1410 m
+/// apart. The first, southward in the 12-06 run of benchfix2; the second on
+/// the main road south through Downtown (x about -700, driven at 80 km/h
+/// from y 900 to -500 in benchfix4's run rt4-citydrive-a), the third on the
+/// street west at the south end (rt4, 43 km/h), the fourth just west of the
+/// main road at y -69 (benchfix3's run rt3-citydrive-a, 61 km/h); from there
+/// the AI finds its own way north back to the first. (benchfix5's run
+/// rt5-citydrive-a drove to a fourth point further west, (-964.8, -6.0) on
+/// the main road west, through a narrow street at x -800 and stood boxed in
+/// there between two cars for its last 48 s.) The older points were doors
+/// and forecourts of the public mod menu's location atlas
+/// (research/citydrive-menyoo-fable-1206.md section 3): rt4's AI drove onto
+/// the pavement at the Velvet Palm Motel's door and stood against a post
+/// there. (The very first start, Rideout Customs' forecourt, put the car on
+/// a canopy 3.4 m over the street in one run of two.) A point counts as
+/// reached within [`CITY_REACH`], or when the car stops within
+/// [`CITY_NEAR_M`] of it.
+pub const CITY_POINTS: [(f32, f32, f32); 4] = [
+    (-762.5, 908.8, 2.4),  // Midtown, southward (benchfix2)
+    (-720.2, -498.8, 3.2), // Downtown, the main road south (rt4, 78 km/h)
+    (-864.7, -901.9, 2.9), // Downtown South, the street west (rt4, 43 km/h)
+    (-736.4, -69.0, 2.4),  // Downtown, west off the main road (rt3, 61 km/h)
+];
+/// The city routes' AI cruise speed (m/s: 79 km/h).
+pub const CITY_CRUISE: f32 = 22.0;
+/// `citydrive`: a point counts as reached within this many metres (then the
+/// next is driven to); a leg not done in [`CITY_LEG_LIMIT`] is skipped.
+pub const CITY_REACH: f32 = 100.0;
+pub const CITY_LEG_LIMIT: Duration = Duration::from_secs(300);
+/// `citydrive`: a car standing [`CITY_NEAR_STALL_S`] within this many
+/// metres of the point driven to has reached it (the AI stops at the road
+/// nearest a point that is not on one).
+pub const CITY_NEAR_M: f32 = 250.0;
+pub const CITY_NEAR_STALL_S: f64 = 5.0;
+/// The driving style the city routes give the AI unless
+/// `VICTORY_BENCH_ROUTE_STYLE` says another: 1074528830 (0x400C023E). By
+/// the older game's flags: stop for peds in the way (2), around all cars
+/// (4), around standing cars (8), around peds (16) and objects (32), into
+/// the oncoming lanes to get past (512), short cuts (0x40000), lane changes
+/// around obstructions (0x80000), joining the road in its direction
+/// (0x40000000); no stop for cars ahead (1) and none at red lights (128),
+/// nothing that drives through peds. With the mod menu's "normal" 786603
+/// (1, 2, 8, 32, 128 and the lane flags) the 12-06 benchfix2 run stood in
+/// queues at red lights for 10 to 60 s at a time, and with its "rush"
+/// 1074528293 (1, 4, 32 and the lane flags) the benchfix3 run still stood
+/// 30 to 70 s behind cars queued at red lights, in both lanes, with the
+/// cross street empty (the screenshots at 120, 200 and 280 s): the stop for
+/// cars ahead (1) holds it in the queue.
+pub const CITY_STYLE: i32 = 1_074_528_830;
+
+/// The city's bounds: a car more than [`CITY_BOUND_M`] from [`CITY_CENTRE`]
+/// and more than [`CITY_NEAR_POINT_M`] from every one of [`CITY_POINTS`]
+/// (the third lies 1254 m from the centre; rt4's AI drove 300 to 380 m from
+/// the Velvet Palm Motel, 1201 to 1258 m from the centre, on its streets: 300
+/// m counted it out twice), or lower than [`CITY_FLOOR_Z`] (in the water or
+/// under the world; no checked native says "in water"), is out of them.
+/// Only the second is put back on a breadcrumb; one that only left the area
+/// is driven back (tasked again).
+pub const CITY_CENTRE: (f32, f32) = (-800.0, 350.0);
+pub const CITY_BOUND_M: f32 = 1200.0;
+pub const CITY_NEAR_POINT_M: f32 = 450.0;
+pub const CITY_FLOOR_Z: f32 = -2.0;
+
+/// Whether the car at `at` is in the water or under the world (see
+/// [`CITY_FLOOR_Z`]).
+pub fn sunk(at: (f32, f32, f32)) -> bool {
+    !at.2.is_finite() || at.2 < CITY_FLOOR_Z
+}
+
+/// Why the car at `at` is out of the city's bounds, if it is.
+pub fn out_of_bounds(at: (f32, f32, f32)) -> Option<String> {
+    let (x, y, z) = at;
+    if !(x.is_finite() && y.is_finite() && z.is_finite()) {
+        return Some("its position is not a number".into());
+    }
+    if z < CITY_FLOOR_Z {
+        return Some(format!("{z:.1} m high, under {CITY_FLOOR_Z:.0} m"));
+    }
+    let from_centre = (x - CITY_CENTRE.0).hypot(y - CITY_CENTRE.1);
+    let near_point = CITY_POINTS.iter().map(|p| (x - p.0).hypot(y - p.1)).fold(f32::INFINITY, f32::min);
+    (from_centre > CITY_BOUND_M && near_point > CITY_NEAR_POINT_M).then(|| {
+        format!("{from_centre:.0} m from the centre ({:.0}, {:.0}), {near_point:.0} m from the nearest route point", CITY_CENTRE.0, CITY_CENTRE.1)
+    })
+}
+
+/// The route point nearest [`CITY_CENTRE`] (`citywander` drives back to it
+/// after the car left the bounds).
+pub fn city_centre_point() -> usize {
+    let d = |p: &(f32, f32, f32)| (p.0 - CITY_CENTRE.0).hypot(p.1 - CITY_CENTRE.1);
+    (0..CITY_POINTS.len()).min_by(|&a, &b| d(&CITY_POINTS[a]).total_cmp(&d(&CITY_POINTS[b]))).unwrap_or(0)
+}
+
+/// After a leg to point `goal` of `n` ended (reached or skipped), with `legs`
+/// legs done before it: the next point, the legs done, and whether that
+/// leg ended a lap (the routes start at point 0 driving to point 1, so a lap
+/// ends back at point 0).
+pub fn next_leg(goal: usize, legs: u32, n: usize) -> (usize, u32, bool) {
+    let legs = legs + 1;
+    ((goal + 1) % n, legs, legs % n as u32 == 0)
+}
+
+/// The city routes count a car that went less than [`CREEP_M`] in this
+/// many seconds as stuck (and give the next answer after this long again),
+/// by default (`VICTORY_BENCH_ROUTE_STUCK_S`). The benchfix3 run's 25 s
+/// (under 1 m/s, the count starting over at each creep forward in a queue)
+/// left the car standing 25 to 70 s at a time behind cars queued at red
+/// lights, and its retask moved nothing: the first answer is now the next
+/// point, after 12 s.
+pub const STUCK_S: f64 = 12.0;
+/// Metres a car must go in [`STUCK_S`] not to be stuck (creeping forward
+/// in a queue is not driving).
+pub const CREEP_M: f32 = 20.0;
+/// Seconds slow before the stuck answer is the breadcrumb (the only answer
+/// that moves the car; every answer before it is the next point): a last
+/// resort no run that drives sees.
+pub const BREADCRUMB_S: f64 = 120.0;
+/// A breadcrumb is kept every [`CRUMB_EVERY`] seconds while the car is
+/// faster than this (m/s), the last [`CRUMBS`] of them; the one put back on
+/// is from about [`CRUMB_BACK_S`] before the car stopped.
+pub const CRUMB_SPEED: f32 = 8.0;
+pub const CRUMB_EVERY: f64 = 2.0;
+pub const CRUMBS: usize = 30;
+pub const CRUMB_BACK_S: f64 = 10.0;
+/// After the car was put somewhere, the guards wait this long (seconds) for
+/// it to settle and start.
+pub const SETTLE_S: f64 = 3.0;
+
+/// The stuck watch's answer this step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unstuck {
+    Nothing,
+    /// The task given again (only where a breadcrumb was asked for and
+    /// none is kept).
+    Retask,
+    /// Stuck: on to the next point (re-tasked, not moved; the wander given
+    /// again), and again every `after` seconds while it stays stuck.
+    Skip,
+    /// Stuck for [`BREADCRUMB_S`]: the car put on a breadcrumb (the only
+    /// answer that moves it).
+    Breadcrumb,
+}
+
+/// The city routes' stuck watch, by the way gone (not by distance to the
+/// goal: a car driving round a block is not stuck): less than [`CREEP_M`]
+/// in the last `after` seconds ([`STUCK_S`] by default) is stuck, so a car
+/// creeping forward in a queue is too. Stuck, the answer is
+/// [`Unstuck::Skip`], again each `after` seconds while it stays stuck, and
+/// [`Unstuck::Breadcrumb`] once it has been slow [`BREADCRUMB_S`]; all
+/// forgotten when it goes [`CREEP_M`] in `after` seconds again.
+#[derive(Debug)]
+pub struct StuckWatch {
+    after: f64,
+    /// Where the car was (seconds, x, y), a sample each half second, back
+    /// to `after` seconds ago.
+    trail: std::collections::VecDeque<(f64, f32, f32)>,
+    /// Since when it is under [`STALL_SPEED`] (for the lines).
+    still: Option<f64>,
+    /// When the car became slow (the start of this series of answers).
+    stopped: Option<f64>,
+    /// When the last answer was given.
+    answered: Option<f64>,
+}
+
+impl Default for StuckWatch {
+    fn default() -> StuckWatch {
+        StuckWatch::new(STUCK_S)
+    }
+}
+
+impl StuckWatch {
+    /// A watch that counts less than [`CREEP_M`] in `after` seconds as
+    /// stuck.
+    pub fn new(after: f64) -> StuckWatch {
+        StuckWatch { after, trail: std::collections::VecDeque::new(), still: None, stopped: None, answered: None }
+    }
+
+    /// The metres gone along the trail kept (the last `after` seconds).
+    fn gone(&self) -> f32 {
+        self.trail.iter().zip(self.trail.iter().skip(1)).map(|(a, b)| (b.1 - a.1).hypot(b.2 - a.2)).sum()
+    }
+
+    /// At `now` seconds, the car at `at` going `speed`: what to do.
+    pub fn step(&mut self, now: f64, speed: f32, at: (f32, f32)) -> Unstuck {
+        if speed < STALL_SPEED {
+            self.still.get_or_insert(now);
+        } else {
+            self.still = None;
+        }
+        if self.trail.back().is_none_or(|s| now - s.0 >= 0.5) {
+            self.trail.push_back((now, at.0, at.1));
+        }
+        while self.trail.len() > 2 && self.trail[1].0 <= now - self.after {
+            self.trail.pop_front();
+        }
+        let span = self.trail.front().map_or(0.0, |s| now - s.0);
+        if self.gone() >= CREEP_M {
+            // Driving: all forgotten.
+            self.stopped = None;
+            self.answered = None;
+            return Unstuck::Nothing;
+        }
+        if span < self.after {
+            return Unstuck::Nothing;
+        }
+        let since = *self.stopped.get_or_insert(now - span);
+        if self.answered.is_some_and(|a| now - a < self.after) {
+            return Unstuck::Nothing;
+        }
+        self.answered = Some(now);
+        if now - since >= BREADCRUMB_S {
+            // (The car put elsewhere: the caller resets the watch.)
+            Unstuck::Breadcrumb
+        } else {
+            Unstuck::Skip
+        }
+    }
+
+    /// When the car became slow, for this series of answers.
+    pub fn stopped(&self) -> Option<f64> {
+        self.stopped
+    }
+
+    /// Seconds the car has been under [`STALL_SPEED`] (0 when it moves).
+    pub fn standing(&self, now: f64) -> f64 {
+        self.still.map_or(0.0, |s| (now - s).max(0.0))
+    }
+
+    /// All forgotten (the car drives, or was put elsewhere).
+    pub fn reset(&mut self) {
+        *self = StuckWatch::new(self.after);
+    }
+}
+
+/// A place the car drove through faster than [`CRUMB_SPEED`]: when (route
+/// seconds), where, and its heading of travel.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Crumb {
+    pub t: f64,
+    pub at: (f32, f32, f32),
+    pub heading: f32,
+}
+
+/// The car's breadcrumbs, the newest last.
+#[derive(Default, Debug)]
+pub struct Crumbs {
+    ring: std::collections::VecDeque<Crumb>,
+    /// The last sample (taken every [`CRUMB_EVERY`] at any speed): when and
+    /// where, for the heading of travel.
+    sample: Option<(f64, f32, f32)>,
+}
+
+impl Crumbs {
+    /// At `now`, the car at `at` going `speed`: every [`CRUMB_EVERY`] a
+    /// sample, and a breadcrumb when it is faster than [`CRUMB_SPEED`] and
+    /// went more than 5 m since the last sample (its heading from there).
+    pub fn step(&mut self, now: f64, at: (f32, f32, f32), speed: f32) {
+        if self.sample.is_some_and(|s| now - s.0 < CRUMB_EVERY) {
+            return;
+        }
+        let (x, y, _) = at;
+        if let Some((_, sx, sy)) = self.sample
+            && speed > CRUMB_SPEED
+            && (x - sx).hypot(y - sy) > 5.0
+        {
+            if self.ring.len() == CRUMBS {
+                self.ring.pop_front();
+            }
+            self.ring.push_back(Crumb { t: now, at, heading: heading((sx, sy), (x, y)) });
+        }
+        self.sample = Some((now, x, y));
+    }
+
+    /// The car was put elsewhere: the next sample starts the heading again.
+    pub fn jumped(&mut self) {
+        self.sample = None;
+    }
+
+    /// The breadcrumb from about [`CRUMB_BACK_S`] before `stopped` (the
+    /// newest at least that old, else the oldest kept), taken out with all
+    /// newer ones (they lead to where it stuck; the next answer goes
+    /// further back).
+    pub fn take_before(&mut self, stopped: f64) -> Option<Crumb> {
+        let k = self.ring.iter().rposition(|c| c.t <= stopped - CRUMB_BACK_S).unwrap_or(0);
+        let crumb = self.ring.get(k).copied();
+        self.ring.truncate(k);
+        crumb
+    }
+
+    /// The newest breadcrumb, taken out.
+    pub fn take_last(&mut self) -> Option<Crumb> {
+        self.ring.pop_back()
+    }
+
+    /// The newest breadcrumb.
+    pub fn last(&self) -> Option<Crumb> {
+        self.ring.back().copied()
+    }
+
+    pub fn count(&self) -> usize {
+        self.ring.len()
+    }
+}
+
+/// The city routes' recoveries by kind.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct Recoveries {
+    pub retask: u32,
+    pub breadcrumb: u32,
+    pub skip: u32,
+    pub out_of_bounds: u32,
+}
+
+impl Recoveries {
+    pub fn total(&self) -> u32 {
+        self.retask + self.breadcrumb + self.skip + self.out_of_bounds
+    }
+
+    /// As the status and lap lines say them.
+    pub fn said(&self) -> String {
+        format!(
+            "recoveries {} (retask {}, breadcrumb {}, skip {}, out of bounds {})",
+            self.total(),
+            self.retask,
+            self.breadcrumb,
+            self.skip,
+            self.out_of_bounds
+        )
+    }
+}
+
+/// A car a route may make: its name as the lines say it, and its 64-bit
+/// model key (none: the name is not a model name).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Car {
+    pub name: String,
+    pub key: Option<u64>,
+}
+
+/// MurmurHash3, its x64 128-bit form (Austin Appleby's reference, public
+/// domain), of `data` with `seed`: the hash's two 64-bit halves (h1, h2).
+pub fn murmur3_x64_128(data: &[u8], seed: u32) -> (u64, u64) {
+    const C1: u64 = 0x87c3_7b91_1142_53d5;
+    const C2: u64 = 0x4cf5_ad43_2745_937f;
+    let word = |at: &[u8]| {
+        let mut w = [0u8; 8];
+        w.copy_from_slice(&at[..8]);
+        u64::from_le_bytes(w)
+    };
+    let fmix = |mut k: u64| {
+        k ^= k >> 33;
+        k = k.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        k ^= k >> 33;
+        k = k.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+        k ^ k >> 33
+    };
+    let (mut h1, mut h2) = (u64::from(seed), u64::from(seed));
+    let mut blocks = data.chunks_exact(16);
+    for block in &mut blocks {
+        let k1 = word(&block[..8]).wrapping_mul(C1).rotate_left(31).wrapping_mul(C2);
+        h1 ^= k1;
+        h1 = h1.rotate_left(27).wrapping_add(h2).wrapping_mul(5).wrapping_add(0x52dc_e729);
+        let k2 = word(&block[8..]).wrapping_mul(C2).rotate_left(33).wrapping_mul(C1);
+        h2 ^= k2;
+        h2 = h2.rotate_left(31).wrapping_add(h1).wrapping_mul(5).wrapping_add(0x3849_5ab5);
+    }
+    let tail = blocks.remainder();
+    let tail_word = |bytes: &[u8]| bytes.iter().enumerate().fold(0u64, |k, (i, b)| k ^ u64::from(*b) << (8 * i));
+    if tail.len() > 8 {
+        h2 ^= tail_word(&tail[8..]).wrapping_mul(C2).rotate_left(33).wrapping_mul(C1);
+    }
+    if !tail.is_empty() {
+        h1 ^= tail_word(&tail[..tail.len().min(8)]).wrapping_mul(C1).rotate_left(31).wrapping_mul(C2);
+    }
+    h1 ^= data.len() as u64;
+    h2 ^= data.len() as u64;
+    h1 = h1.wrapping_add(h2);
+    h2 = h2.wrapping_add(h1);
+    h1 = fmix(h1);
+    h2 = fmix(h2);
+    h1 = h1.wrapping_add(h2);
+    h2 = h2.wrapping_add(h1);
+    (h1, h2)
+}
+
+/// The game's 64-bit model key of a model name: MurmurHash3 x64 128 of the
+/// lower-case name, seed 0, its first half (found by the 12-06 study: it
+/// gives all 1,789 name and key pairs of the mod menu's tables, and our
+/// Blista's key from `blista2`).
+pub fn model_key(name: &str) -> u64 {
+    murmur3_x64_128(name.to_ascii_lowercase().as_bytes(), 0).0
+}
+
+/// Other names for model names: (asked, model).
+pub const ALIASES: &[(&str, &str)] = &[("blista", "blista2"), ("comets2", "comet7")];
+
+/// Model names the lines name a key by (each also a known pair: the key the
+/// mod menu's table has for its display name).
+pub const KNOWN_MODELS: &[&str] =
+    &["comet7", "banshee", "coquette4", "italirsx", "blista2", "emerus", "thrax", "tempesta", "carbonizzare", "neon", "cometretro"];
+
+/// The cars a driving route tries by default, in order: the Pfister Comet S2,
+/// the Bravado Banshee, the Invetero Coquette D10, the Grotti Itali RSX, and
+/// the Blista last (the one made in every run so far).
+pub const DRIVE_CARS: &str = "comet7, banshee, coquette4, italirsx, blista2";
+/// The flights' car.
+pub const FLIGHT_CARS: &str = "blista2";
+
+/// The cars a built-in route tries when `VICTORY_BENCH_ROUTE_VEHICLE` is not
+/// set: the drives' [`DRIVE_CARS`], the flights' Blista.
+pub fn default_cars(route: Route) -> &'static str {
+    if route.drives() { DRIVE_CARS } else { FLIGHT_CARS }
+}
+
+/// `VICTORY_BENCH_ROUTE_VEHICLE` (or a route's default): model names (an
+/// alias of [`ALIASES`] taken as its model; letters, digits and `_`, made
+/// into the key by [`model_key`]) or model keys (`0x` and up to 16 hex
+/// digits), separated by commas or spaces, tried in this order, the Blista
+/// last when it is not in the list.
+pub fn parse_cars(set: &str) -> Vec<Car> {
+    let mut cars: Vec<Car> = set
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .map(|v| v.trim().to_ascii_lowercase())
+        .filter(|v| !v.is_empty())
+        .map(|v| {
+            if let Some(hex) = v.strip_prefix("0x") {
+                let key = if !hex.is_empty() && hex.len() <= 16 { u64::from_str_radix(hex, 16).ok() } else { None };
+                return Car { name: v, key };
+            }
+            let model = ALIASES.iter().find(|a| a.0 == v).map_or(v.as_str(), |a| a.1).to_owned();
+            let key = (model.len() <= 32 && model.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')).then(|| model_key(&model));
+            Car { name: model, key }
+        })
+        .collect();
+    if !cars.iter().any(|c| c.key == Some(BLISTA)) {
+        cars.push(car_named(BLISTA));
+    }
+    cars
+}
+
+/// A model key's name where it is one of [`KNOWN_MODELS`], else the key.
+pub fn car_named(key: u64) -> Car {
+    let name = KNOWN_MODELS.iter().find(|m| model_key(m) == key).map_or_else(|| format!("{key:#018x}"), |m| (*m).to_owned());
+    Car { name, key: Some(key) }
+}
 
 /// The heading of travel from `from` to `to`.
 pub fn heading(from: (f32, f32), to: (f32, f32)) -> f32 {
@@ -222,6 +723,59 @@ pub fn downtown_height(ground: Option<f32>) -> f32 {
     ground.map_or(floor, |g| floor.max(g + DOWNTOWN_UP))
 }
 
+/// Where a built-in flight starts when the ground at its corner does not
+/// answer: the flight's own floor ([`downtown_height`] with no ground yet),
+/// the height every started flight had on its first edge in the gate logs
+/// of 12-05 and 12-06 (86 position lines on edge 1, all at 45 m).
+pub const FLIGHT_START_Z: f32 = DOWNTOWN_GROUND + DOWNTOWN_UP;
+
+/// What the hold over a route's start does this frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum HoldNext {
+    /// The ground answered at this height: start there.
+    Ground(f32),
+    /// It did not in time: start anyway at this height.
+    Fallback(f32),
+    /// Keep holding.
+    Wait,
+    /// It did not in time and there is no height to go on at: the route
+    /// does not start.
+    GiveUp,
+}
+
+/// After `waited` seconds held over the start, the ground found there (if
+/// it answered): a route with a `fallback` height goes on at it after
+/// `fallback_after` seconds; one without gives up after `give_up` seconds.
+pub fn hold_next(waited: f64, ground: Option<f32>, fallback: Option<f32>, fallback_after: f64, give_up: f64) -> HoldNext {
+    match (ground, fallback) {
+        (Some(g), _) => HoldNext::Ground(g),
+        (None, Some(z)) if waited > fallback_after => HoldNext::Fallback(z),
+        (None, None) if waited > give_up => HoldNext::GiveUp,
+        _ => HoldNext::Wait,
+    }
+}
+
+/// What the hold over a start still lacks: the game's TLS block (its slot
+/// once found) and the ground height (the probe needs the collision there;
+/// no checked native says whether the collision itself is in, so the probe
+/// stands for both). `asked`: the frames the collision was asked on.
+pub fn hold_missing(tls_slot: Option<i64>, ground: Option<f32>, asked: u32) -> String {
+    let probe = format!("collision asked on {asked} frames");
+    match (tls_slot, ground) {
+        (None, None) => format!("still missing: the TLS block, the collision and ground height ({probe}, the ground probe finds nothing)"),
+        (Some(s), None) => format!("still missing: the collision and ground height ({probe}, the ground probe finds nothing); TLS block found (slot {s})"),
+        (None, Some(g)) => format!("still missing: the TLS block; ground height {g:.1} m ({probe})"),
+        (Some(s), Some(g)) => format!("nothing missing: TLS block found (slot {s}), ground height {g:.1} m ({probe})"),
+    }
+}
+
+/// The route clock's mark: `t` route seconds (a multiple of
+/// [`POSITION_EVERY`]), where the mover is, the process second and the
+/// game's frame, so two runs' windows can be cut by route time.
+pub fn mark_line(name: &str, t: f64, at: (f32, f32, f32), process: f64, frame: i64) -> String {
+    format!("bench route {name}: mark t={t:.0} s at ({:.1}, {:.1}, {:.1}), process {process:.1} s, frame {frame}", at.0, at.1, at.2)
+}
+
 /// The flight's edges in order, as the position lines name them.
 pub const EDGE_NAMES: [&str; 4] = ["east", "north", "west", "south"];
 
@@ -259,12 +813,17 @@ impl StallWatch {
     /// At `now` seconds, the car at `speed`: whether it has been stuck long
     /// enough (then the watch starts over).
     pub fn step(&mut self, now: f64, speed: f32) -> bool {
+        self.step_after(now, speed, STALL_S)
+    }
+
+    /// As [`StallWatch::step`], stuck after `after` seconds.
+    pub fn step_after(&mut self, now: f64, speed: f32, after: f64) -> bool {
         if speed >= STALL_SPEED {
             self.since = None;
             return false;
         }
         let since = *self.since.get_or_insert(now);
-        if now - since >= STALL_S {
+        if now - since >= after {
             self.since = None;
             return true;
         }
@@ -317,6 +876,16 @@ natives! {
     GET_VEHICLE_PED_IS_USING = "GET_VEHICLE_PED_IS_USING", 0xE5D1_5782_9F6B_52FE, 0x4BF_5050;
     SET_PED_INTO_VEHICLE = "SET_PED_INTO_VEHICLE", 0x61E3_F9C2_08A4_F29D, 0x4BF_8EA0;
     TASK_VEHICLE_DRIVE_TO_COORD = "TASK_VEHICLE_DRIVE_TO_COORD", 0x9A62_8858_1D5D_55D0, 0x44C_9120;
+    // The wander (`citywander` only), read from the 1.0.2.1 image on 12-06:
+    // the only handler calling title+0x44da6e0, the mod menu's "task vehicle
+    // drive wander", which it calls (ped*, car*, speed, 0.0, style); the
+    // handler passes cells 0-1, 2-3, 4 (f32), 5 (f32), 6 (i32) as those, and
+    // the function sets up a vehicle mission with no target and mission byte
+    // 1 (the older game's cruise). That it wanders is the menu's word. (The
+    // menu's "drive to coord", title+0x44d8a40, is called by the handler at
+    // title+0x44c9b40 with exactly the menu's nine arguments from twelve
+    // cells; the drive-to-coord above calls title+0x44da7d0.)
+    TASK_VEHICLE_DRIVE_WANDER = "TASK_VEHICLE_DRIVE_WANDER", 0xE174_1836_9ADB_5767, 0x44C_9310;
     CREATE_VEHICLE = "VI_CREATE_VEHICLE_ASYNC", 0xE964_9529_58DE_F7B3, 0x4A8_0260;
     SET_CLOCK_TIME = "SET_CLOCK_TIME", 0x04D2_1127_C5AD_3A60, 0x3CD_69A0;
     PAUSE_CLOCK = "PAUSE_CLOCK", 0x6D40_C881_B2E5_A6F3, 0x3CD_53C0;
@@ -611,6 +1180,9 @@ static TRAMPOLINE: AtomicUsize = AtomicUsize::new(0);
 static TICKING: AtomicBool = AtomicBool::new(false);
 /// The route ended (stopped after a fault): the hook only passes calls on.
 static DONE: AtomicBool = AtomicBool::new(false);
+/// The route started (its "started at" line said; the recorder recording):
+/// a stop after it is "stopped:", one before it "NOT STARTED:".
+static STARTED: AtomicBool = AtomicBool::new(false);
 static LAST_FRAME: AtomicI64 = AtomicI64::new(-1);
 static STATE: Mutex<Option<Driver>> = Mutex::new(None);
 static ROUTE_NAME: OnceLock<&'static str> = OnceLock::new();
@@ -727,11 +1299,20 @@ fn coords(e: Entity) -> Step<(f32, f32, f32)> {
     Ok((f32::from_bits(r[0] as u32), f32::from_bits((r[0] >> 32) as u32), f32::from_bits(r[1] as u32)))
 }
 
+/// The height the ground probe starts from by default (over everything).
+pub const PROBE_Z: f32 = 1000.0;
+
 /// The ground's height under (x, y), once it has streamed in.
 fn ground_z(x: f32, y: f32) -> Step<Option<f32>> {
+    ground_z_from(x, y, PROBE_Z)
+}
+
+/// The height of the highest ground under (x, y, `from`), once it has
+/// streamed in.
+fn ground_z_from(x: f32, y: f32, from: f32) -> Step<Option<f32>> {
     let mut z = 0f32;
     let mut normal = [0f32; 4];
-    let v = vector(x, y, 1000.0);
+    let v = vector(x, y, from);
     // The native writes through plain pointers (float*, vector*).
     let r = call(GET_GROUND_Z, &[v[0], v[1], &mut z as *mut f32 as u64, normal.as_mut_ptr() as u64])?;
     Ok((r[0] & 0xff != 0).then_some(z))
@@ -739,6 +1320,10 @@ fn ground_z(x: f32, y: f32) -> Step<Option<f32>> {
 
 fn set_invincible(e: Entity) -> Step<()> {
     call(SET_ENTITY_INVINCIBLE, &[e.0[0], e.0[1], flag(true)]).map(drop)
+}
+
+fn set_vulnerable(e: Entity) -> Step<()> {
+    call(SET_ENTITY_INVINCIBLE, &[e.0[0], e.0[1], flag(false)]).map(drop)
 }
 
 fn freeze(e: Entity, on: bool) -> Step<()> {
@@ -780,12 +1365,19 @@ fn made_model(name: &str, car: Entity, key: u64) -> Step<u32> {
     Ok(value as u32)
 }
 
+/// `VICTORY_BENCH_ROUTE_CLOCK=run`: the clock set but not stopped (to see
+/// whether the traffic lights change only with a running clock); else
+/// stopped.
+static CLOCK_RUNS: AtomicBool = AtomicBool::new(false);
+
 /// The route's hour, the clock stopped, the weather `weather` (a name's
 /// hash) held and no wanted level, for the same light and no chase on every
 /// run.
 fn fix_time_and_weather(hour: i32, minute: i32, weather: u32) -> Step<()> {
     call(SET_CLOCK_TIME, &[int(hour), int(minute), int(0), flag(false)])?;
-    call(PAUSE_CLOCK, &[flag(true), flag(false)])?;
+    if !CLOCK_RUNS.load(Ordering::Relaxed) {
+        call(PAUSE_CLOCK, &[flag(true), flag(false)])?;
+    }
     // Instant, and held until CLEAR_WEATHER_TYPE_PERSIST.
     call(SET_WEATHER_TYPE, &[u64::from(weather), flag(true), flag(true), flag(false), f(0.0), flag(false), flag(false)])?;
     call(SET_MAX_WANTED_LEVEL, &[int(0)])?;
@@ -932,11 +1524,74 @@ fn resolve_strong(handle: u32) -> Option<u64> {
 struct Spawning {
     holder: Box<[u64; 4]>,
     frames: u32,
+    /// The car being made, the ones to try after it if it is not made,
+    /// where (x, y, z, heading), and by when (none: [`SPAWN_FRAMES`] only).
+    car: Car,
+    rest: Vec<Car>,
+    at: (f32, f32, f32, f32),
+    deadline: Option<Instant>,
 }
 
-/// Starts making a Blista at (x, y, z) facing `heading`.
-fn spawn_blista(x: f32, y: f32, z: f32, heading: f32) -> Step<Spawning> {
-    spawn_model(BLISTA, x, y, z, heading)
+/// How long a car that is not the last to try may take to be made.
+const CAR_WAIT: Duration = Duration::from_secs(5);
+
+/// The names of the cars still to try, for the lines.
+fn cars_said(cars: &[Car]) -> String {
+    if cars.is_empty() { "none left".into() } else { cars.iter().map(|c| c.name.as_str()).collect::<Vec<_>>().join(", ") }
+}
+
+/// Starts making the first of `cars` the game takes at `at` (x, y, z,
+/// heading): a car without a known model key is passed over, and one whose
+/// create fails at once, each with a line; the others are kept, to try if
+/// this one is not made within [`CAR_WAIT`].
+fn spawn_cars(name: &str, mut cars: Vec<Car>, at: (f32, f32, f32, f32)) -> Step<Spawning> {
+    let mut last = None;
+    while !cars.is_empty() {
+        let car = cars.remove(0);
+        let Some(key) = car.key else {
+            tracing::warn!(
+                "bench route {name}: car {}: not a model name (letters, digits and _) or model key (0x and up to 16 hex digits); next: {}",
+                car.name,
+                cars_said(&cars)
+            );
+            continue;
+        };
+        match spawn_model(key, at.0, at.1, at.2, at.3) {
+            Ok(mut spawning) => {
+                spawning.deadline = (!cars.is_empty()).then(|| Instant::now() + CAR_WAIT);
+                spawning.car = car;
+                spawning.rest = cars;
+                return Ok(spawning);
+            }
+            Err(e @ RouteError::Failed(_)) if !cars.is_empty() => {
+                tracing::warn!("bench route {name}: car {} ({key:#018x}) not made ({e}); next: {}", car.name, cars_said(&cars));
+                last = Some(e);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last.unwrap_or_else(|| RouteError::Failed("no car with a known model key to make".into())))
+}
+
+/// After `spawning` failed with `e`: the next car started, where one is
+/// left to try (a line says why the last was not made).
+fn spawn_next(name: &str, spawning: &mut Spawning, e: &RouteError) -> Option<Step<Spawning>> {
+    if spawning.rest.is_empty() || !matches!(e, RouteError::Failed(_)) {
+        return None;
+    }
+    let rest = std::mem::take(&mut spawning.rest);
+    tracing::warn!(
+        "bench route {name}: car {} ({:#018x}) not made ({e}); next: {}",
+        spawning.car.name,
+        spawning.car.key.unwrap_or(0),
+        cars_said(&rest)
+    );
+    Some(spawn_cars(name, rest, spawning.at))
+}
+
+/// The one line that says which car a route uses.
+fn say_car(name: &str, car: &Car) {
+    tracing::info!("bench route {name}: the car used: {} (model key {:#018x})", car.name, car.key.unwrap_or(0));
 }
 
 /// Starts making the vehicle of model key `model` at (x, y, z) facing
@@ -969,7 +1624,7 @@ fn spawn_model(model: u64, x: f32, y: f32, z: f32, heading: f32) -> Step<Spawnin
     if holder[0] as u32 == 0 {
         return Err(RouteError::Failed("the vehicle create task could not be held".into()));
     }
-    Ok(Spawning { holder, frames: 0 })
+    Ok(Spawning { holder, frames: 0, car: car_named(model), rest: Vec::new(), at: (x, y, z, heading), deadline: None })
 }
 
 impl Spawning {
@@ -988,6 +1643,10 @@ impl Spawning {
                 // A task still running stays held (a small leak): releasing
                 // a running task corrupts the heap.
                 return Err(RouteError::Failed(format!("the vehicle was not made in {SPAWN_FRAMES} frames")));
+            }
+            if self.deadline.is_some_and(|d| Instant::now() > d) {
+                // Held as above; another car is tried.
+                return Err(RouteError::Failed(format!("the vehicle was not made in {} s", CAR_WAIT.as_secs())));
             }
             return Ok(None);
         }
@@ -1029,12 +1688,29 @@ const WAIT_SAY: Duration = Duration::from_secs(300);
 
 /// Where a route starts: the flight's corner, the drive's first waypoint.
 pub fn start_point(route: Route) -> (f32, f32) {
-    if route.flies() { DOWNTOWN_CORNER } else { DRIVE_WAYPOINTS[0] }
+    if route.flies() { DOWNTOWN_CORNER } else { waypoints(route)[0].xy() }
 }
 
 /// The heading a route's car is made with: along its first edge or leg.
 pub fn start_heading(route: Route) -> f32 {
-    if route.flies() { downtown_at(0.0, DOWNTOWN_SPEED).1 } else { heading(DRIVE_WAYPOINTS[0], DRIVE_WAYPOINTS[1]) }
+    if route.flies() { downtown_at(0.0, DOWNTOWN_SPEED).1 } else { heading(waypoints(route)[0].xy(), waypoints(route)[1].xy()) }
+}
+
+/// The height the ground at a route's start is probed down from: over
+/// everything, or for the city routes 3 m over the first point's street
+/// level (the probe finds the highest surface under it; over a door or a
+/// forecourt from higher up that would be the roof).
+pub fn start_probe_z(route: Route) -> f32 {
+    if route.city() { CITY_POINTS[0].2 + 3.0 } else { PROBE_Z }
+}
+
+/// A built-in drive's waypoints (the city's with their street heights).
+pub fn waypoints(route: Route) -> Vec<Point> {
+    if route.city() {
+        CITY_POINTS.iter().map(|&(x, y, z)| Point { x, y, z: Some(z) }).collect()
+    } else {
+        DRIVE_WAYPOINTS.iter().map(|&(x, y)| Point { x, y, z: None }).collect()
+    }
 }
 
 enum Phase {
@@ -1043,22 +1719,116 @@ enum Phase {
     /// The route's first steps.
     Setup,
     /// The player held over the route's start until its ground loads.
-    Ground(Instant),
-    /// The Blista being made at the start (at the ground height given).
-    Spawn(Spawning, f32),
+    Ground(Hold),
+    /// The Blista being made at the start (at the ground height given;
+    /// the player still frozen when the ground did not answer).
+    Spawn(Spawning, f32, bool),
     Fly(Flight),
     Drive(Drive),
     /// A file's route: held over its first point until the ground loads
     /// (the vehicle the player sits in, for `vehicle current`).
-    FileGround(Instant, Option<Entity>),
+    FileGround(Hold, Option<Entity>),
     /// A file's route: its vehicle being made at the first point (at the
-    /// height given).
-    FileSpawn(Spawning, f32),
+    /// height given; the player still frozen as for [`Phase::Spawn`]).
+    FileSpawn(Spawning, f32, bool),
     /// A file's flight along its points.
     Path(PathRun),
     /// The recorder.
     Record(Recorder),
     Stopped,
+}
+
+/// The hold over a route's start: since when, the frames the collision was
+/// asked on, and the last whole second a waiting line was said for.
+struct Hold {
+    since: Instant,
+    asked: u32,
+    said: u64,
+}
+
+impl Hold {
+    fn new() -> Hold {
+        Hold { since: Instant::now(), asked: 0, said: 0 }
+    }
+
+    /// One frame of the hold over (x, y): the collision asked for, the TLS
+    /// block looked for (again each frame until found: the spawn needs it),
+    /// the ground probed. The ground found and the TLS block's slot.
+    fn ask(&mut self, x: f32, y: f32) -> Step<(Option<f32>, Option<i64>)> {
+        self.ask_from(x, y, PROBE_Z)
+    }
+
+    /// As [`Hold::ask`], the ground probed down from `from`.
+    fn ask_from(&mut self, x: f32, y: f32, from: f32) -> Step<(Option<f32>, Option<i64>)> {
+        let v = vector(x, y, HOLD_Z - 200.0);
+        call(REQUEST_COLLISION_AT_COORD, &[v[0], v[1]])?;
+        self.asked += 1;
+        let tls = game_block().map(|_| TLS_SLOT.load(Ordering::Relaxed));
+        Ok((ground_z_from(x, y, from)?, tls))
+    }
+
+    fn waited(&self) -> f64 {
+        self.since.elapsed().as_secs_f64()
+    }
+
+    /// Once a second while waiting: one line of what is still missing.
+    fn say_waiting(&mut self, name: &str, what: &str, (x, y): (f32, f32), tls: Option<i64>) {
+        let waited = self.waited();
+        if waited as u64 > self.said {
+            self.said = waited as u64;
+            tracing::info!(
+                "bench route {name}: held over {what} ({x:.0}, {y:.0}) for {} s: {}",
+                self.said,
+                hold_missing(tls, None, self.asked)
+            );
+        }
+    }
+}
+
+/// What the setup changed, to put back when the route does not start: the
+/// player and where it stood, the vehicle it sat in (`vehicle current`) and
+/// where that stood, and whether the clock was paused.
+struct Undo {
+    player: Entity,
+    at: (f32, f32, f32),
+    vehicle: Option<(Entity, (f32, f32, f32))>,
+    world: bool,
+}
+
+impl Undo {
+    /// Puts back what can be put back with the natives checked (each call
+    /// on its own: one that faults does not keep the others from running)
+    /// and says in one line what was and what was left.
+    fn run(&self, name: &str, weather: &str, clock: &str) {
+        let mut done = Vec::new();
+        let mut failed = Vec::new();
+        let mut put = |what: String, r: Step<()>| match r {
+            Ok(()) => done.push(what),
+            Err(e) => failed.push(format!("{what} ({e})")),
+        };
+        if let Some((car, (x, y, z))) = self.vehicle {
+            // The player sits in it and goes along.
+            put("its vehicle unfrozen".into(), freeze(car, false));
+            put(format!("its vehicle back at ({x:.1}, {y:.1}, {z:.1})"), teleport(car, x, y, z));
+            put("its vehicle not invincible".into(), set_vulnerable(car));
+        }
+        let p = self.player;
+        put("the player unfrozen".into(), freeze(p, false));
+        if self.vehicle.is_none() {
+            let (x, y, z) = self.at;
+            put(format!("the player back at ({x:.1}, {y:.1}, {z:.1})"), teleport(p, x, y, z));
+        }
+        put("the player not invincible".into(), set_vulnerable(p));
+        if self.world {
+            put("the clock running again".into(), call(PAUSE_CLOCK, &[flag(false), flag(false)]).map(drop));
+        }
+        tracing::info!(
+            "bench route {name}: setup undone: {}{}; left as set (no checked native reads or restores them): the clock's time (set to \
+             {clock}), the weather {weather} held, the maximum wanted level 0, the player's heading",
+            if done.is_empty() { "nothing".to_owned() } else { done.join(", ") },
+            if failed.is_empty() { String::new() } else { format!("; failed: {}", failed.join(", ")) }
+        );
+    }
 }
 
 struct Flight {
@@ -1116,6 +1886,74 @@ struct Drive {
     driven: f32,
     last_at: Option<(f32, f32)>,
     next_position: f64,
+    /// The city routes' watch (instead of the stall's put back).
+    city: Option<City>,
+    /// The AI's driving style.
+    style: i32,
+    /// A leg not done in this long is skipped.
+    leg_limit: Duration,
+    /// The run's figures: the top speed (m/s), seconds faster than
+    /// [`MOVING_SPEED`], the route second of the last step, and when the
+    /// next status line and totals line are said.
+    top: f32,
+    moving_s: f64,
+    last_t: f64,
+    next_status: f64,
+    /// When the task was last given (route seconds).
+    tasked_at: f64,
+    /// Whether the final totals line was said ([`FINAL_AT_S`]).
+    final_said: bool,
+}
+
+/// The process second at which a drive says its final totals line (the
+/// gate's 300 s runs close the game at about 300 s of the process).
+pub const FINAL_AT_S: f64 = 290.0;
+
+/// A car faster than this (m/s) counts as moving for the figures.
+pub const MOVING_SPEED: f32 = 2.0;
+/// A status line this often (route seconds; the city routes).
+pub const STATUS_EVERY: f64 = 5.0;
+
+/// The run's totals as the totals line says them: `t` route seconds,
+/// `driven` metres, `top` m/s, `moving` seconds, the recoveries.
+pub fn totals_line(name: &str, t: f64, driven: f32, top: f32, moving: f64, recoveries: &str) -> String {
+    let avg_moving = if moving > 0.0 { f64::from(driven) / moving * 3.6 } else { 0.0 };
+    let avg_all = if t > 0.0 { f64::from(driven) / t * 3.6 } else { 0.0 };
+    format!(
+        "bench route {name}: totals after {t:.0} s: {driven:.0} m driven, top speed {:.0} km/h, {moving:.0} s moving ({:.0} %), average \
+         {avg_moving:.0} km/h while moving, {avg_all:.0} km/h overall, {recoveries}",
+        top * 3.6,
+        if t > 0.0 { 100.0 * moving / t } else { 0.0 }
+    )
+}
+
+/// The city routes' watch: the stuck answers, the breadcrumbs, the
+/// recoveries counted.
+struct City {
+    stuck: StuckWatch,
+    /// Standing near the point driven to (`citydrive`: reached).
+    near: StallWatch,
+    crumbs: Crumbs,
+    counts: Recoveries,
+    /// No guard before this route second (the car put somewhere settles).
+    settle_until: f64,
+    /// `citywander`: the AI wanders (else it drives to the points).
+    wander: bool,
+    /// `citywander` after the car left the bounds: driving back to the
+    /// point nearest the centre (the goal), then wandering again.
+    returning: bool,
+}
+
+/// What the city routes' watch did this frame.
+enum CityAct {
+    /// Nothing: drive on.
+    Go,
+    /// The car was put somewhere or tasked again: this frame's step ends.
+    Done,
+    /// On to the next point (the leg ends as skipped).
+    Skip,
+    /// Standing near the point driven to: the leg ends as reached.
+    Reached,
 }
 
 struct Driver {
@@ -1137,11 +1975,35 @@ struct Driver {
     said_waiting: bool,
     /// The game frame of this step.
     frame: i64,
+    /// Seconds a flight waits for the ground at its start
+    /// (`VICTORY_BENCH_ROUTE_GROUND_S`).
+    ground_s: f64,
+    /// What the setup changed (from the setup until the start).
+    undo: Option<Undo>,
+    /// `VICTORY_BENCH_ROUTE_VEHICLE`: the cars asked for, in order.
+    cars: Option<String>,
+    /// `VICTORY_BENCH_ROUTE_STYLE`: the AI's driving style, where set.
+    style: Option<i32>,
+    /// `VICTORY_BENCH_ROUTE_STUCK_S`: the city routes' stuck time.
+    stuck_s: f64,
+}
+
+impl Driver {
+    /// The driving style the AI is given on this route.
+    fn style(&self) -> i32 {
+        self.style.unwrap_or(if self.route.city() { CITY_STYLE } else { DRIVING_STYLE })
+    }
 }
 
 /// The one line said when the route starts.
 fn say_started(route: Route, frame: i64) {
+    STARTED.store(true, Ordering::Relaxed);
     tracing::info!("bench route {}: started at {:.1} s, frame {frame}", route.name(), process_seconds());
+}
+
+/// The route clock's mark line (see [`mark_line`]).
+fn say_mark(name: &str, t: f64, at: (f32, f32, f32), frame: i64) {
+    tracing::info!("{}", mark_line(name, t, at, process_seconds(), frame));
 }
 
 impl Driver {
@@ -1156,6 +2018,7 @@ impl Driver {
                 match self.arming.step(now.as_secs_f64(), world, me, self.after) {
                     Arm::Go if self.route == Route::Record => {
                         let (file, path) = self.record.take().ok_or_else(|| RouteError::Failed("the recorder's file is gone".into()))?;
+                        STARTED.store(true, Ordering::Relaxed);
                         tracing::info!(
                             "bench route record: the world is in and the player in it; recording to {path}, a line every {:.0} s",
                             RECORD_EVERY.as_secs_f32()
@@ -1186,45 +2049,132 @@ impl Driver {
             }
             Phase::Setup if self.route == Route::File => self.setup_file()?,
             Phase::Setup => self.setup()?,
-            Phase::Ground(since) => {
+            Phase::Ground(mut hold) => {
                 let (x, y) = start_point(self.route);
-                let v = vector(x, y, HOLD_Z - 200.0);
-                call(REQUEST_COLLISION_AT_COORD, &[v[0], v[1]])?;
-                match ground_z(x, y)? {
-                    Some(z) => {
-                        // The player beside the start, the car on it.
-                        let me = player()?;
-                        teleport(me, x + 3.0, y, z + 1.0)?;
-                        freeze(me, false)?;
-                        match spawn_blista(x, y, z + 0.5, start_heading(self.route)) {
-                            Ok(spawning) => Phase::Spawn(spawning, z),
-                            Err(e @ RouteError::Failed(_)) if self.route.flies() => {
-                                tracing::warn!("bench route {name}: no car ({e}); flying the player on foot");
-                                Phase::Fly(self.start_flight(me, None)?)
-                            }
-                            Err(e) => return Err(e),
-                        }
+                let (ground, tls) = hold.ask_from(x, y, start_probe_z(self.route))?;
+                let waited = hold.waited();
+                // A flight needs no collision: after VICTORY_BENCH_ROUTE_GROUND_S
+                // it starts at its own floor. The drive needs the ground; the
+                // city routes go on at the first point's street level after
+                // GROUND_WAIT (as a file's point with a height).
+                let (fallback, after) = if self.route.flies() {
+                    (Some(FLIGHT_START_Z), self.ground_s)
+                } else if self.route.city() {
+                    (Some(CITY_POINTS[0].2), GROUND_WAIT.as_secs_f64())
+                } else {
+                    (None, self.ground_s)
+                };
+                let (z, held) = match hold_next(waited, ground, fallback, after, GROUND_WAIT.as_secs_f64()) {
+                    HoldNext::Ground(z) => {
+                        tracing::info!(
+                            "bench route {name}: the ground at the start ({x:.0}, {y:.0}) answered after {waited:.1} s: {z:.1} m ({})",
+                            hold_missing(tls, Some(z), hold.asked)
+                        );
+                        (z, false)
                     }
-                    None if since.elapsed() > GROUND_WAIT => {
+                    HoldNext::Fallback(z) if self.route.city() => {
+                        tracing::warn!(
+                            "bench route {name}: the ground at the start ({x:.0}, {y:.0}) did not answer in {after:.0} s ({}); going on at the \
+                             point's street level {z:.1} m",
+                            hold_missing(tls, None, hold.asked)
+                        );
+                        (z, true)
+                    }
+                    HoldNext::Fallback(z) => {
+                        tracing::warn!(
+                            "bench route {name}: the ground at the start ({x:.0}, {y:.0}) did not answer in {:.0} s \
+                             (VICTORY_BENCH_ROUTE_GROUND_S; {}); starting anyway at {z:.0} m, the flight's own floor \
+                             ({DOWNTOWN_GROUND:.0} m reference ground + {DOWNTOWN_UP:.0} m)",
+                            self.ground_s,
+                            hold_missing(tls, None, hold.asked)
+                        );
+                        (z, true)
+                    }
+                    HoldNext::GiveUp => {
                         return Err(RouteError::Failed(format!(
-                            "the ground at the start ({x:.0}, {y:.0}) did not load in {} s",
-                            GROUND_WAIT.as_secs()
+                            "the ground at the start ({x:.0}, {y:.0}) did not load in {} s ({})",
+                            GROUND_WAIT.as_secs(),
+                            hold_missing(tls, None, hold.asked)
                         )));
                     }
-                    None => Phase::Ground(since),
+                    HoldNext::Wait => {
+                        hold.say_waiting(name, "the start", (x, y), tls);
+                        self.phase = Phase::Ground(hold);
+                        return Ok(());
+                    }
+                };
+                // The player beside the start, the car on it. Where the
+                // ground did not answer the player stays frozen until the
+                // car is made (no collision there to stand on).
+                let me = player()?;
+                teleport(me, x + 3.0, y, z + 1.0)?;
+                if !held {
+                    freeze(me, false)?;
+                }
+                match spawn_cars(name, self.route_cars(), (x, y, z + 0.5, start_heading(self.route))) {
+                    Ok(spawning) => Phase::Spawn(spawning, z, held),
+                    Err(e @ RouteError::Failed(_)) if self.route.flies() => {
+                        tracing::warn!("bench route {name}: no car ({e}); flying the player on foot");
+                        Phase::Fly(self.start_flight(me, None)?)
+                    }
+                    Err(e) => return Err(e),
                 }
             }
-            Phase::Spawn(mut spawning, ground) => {
+            Phase::Spawn(mut spawning, ground, held) => {
                 let me = player()?;
-                match spawning.poll() {
-                    Ok(None) => Phase::Spawn(spawning, ground),
+                let polled = match spawning.poll() {
+                    // Not made: the next car asked for, if any.
+                    Err(e) => match spawn_next(name, &mut spawning, &e) {
+                        Some(Ok(next)) => {
+                            self.phase = Phase::Spawn(next, ground, held);
+                            return Ok(());
+                        }
+                        Some(Err(e)) => Err(e),
+                        None => Err(e),
+                    },
+                    polled => polled,
+                };
+                match polled {
+                    Ok(None) => Phase::Spawn(spawning, ground, held),
                     Ok(Some(car)) => {
+                        if held {
+                            freeze(me, false)?;
+                        }
                         seat(me, car)?;
-                        let model = made_model(name, car, BLISTA)?;
+                        say_car(name, &spawning.car);
+                        let model = made_model(name, car, spawning.car.key.unwrap_or(BLISTA))?;
                         if self.route.flies() {
                             Phase::Fly(self.start_flight(car, Some(model))?)
+                        } else if self.route.city() {
+                            let points = waypoints(self.route);
+                            // What the AI is given the car with: where it
+                            // stands against the ground there, and whether
+                            // the player sits in it.
+                            let at = coords(car)?;
+                            let under = ground_z_from(at.0, at.1, at.2 + 3.0)?;
+                            let seated = vehicle_of(me)?.valid();
+                            tracing::info!(
+                                "bench route {name}: the car at ({:.1}, {:.1}, {:.1}), the ground under it {}, the player {} a vehicle",
+                                at.0,
+                                at.1,
+                                at.2,
+                                under.map_or_else(|| "not found".to_owned(), |g| format!("{g:.1} m ({:.1} m below the car)", at.2 - g)),
+                                if seated { "in" } else { "not yet in" }
+                            );
+                            let mut drive = self.start_drive(car, model, ground, points, true, AtEnd::Stay, CITY_CRUISE, CITY_REACH, true)?;
+                            drive.city = Some(City {
+                                stuck: StuckWatch::new(self.stuck_s),
+                                near: StallWatch::default(),
+                                crumbs: Crumbs::default(),
+                                counts: Recoveries::default(),
+                                settle_until: SETTLE_S,
+                                wander: self.route == Route::CityWander,
+                                returning: false,
+                            });
+                            drive.leg_limit = CITY_LEG_LIMIT;
+                            Phase::Drive(drive)
                         } else {
-                            let points = DRIVE_WAYPOINTS.iter().map(|&(x, y)| Point { x, y, z: None }).collect();
+                            let points = waypoints(self.route);
                             Phase::Drive(self.start_drive(car, model, ground, points, true, AtEnd::Stay, DRIVE_CRUISE, REACHED_M, true)?)
                         }
                     }
@@ -1243,19 +2193,30 @@ impl Driver {
                 drive.step(self.frame)?;
                 Phase::Drive(drive)
             }
-            Phase::FileGround(since, car) => self.file_ground(since, car)?,
-            Phase::FileSpawn(mut spawning, z) => {
+            Phase::FileGround(hold, car) => self.file_ground(hold, car)?,
+            Phase::FileSpawn(mut spawning, z, held) => {
                 let plan = the_plan();
                 let me = player()?;
-                match spawning.poll() {
-                    Ok(None) => Phase::FileSpawn(spawning, z),
+                let polled = match spawning.poll() {
+                    Err(e) => match spawn_next(name, &mut spawning, &e) {
+                        Some(Ok(next)) => {
+                            self.phase = Phase::FileSpawn(next, z, held);
+                            return Ok(());
+                        }
+                        Some(Err(e)) => Err(e),
+                        None => Err(e),
+                    },
+                    polled => polled,
+                };
+                match polled {
+                    Ok(None) => Phase::FileSpawn(spawning, z, held),
                     Ok(Some(car)) => {
+                        if held {
+                            freeze(me, false)?;
+                        }
                         seat(me, car)?;
-                        let key = match plan.vehicle {
-                            Vehicle::Key(k) => k,
-                            _ => BLISTA,
-                        };
-                        let model = made_model(name, car, key)?;
+                        say_car(name, &spawning.car);
+                        let model = made_model(name, car, spawning.car.key.unwrap_or(BLISTA))?;
                         self.start_file_route(car, Some(model), z)?
                     }
                     Err(e @ RouteError::Failed(_)) if plan.mode == Mode::Flight => {
@@ -1276,6 +2237,21 @@ impl Driver {
             Phase::Stopped => Phase::Stopped,
         };
         Ok(())
+    }
+
+    /// The cars a built-in route tries, in order: `VICTORY_BENCH_ROUTE_VEHICLE`
+    /// where set, else [`default_cars`]; the Blista last in any case.
+    fn route_cars(&self) -> Vec<Car> {
+        parse_cars(self.cars.as_deref().unwrap_or(default_cars(self.route)))
+    }
+
+    /// The cars a file's route with `vehicle <key>` tries: that key, or
+    /// `VICTORY_BENCH_ROUTE_VEHICLE` where set (the Blista last).
+    fn file_cars(&self, key: u64) -> Vec<Car> {
+        match self.cars.as_deref() {
+            Some(asked) => parse_cars(asked),
+            None => vec![car_named(key)],
+        }
     }
 
     /// The drive's start: `car` (of `model`) driven by the game's AI through
@@ -1322,6 +2298,15 @@ impl Driver {
             driven: 0.0,
             last_at: None,
             next_position: POSITION_EVERY,
+            city: None,
+            style: self.style(),
+            leg_limit: LEG_LIMIT,
+            top: 0.0,
+            moving_s: 0.0,
+            last_t: 0.0,
+            next_status: STATUS_EVERY,
+            tasked_at: 0.0,
+            final_said: false,
         })
     }
 
@@ -1331,8 +2316,12 @@ impl Driver {
     fn setup_file(&mut self) -> Step<Phase> {
         let name = self.route.name();
         let plan = the_plan();
-        fix_time_and_weather(plan.hour, plan.minute, self.weather.1)?;
+        // Where the player stands, before anything is changed (put back if
+        // the route does not start).
         let me = player()?;
+        let at = coords(me)?;
+        self.undo = Some(Undo { player: me, at, vehicle: None, world: true });
+        fix_time_and_weather(plan.hour, plan.minute, self.weather.1)?;
         set_invincible(me)?;
         let p = plan.points[0];
         let vehicle = match plan.vehicle {
@@ -1375,6 +2364,10 @@ impl Driver {
                         "the route asks for the vehicle the player sits in (vehicle current), and the player sits in none".into(),
                     ));
                 }
+                let car_at = coords(car)?;
+                if let Some(undo) = self.undo.as_mut() {
+                    undo.vehicle = Some((car, car_at));
+                }
                 set_invincible(car)?;
                 Some(car)
             }
@@ -1383,42 +2376,58 @@ impl Driver {
         let held = car.unwrap_or(me);
         freeze(held, true)?;
         teleport(held, p.x, p.y, HOLD_Z)?;
-        Ok(Phase::FileGround(Instant::now(), car))
+        Ok(Phase::FileGround(Hold::new(), car))
     }
 
     /// A file's route, held over its first point: once the ground there is
-    /// in (or, where the point has a height, after [`GROUND_WAIT`] anyway),
-    /// the vehicle put there or made there.
-    fn file_ground(&mut self, since: Instant, car: Option<Entity>) -> Step<Phase> {
+    /// in (or, where the point has a height, after [`GROUND_WAIT`] anyway;
+    /// a flight after `VICTORY_BENCH_ROUTE_GROUND_S`, at the point's height
+    /// or else over the flight's reference ground), the vehicle put there or
+    /// made there.
+    fn file_ground(&mut self, mut hold: Hold, car: Option<Entity>) -> Step<Phase> {
         let name = self.route.name();
         let plan = the_plan();
         let (p, next) = (plan.points[0], plan.points[1]);
-        let v = vector(p.x, p.y, HOLD_Z - 200.0);
-        call(REQUEST_COLLISION_AT_COORD, &[v[0], v[1]])?;
-        let ground = ground_z(p.x, p.y)?;
-        let late = since.elapsed() > GROUND_WAIT;
-        let z = match (ground, p.z) {
+        let (ground, tls) = hold.ask(p.x, p.y)?;
+        let waited = hold.waited();
+        let flight = plan.mode == Mode::Flight;
+        let (fallback, after) = if flight { (Some(p.z.unwrap_or(DOWNTOWN_GROUND)), self.ground_s) } else { (p.z, GROUND_WAIT.as_secs_f64()) };
+        let (z, held) = match hold_next(waited, ground, fallback, after, GROUND_WAIT.as_secs_f64()) {
             // Where the point has a height (a recorded one: a boat over the
             // sea bed, a road on a bridge), that one.
-            (Some(g), z) => z.unwrap_or(g),
-            (None, Some(z)) if late => {
-                tracing::warn!(
-                    "bench route {name}: the ground at the first point ({:.0}, {:.0}) did not load in {} s; going on at the point's height",
+            HoldNext::Ground(g) => {
+                tracing::info!(
+                    "bench route {name}: the ground at the first point ({:.0}, {:.0}) answered after {waited:.1} s: {g:.1} m ({})",
                     p.x,
                     p.y,
-                    GROUND_WAIT.as_secs()
+                    hold_missing(tls, Some(g), hold.asked)
                 );
-                z
+                (p.z.unwrap_or(g), false)
             }
-            (None, None) if late => {
-                return Err(RouteError::Failed(format!(
-                    "the ground at the first point ({:.0}, {:.0}) did not load in {} s",
+            HoldNext::Fallback(z) => {
+                tracing::warn!(
+                    "bench route {name}: the ground at the first point ({:.0}, {:.0}) did not load in {after:.0} s{} ({}); going on at {} ({z:.1} m)",
                     p.x,
                     p.y,
-                    GROUND_WAIT.as_secs()
+                    if flight { " (VICTORY_BENCH_ROUTE_GROUND_S)" } else { "" },
+                    hold_missing(tls, None, hold.asked),
+                    if p.z.is_some() { "the point's height" } else { "the flight's reference ground" }
+                );
+                (z, flight)
+            }
+            HoldNext::GiveUp => {
+                return Err(RouteError::Failed(format!(
+                    "the ground at the first point ({:.0}, {:.0}) did not load in {} s ({})",
+                    p.x,
+                    p.y,
+                    GROUND_WAIT.as_secs(),
+                    hold_missing(tls, None, hold.asked)
                 )));
             }
-            (None, _) => return Ok(Phase::FileGround(since, car)),
+            HoldNext::Wait => {
+                hold.say_waiting(name, "the first point", (p.x, p.y), tls);
+                return Ok(Phase::FileGround(hold, car));
+            }
         };
         let facing = heading(p.xy(), next.xy());
         let me = player()?;
@@ -1431,9 +2440,13 @@ impl Driver {
         match plan.vehicle {
             Vehicle::Key(key) => {
                 teleport(me, p.x + 3.0, p.y, z + 1.0)?;
-                freeze(me, false)?;
-                match spawn_model(key, p.x, p.y, z + 0.5, facing) {
-                    Ok(spawning) => Ok(Phase::FileSpawn(spawning, z)),
+                // A flight's player whose ground did not answer stays frozen
+                // until the vehicle is made (no collision there).
+                if !held {
+                    freeze(me, false)?;
+                }
+                match spawn_cars(name, self.file_cars(key), (p.x, p.y, z + 0.5, facing)) {
+                    Ok(spawning) => Ok(Phase::FileSpawn(spawning, z, held)),
                     Err(e @ RouteError::Failed(_)) if plan.mode == Mode::Flight => {
                         tracing::warn!("bench route {name}: no vehicle ({e}); flying the player on foot");
                         self.start_file_route(me, None, z)
@@ -1491,8 +2504,12 @@ impl Driver {
     fn setup(&mut self) -> Step<Phase> {
         let name = self.route.name();
         let hour = self.route.hour();
-        fix_time_and_weather(hour, 0, self.weather.1)?;
+        // Where the player stands, before anything is changed (put back if
+        // the route does not start).
         let me = player()?;
+        let at = coords(me)?;
+        self.undo = Some(Undo { player: me, at, vehicle: None, world: true });
+        fix_time_and_weather(hour, 0, self.weather.1)?;
         set_invincible(me)?;
         let (x, y) = start_point(self.route);
         if self.route.flies() {
@@ -1506,19 +2523,50 @@ impl Driver {
                 self.speed,
                 if self.task { ", the player given a driving task along each edge (VICTORY_BENCH_ROUTE_TASK)" } else { "" }
             );
+        } else if self.route.city() {
+            let s = self.stuck_s;
+            tracing::info!(
+                "bench route {name}: setting up: the player at ({:.1}, {:.1}, {:.1}) before; {hour:02}:00 (clock paused), weather {} (held), \
+                 no wanted level; the player held over the road point ({x:.0}, {y:.0}) until the ground loads, then a car ({}) {} at up to \
+                 {CITY_CRUISE:.0} m/s with traffic, driving style {} (VICTORY_BENCH_ROUTE_STYLE); under {CREEP_M:.0} m in {s:.0} s \
+                 (VICTORY_BENCH_ROUTE_STUCK_S): {}, again every {s:.0} s while so, after {BREADCRUMB_S:.0} s so put on its breadcrumb \
+                 from about {CRUMB_BACK_S:.0} s before it stopped; under {CITY_FLOOR_Z:.0} m: put on its last breadcrumb; over \
+                 {CITY_BOUND_M:.0} m from ({:.0}, {:.0}) away from the points: driven back (each a counted recovery)",
+                at.0,
+                at.1,
+                at.2,
+                self.weather.0,
+                cars_said(&self.route_cars()),
+                if self.route == Route::CityWander {
+                    "the game's AI wanders the city with (TASK_VEHICLE_DRIVE_WANDER)".to_owned()
+                } else {
+                    format!(
+                        "the game's AI drives through the {} city points in order and around again (a point reached within \
+                         {CITY_REACH:.0} m, or standing {CITY_NEAR_STALL_S:.0} s within {CITY_NEAR_M:.0} m)",
+                        CITY_POINTS.len()
+                    )
+                },
+                self.style(),
+                if self.route == Route::CityWander { "the wander given again" } else { "on to the next point" },
+                CITY_CENTRE.0,
+                CITY_CENTRE.1
+            );
         } else {
             tracing::info!(
                 "bench route {name}: setting up: {hour:02}:00 (clock paused), weather {} (held), no wanted level; the player held over \
-                 ({x:.0}, {y:.0}) until the ground loads, then a Blista the game's AI drives between {} waypoints with traffic",
+                 ({x:.0}, {y:.0}) until the ground loads, then a car ({}) the game's AI drives between {} waypoints with traffic, driving \
+                 style {}",
                 self.weather.0,
-                DRIVE_WAYPOINTS.len()
+                cars_said(&self.route_cars()),
+                waypoints(self.route).len(),
+                self.style()
             );
         }
         // Held over the start while the area streams in; the collision is
         // asked for each frame until the ground is found.
         freeze(me, true)?;
         teleport(me, x, y, HOLD_Z)?;
-        Ok(Phase::Ground(Instant::now()))
+        Ok(Phase::Ground(Hold::new()))
     }
 
     /// The flight's start: `mover` (the car, whose model is given, or the
@@ -1589,6 +2637,7 @@ impl Flight {
             tracing::info!("bench route {name}: lap {laps} done, {t:.0} s after the start");
         }
         if f64::from(t) >= self.next_position {
+            say_mark(name, self.next_position, (x, y, z), frame);
             self.next_position += POSITION_EVERY;
             tracing::info!(
                 "bench route {name}: at {t:.0} s, frame {frame}: lap {laps}, edge {} of 4 ({}), {along:.0} m along the lap ({:.0} %), at \
@@ -1603,6 +2652,11 @@ impl Flight {
 }
 
 impl Drive {
+    /// The city routes' recoveries so far, for the lap and position lines.
+    fn said_recoveries(&self) -> String {
+        self.city.as_ref().map_or_else(String::new, |c| format!(", {}", c.counts.said()))
+    }
+
     /// The height a point is driven to: its own, or the start's ground.
     fn z_of(&self, p: Point) -> f32 {
         p.z.unwrap_or(self.ground)
@@ -1618,6 +2672,201 @@ impl Drive {
         teleport(car, p.x, p.y, z + 0.5)?;
         call(SET_ENTITY_HEADING, &[car.0[0], car.0[1], f(heading(p.xy(), q.xy()))])?;
         Ok(p.xy())
+    }
+
+    /// Puts `car` 0.5 m over `at`, facing `facing`, to be tasked again (a
+    /// jump: no metres driven).
+    fn put(&mut self, car: Entity, at: (f32, f32, f32), facing: f32) -> Step<()> {
+        teleport(car, at.0, at.1, at.2 + 0.5)?;
+        call(SET_ENTITY_HEADING, &[car.0[0], car.0[1], f(facing)])?;
+        self.last_at = None;
+        self.tasked = false;
+        Ok(())
+    }
+
+    /// Whether the AI wanders now (`citywander`, not on its way back into
+    /// the bounds).
+    fn wanders(&self) -> bool {
+        self.city.as_ref().is_some_and(|c| c.wander && !c.returning)
+    }
+
+    /// Gives the AI its task: the drive to the point driven to, or the
+    /// wander.
+    fn task(&mut self, me: Entity, car: Entity) -> Step<()> {
+        set_invincible(car)?;
+        call(SET_DRIVER_ABILITY, &[me.0[0], me.0[1], f(1.0)])?;
+        if self.wanders() {
+            // Ped, car, speed, a float the mod menu passes as 0.0, style.
+            call(TASK_VEHICLE_DRIVE_WANDER, &[me.0[0], me.0[1], car.0[0], car.0[1], f(self.cruise), f(0.0), int(self.style)])?;
+        } else {
+            // Points without a height are taken at the start's (as
+            // `stresstest` gives its own).
+            let goal = self.points[self.goal];
+            let g = vector(goal.x, goal.y, self.z_of(goal));
+            call(
+                TASK_VEHICLE_DRIVE_TO_COORD,
+                &[
+                    me.0[0],
+                    me.0[1],
+                    car.0[0],
+                    car.0[1],
+                    g[0],
+                    g[1],
+                    f(self.cruise),
+                    int(1),
+                    u64::from(self.model),
+                    int(self.style),
+                    f(25.0),
+                    f(-1.0),
+                ],
+            )?;
+        }
+        self.tasked = true;
+        Ok(())
+    }
+
+    /// The city routes' bounds and stuck answers this frame: the car at `at`
+    /// going `speed`, `dist` from the point driven to, `t` route seconds.
+    fn city_step(&mut self, t: f64, car: Entity, at: (f32, f32, f32), speed: f32, dist: f32) -> Step<CityAct> {
+        let name = self.name;
+        let n = self.points.len();
+        let (start, next) = (self.points[0], self.points[1 % n]);
+        let start_z = self.z_of(start);
+        let (gx, gy) = self.points[self.goal].xy();
+        let wanders = self.wanders();
+        let doing = if wanders {
+            "wandering".to_owned()
+        } else {
+            format!("on leg {} to point {} ({gx:.0}, {gy:.0}), {dist:.0} m to go", self.legs + 1, self.goal + 1)
+        };
+        let Some(city) = self.city.as_mut() else {
+            return Ok(CityAct::Go);
+        };
+        if t < city.settle_until {
+            return Ok(CityAct::Go);
+        }
+        let (x, y, z) = at;
+        let kmh = speed * 3.6;
+        // In the water or under the world: the only place put back at once.
+        if sunk(at) {
+            let (to, facing, which) = match city.crumbs.take_last() {
+                Some(c) => (c.at, c.heading, format!("its last breadcrumb (from {:.0} s before)", t - c.t)),
+                None => ((start.x, start.y, start_z), heading(start.xy(), next.xy()), "the first route point (no breadcrumb yet)".to_owned()),
+            };
+            city.counts.out_of_bounds += 1;
+            city.stuck.reset();
+            city.near = StallWatch::default();
+            city.crumbs.jumped();
+            city.settle_until = t + SETTLE_S;
+            tracing::warn!(
+                "bench route {name}: recovery {} (out of bounds): {z:.1} m high, under {CITY_FLOOR_Z:.0} m (water or under the world), at \
+                 ({x:.0}, {y:.0}), {kmh:.0} km/h, {doing}; the car put on {which} ({:.0}, {:.0}, {:.1}), heading {facing:.0}",
+                city.counts.total(),
+                to.0,
+                to.1,
+                to.2
+            );
+            self.put(car, to, facing)?;
+            return Ok(CityAct::Done);
+        }
+        // Out of the area on a road: driven back, not moved (the drive's
+        // task toward its point; the wander's toward the point nearest the
+        // centre), and no second answer for 30 s.
+        if let Some(why) = out_of_bounds(at) {
+            city.counts.out_of_bounds += 1;
+            city.stuck.reset();
+            city.near = StallWatch::default();
+            city.settle_until = t + 30.0;
+            let then = if city.wander {
+                city.returning = true;
+                let back = city_centre_point();
+                self.goal = back;
+                format!("driven back to point {} ({:.0}, {:.0}), then wandering again", back + 1, CITY_POINTS[back].0, CITY_POINTS[back].1)
+            } else {
+                "tasked again toward its point (the car not moved)".to_owned()
+            };
+            tracing::warn!(
+                "bench route {name}: recovery {} (out of bounds): {why}, at ({x:.0}, {y:.0}, {z:.1}), {kmh:.0} km/h, {doing}; {then}",
+                city.counts.total()
+            );
+            self.tasked = false;
+            return Ok(CityAct::Done);
+        }
+        city.crumbs.step(t, at, speed);
+        // Standing near the point driven to: reached (the AI stops at the
+        // road nearest a point off it, or waits in traffic close to it).
+        let near_stop = city.near.step_after(t, speed, CITY_NEAR_STALL_S);
+        if dist >= CITY_NEAR_M {
+            city.near = StallWatch::default();
+        } else if near_stop && (!wanders || city.returning) {
+            city.stuck.reset();
+            return Ok(CityAct::Reached);
+        }
+        let mut answer = city.stuck.step(t, speed, (x, y));
+        let after = city.stuck.after;
+        let slow = city.stuck.stopped().map_or(0.0, |s| t - s);
+        let standing = city.stuck.standing(t);
+        if answer == Unstuck::Breadcrumb {
+            let stopped = city.stuck.stopped().unwrap_or(t);
+            match city.crumbs.take_before(stopped) {
+                Some(c) => {
+                    city.counts.breadcrumb += 1;
+                    city.crumbs.jumped();
+                    city.stuck.reset();
+                    city.settle_until = t + SETTLE_S;
+                    tracing::warn!(
+                        "bench route {name}: recovery {} (breadcrumb): under {CREEP_M:.0} m in {after:.0} s for {:.0} s, at ({x:.0}, {y:.0}, \
+                         {z:.1}), {doing}; the car put on its breadcrumb from {:.0} s before it stopped ({:.0}, {:.0}, {:.1}), heading {:.0}",
+                        city.counts.total(),
+                        t - stopped,
+                        stopped - c.t,
+                        c.at.0,
+                        c.at.1,
+                        c.at.2,
+                        c.heading
+                    );
+                    self.put(car, c.at, c.heading)?;
+                    return Ok(CityAct::Done);
+                }
+                None => {
+                    tracing::info!("bench route {name}: no breadcrumb kept yet (none since the start or the last put); tasked again instead");
+                    answer = Unstuck::Retask;
+                }
+            }
+        }
+        match answer {
+            Unstuck::Nothing => Ok(CityAct::Go),
+            Unstuck::Retask => {
+                city.counts.retask += 1;
+                tracing::warn!(
+                    "bench route {name}: recovery {} (retask): under {CREEP_M:.0} m in {after:.0} s, slow for {slow:.0} s, standing \
+                     {standing:.0} s, at ({x:.0}, {y:.0}, {z:.1}), {doing}; the task given again (the car not moved)",
+                    city.counts.total()
+                );
+                self.tasked = false;
+                Ok(CityAct::Done)
+            }
+            Unstuck::Skip | Unstuck::Breadcrumb => {
+                city.counts.skip += 1;
+                let what = if city.wander {
+                    city.returning = false;
+                    "the wander given again (no point to skip to; the car not moved)".to_owned()
+                } else {
+                    format!("on to point {} (tasked, the car not moved)", (self.goal + 1) % n + 1)
+                };
+                tracing::warn!(
+                    "bench route {name}: recovery {} (skip): under {CREEP_M:.0} m in {after:.0} s, slow for {slow:.0} s, standing \
+                     {standing:.0} s, at ({x:.0}, {y:.0}, {z:.1}), {kmh:.0} km/h, {doing}; {what}",
+                    city.counts.total()
+                );
+                if city.wander {
+                    self.tasked = false;
+                    Ok(CityAct::Done)
+                } else {
+                    Ok(CityAct::Skip)
+                }
+            }
+        }
     }
 
     /// One frame of the drive, as ViceMenu's `stresstest`.
@@ -1650,41 +2899,30 @@ impl Drive {
         }
         if self.finished {
             if t >= self.next_position {
+                let (x, y, z) = coords(car)?;
+                say_mark(name, self.next_position, (x, y, z), frame);
                 self.next_position += POSITION_EVERY;
-                let (x, y, _) = coords(car)?;
                 tracing::info!("bench route {name}: at {t:.0} s, frame {frame}: finished, at ({x:.0}, {y:.0}), {:.0} m driven", self.driven);
             }
             return Ok(());
         }
         let n = self.points.len();
+        if !self.tasked {
+            self.task(me, car)?;
+            self.tasked_at = t;
+            if self.city.is_some() {
+                let what = if self.wanders() {
+                    "the wander".to_owned()
+                } else {
+                    let g = self.points[self.goal];
+                    format!("the drive to point {} ({:.0}, {:.0})", self.goal + 1, g.x, g.y)
+                };
+                tracing::info!("bench route {name}: task given at {t:.1} s: {what}, style {}, {:.0} m/s", self.style, self.cruise);
+            }
+        }
         let goal = self.points[self.goal];
         let (gx, gy) = goal.xy();
-        if !self.tasked {
-            set_invincible(car)?;
-            call(SET_DRIVER_ABILITY, &[me.0[0], me.0[1], f(1.0)])?;
-            // Points without a height are taken at the start's (as
-            // `stresstest` gives its own).
-            let goal = vector(gx, gy, self.z_of(goal));
-            call(
-                TASK_VEHICLE_DRIVE_TO_COORD,
-                &[
-                    me.0[0],
-                    me.0[1],
-                    car.0[0],
-                    car.0[1],
-                    goal[0],
-                    goal[1],
-                    f(self.cruise),
-                    int(1),
-                    u64::from(self.model),
-                    int(DRIVING_STYLE),
-                    f(25.0),
-                    f(-1.0),
-                ],
-            )?;
-            self.tasked = true;
-        }
-        let (x, y, _) = coords(car)?;
+        let (x, y, z) = coords(car)?;
         let speed = speed_of(car)?;
         if let Some((lx, ly)) = self.last_at {
             let step = ((x - lx).powi(2) + (y - ly).powi(2)).sqrt();
@@ -1693,8 +2931,51 @@ impl Drive {
             }
         }
         self.last_at = Some((x, y));
+        // The run's figures (a frame of a car put elsewhere counts too: its
+        // speed is the car's).
+        let dt = (t - self.last_t).clamp(0.0, 1.0);
+        self.last_t = t;
+        if speed.is_finite() {
+            self.top = self.top.max(speed);
+            if speed >= MOVING_SPEED {
+                self.moving_s += dt;
+            }
+        }
         let dist = ((x - gx).powi(2) + (y - gy).powi(2)).sqrt();
-        if self.stall.step(t, speed) {
+        if self.city.is_some() && t >= self.next_status {
+            self.next_status += STATUS_EVERY;
+            let (standing, settling) = self.city.as_ref().map_or((0.0, false), |c| (c.stuck.standing(t), t < c.settle_until));
+            let doing = if self.wanders() {
+                "wandering".to_owned()
+            } else {
+                format!("to point {} ({gx:.0}, {gy:.0}) {dist:.0} m", self.goal + 1)
+            };
+            tracing::info!(
+                "bench route {name}: status t={t:.0} s: at ({x:.1}, {y:.1}, {z:.1}), {:.0} km/h, the player in a vehicle: yes, {doing}, \
+                 standing {standing:.0} s{}, task given {:.0} s ago, {:.0} m driven, {:.0} s moving",
+                speed * 3.6,
+                if settling { " (settling)" } else { "" },
+                t - self.tasked_at,
+                self.driven,
+                self.moving_s
+            );
+        }
+        if !self.final_said && process_seconds() >= FINAL_AT_S {
+            self.final_said = true;
+            let recoveries = self.city.as_ref().map_or_else(|| format!("put back {} times", self.unsticks), |c| c.counts.said());
+            tracing::info!("{} (final, process {FINAL_AT_S:.0} s)", totals_line(name, t, self.driven, self.top, self.moving_s, &recoveries));
+        }
+        let mut skip = false;
+        let mut near = false;
+        if self.city.is_some() {
+            // The city routes: by speed, never a far point (above).
+            match self.city_step(t, car, (x, y, z), speed, dist)? {
+                CityAct::Go => {}
+                CityAct::Done => return Ok(()),
+                CityAct::Skip => skip = true,
+                CityAct::Reached => near = true,
+            }
+        } else if self.stall.step(t, speed) {
             // Stuck (a tree, a wall, a car across the road): put back at the
             // point left last, facing the one driven to, and tasked again.
             let (px, py) = self.put_back(car, (self.goal + n - 1) % n, self.goal)?;
@@ -1709,17 +2990,48 @@ impl Drive {
             return Ok(());
         }
         let taken = now.duration_since(self.leg_start);
-        if dist < self.reach || taken > LEG_LIMIT {
-            let reached = dist < self.reach;
+        let returning = self.city.as_ref().is_some_and(|c| c.returning);
+        if self.wanders() {
+            // No legs while wandering.
+        } else if returning {
+            // `citywander` back near the centre: wandering again.
+            if dist < self.reach || near || skip || taken > self.leg_limit {
+                if let Some(c) = self.city.as_mut() {
+                    c.returning = false;
+                }
+                self.tasked = false;
+                tracing::info!(
+                    "bench route {name}: {} point {} ({gx:.0}, {gy:.0}) after leaving the bounds ({dist:.0} m from it); wandering again",
+                    if dist < self.reach || near { "back at" } else { "gave up driving back to" },
+                    self.goal + 1
+                );
+            }
+        } else if skip || near || dist < self.reach || taken > self.leg_limit {
+            let reached = dist < self.reach || near;
+            let what = if reached { "reached" } else { "skipped" };
             if self.every_leg || !reached {
-                let how = if reached {
+                let how = if near && dist >= self.reach {
+                    format!("reached (standing {CITY_NEAR_STALL_S:.0} s {dist:.0} m from it)")
+                } else if reached {
                     "reached".to_owned()
+                } else if skip {
+                    format!("skipped, stuck ({dist:.0} m short at ({x:.0}, {y:.0}))")
                 } else {
                     format!("skipped ({dist:.0} m short at ({x:.0}, {y:.0}), {:.0} km/h)", speed * 3.6)
                 };
                 tracing::info!("bench route {name}: leg {} to ({gx:.0}, {gy:.0}) {how} in {:.0} s", self.legs + 1, taken.as_secs_f32());
             }
-            self.legs += 1;
+            // The route's progress mark: each waypoint passed.
+            tracing::info!(
+                "bench route {name}: mark waypoint {} {what}, leg {}, at ({x:.1}, {y:.1}, {z:.1}), route {t:.1} s, process {:.1} s, frame \
+                 {frame}, recoveries {}",
+                self.goal + 1,
+                self.legs + 1,
+                process_seconds(),
+                self.city.as_ref().map_or(0, |c| c.counts.total())
+            );
+            let (next, legs, lap) = next_leg(self.goal, self.legs, n);
+            self.legs = legs;
             self.leg_start = now;
             self.tasked = false;
             if self.goal + 1 == n && !self.looped {
@@ -1738,25 +3050,43 @@ impl Drive {
                 tracing::info!(times = self.restarts, "bench route {name}: again from the first point");
                 return Ok(());
             }
-            self.goal = (self.goal + 1) % n;
-            if self.looped && self.legs % n as u32 == 0 {
+            self.goal = next;
+            if self.looped && lap {
                 tracing::info!(
-                    "bench route {name}: lap {} done in {:.0} s",
+                    "bench route {name}: lap {} done in {:.0} s{}",
                     self.legs / n as u32,
-                    now.duration_since(self.lap_start).as_secs_f32()
+                    now.duration_since(self.lap_start).as_secs_f32(),
+                    self.said_recoveries()
                 );
                 self.lap_start = now;
             }
         }
         if t >= self.next_position {
+            say_mark(name, self.next_position, (x, y, z), frame);
             self.next_position += POSITION_EVERY;
-            let of = if self.every_leg { String::new() } else { format!(" (point {} of {n})", self.goal + 1) };
+            let doing = if self.wanders() {
+                "wandering".to_owned()
+            } else if returning {
+                format!("driving back to point {} ({gx:.0}, {gy:.0}) after leaving the bounds, {dist:.0} m to go", self.goal + 1)
+            } else {
+                let of = if self.every_leg && self.city.is_none() { String::new() } else { format!(" (point {} of {n})", self.goal + 1) };
+                format!("leg {} to ({gx:.0}, {gy:.0}){of}, {dist:.0} m to go", self.legs + 1)
+            };
+            // The newest breadcrumb: a place the AI drove at speed (the
+            // city's sure road points, to collect from good runs).
+            let crumb = self.city.as_ref().and_then(|c| c.crumbs.last()).map_or_else(String::new, |c| {
+                format!(", newest breadcrumb ({:.1}, {:.1}, {:.1}) heading {:.0}", c.at.0, c.at.1, c.at.2, c.heading)
+            });
             tracing::info!(
-                "bench route {name}: at {t:.0} s, frame {frame}: leg {} to ({gx:.0}, {gy:.0}){of}, {dist:.0} m to go, {:.0} m driven, at                  ({x:.0}, {y:.0}), {:.0} km/h",
-                self.legs + 1,
+                "bench route {name}: at {t:.0} s, frame {frame}: {doing}, {:.0} m driven, at ({x:.0}, {y:.0}), {:.0} km/h{}{crumb}",
                 self.driven,
-                speed * 3.6
+                speed * 3.6,
+                self.said_recoveries()
             );
+            // The run's totals so far (the last of them in a log is the
+            // run's: the route goes on until the process ends).
+            let recoveries = self.city.as_ref().map_or_else(|| format!("put back {} times", self.unsticks), |c| c.counts.said());
+            tracing::info!("{}", totals_line(name, t, self.driven, self.top, self.moving_s, &recoveries));
         }
         Ok(())
     }
@@ -1827,6 +3157,7 @@ impl PathRun {
             tracing::info!("bench route {name}: lap {} done, {t:.0} s after the start", on.laps);
         }
         if f64::from(t) >= self.next_position {
+            say_mark(name, self.next_position, (on.x, on.y, z), frame);
             self.next_position += POSITION_EVERY;
             tracing::info!(
                 "bench route {name}: at {t:.0} s, frame {frame}: {} {}, segment {} of {}, {:.0} m along ({:.0} %), at ({:.0}, {:.0}, {z:.0}){}",
@@ -1955,15 +3286,32 @@ fn tick() {
     driver.frame = frame;
     if let Err(e) = driver.step() {
         driver.phase = Phase::Stopped;
+        // Not started: the player unfrozen and put back, the clock running
+        // again (the rest of the run is the game as the save left it, and
+        // the NOT STARTED line says the run measured no route).
+        if !STARTED.load(Ordering::Relaxed)
+            && let Some(undo) = driver.undo.take()
+        {
+            let clock = match (driver.route, PLAN.get()) {
+                (Route::File, Some(plan)) => format!("{:02}:{:02}", plan.hour, plan.minute),
+                (route, _) => format!("{:02}:00", route.hour()),
+            };
+            undo.run(driver.route.name(), &driver.weather.0, &clock);
+        }
         drop(state);
         stop(&e);
     }
 }
 
-/// Ends the route after `e` (the game goes on; the hook only passes calls on).
+/// Ends the route after `e` (the game goes on; the hook only passes calls
+/// on): "stopped:" once it had started, "NOT STARTED:" before.
 fn stop(e: &RouteError) {
     if !DONE.swap(true, Ordering::Relaxed) {
-        tracing::warn!("bench route {}: stopped: {e}; the game goes on without the route", route_name());
+        if STARTED.load(Ordering::Relaxed) {
+            tracing::warn!("bench route {}: stopped: {e}; the game goes on without the route", route_name());
+        } else {
+            tracing::warn!("bench route {}: NOT STARTED: {e}", route_name());
+        }
     }
 }
 
@@ -2033,7 +3381,7 @@ pub unsafe fn apply_asked(base: usize, size: usize, world_in: fn() -> bool) {
             }
             None => match Route::parse(asked) {
                 Some(route) => route,
-                None => return tracing::warn!(asked = %asked, "bench route: off, not a route (downtown, drive, night or file:<path>)"),
+                None => return tracing::warn!(asked = %asked, "bench route: off, not a route (downtown, drive, night, citydrive, citywander or file:<path>)"),
             },
         },
     };
@@ -2083,7 +3431,18 @@ pub unsafe fn apply_asked(base: usize, size: usize, world_in: fn() -> bool) {
         _ => parse_weather(asked_weather.as_deref()),
     };
     let task = parse_task(std::env::var("VICTORY_BENCH_ROUTE_TASK").ok().as_deref());
+    let ground_s = parse_ground_s(std::env::var("VICTORY_BENCH_ROUTE_GROUND_S").ok().as_deref());
+    let cars = set("VICTORY_BENCH_ROUTE_VEHICLE");
+    let asked_style = set("VICTORY_BENCH_ROUTE_STYLE");
+    let style = parse_style(asked_style.as_deref());
+    if let (Some(asked), None) = (&asked_style, style) {
+        tracing::warn!(asked = %asked, "bench route {name}: VICTORY_BENCH_ROUTE_STYLE is not a decimal number from 0 to 4294967295; the default taken");
+    }
     let said_weather = weather.0.clone();
+    if set("VICTORY_BENCH_ROUTE_CLOCK").is_some_and(|v| v.eq_ignore_ascii_case("run")) {
+        CLOCK_RUNS.store(true, Ordering::Relaxed);
+        tracing::info!("bench route {name}: the clock is set but left running (VICTORY_BENCH_ROUTE_CLOCK=run)");
+    }
     *STATE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Driver {
         route,
         phase: Phase::Wait,
@@ -2098,6 +3457,11 @@ pub unsafe fn apply_asked(base: usize, size: usize, world_in: fn() -> bool) {
         hooked_at: Instant::now(),
         said_waiting: false,
         frame: -1,
+        ground_s,
+        undo: None,
+        cars: cars.clone(),
+        style,
+        stuck_s: parse_stuck_s(std::env::var("VICTORY_BENCH_ROUTE_STUCK_S").ok().as_deref()),
     });
     let ours: extern "system" fn(usize, usize, usize, usize) -> usize = player_ped_id;
     // SAFETY: as the caller says; ours is a function of that signature that
@@ -2135,8 +3499,16 @@ pub unsafe fn apply_asked(base: usize, size: usize, world_in: fn() -> bool) {
     let speed = match (route, PLAN.get()) {
         (_, Some(plan)) => plan.speed,
         (r, None) if r.flies() => speed,
+        (r, None) if r.city() => CITY_CRUISE,
         _ => DRIVE_CRUISE,
     };
+    let said_cars = match (route, &cars) {
+        (_, Some(asked)) => cars_said(&parse_cars(asked)),
+        (Route::File, None) => "the file's".to_owned(),
+        (r, None) => cars_said(&parse_cars(default_cars(r))),
+    };
+    // The AI's driving style (the flights' tasks keep theirs).
+    let style = style.unwrap_or(if route.city() { CITY_STYLE } else { DRIVING_STYLE });
     tracing::info!(
         natives = NATIVES.len(),
         wait_for_play,
@@ -2145,6 +3517,9 @@ pub unsafe fn apply_asked(base: usize, size: usize, world_in: fn() -> bool) {
         hour = route.hour(),
         weather = %said_weather,
         task = task && route.flies(),
+        ground_s,
+        cars = %said_cars,
+        style,
         "bench route {name}: natives checked, hooked at PLAYER_PED_ID (title+{:#x}); starts {} the player is in, after {after:.0} s more",
         DETOUR[0].at,
         if wait_for_play { "once the play clock has started and" } else { "once" }
@@ -2194,6 +3569,27 @@ mod tests {
         assert_eq!(Route::parse("record"), None);
         assert_eq!(Route::Record.name(), "record");
         assert!(!Route::File.flies() && !Route::Record.flies());
+        assert_eq!(Route::parse(" CityWander"), Some(Route::CityWander));
+        assert_eq!(Route::CityWander.name(), "citywander");
+        assert!(Route::CityWander.city() && Route::CityDrive.city() && !Route::Drive.city() && !Route::Downtown.city());
+        assert!(Route::CityWander.drives() && Route::Drive.drives() && !Route::Night.drives() && !Route::File.drives());
+        assert!(!Route::CityWander.flies() && Route::CityWander.hour() == 12);
+        assert_eq!(parse_style(None), None);
+        assert_eq!(parse_style(Some(" 786603 ")), Some(786_603));
+        assert_eq!(parse_style(Some("1074528293")), Some(DRIVING_STYLE));
+        assert_eq!(parse_style(Some("4294967295")), Some(-1));
+        assert_eq!(parse_style(Some("0x400")), None);
+        assert_eq!(parse_style(Some("-5")), None);
+        assert_eq!(CITY_STYLE, 0x400C_023E);
+        // No stop for cars ahead or at red lights; stops for and steers
+        // around peds; around cars, standing ones too, and into the
+        // oncoming lanes to pass.
+        assert_eq!(CITY_STYLE & (1 | 128), 0);
+        assert_eq!(CITY_STYLE & (2 | 16 | 4 | 8 | 512), 2 | 16 | 4 | 8 | 512);
+        assert_eq!(parse_stuck_s(None), STUCK_S);
+        assert_eq!(parse_stuck_s(Some(" 40 ")), 40.0);
+        assert_eq!(parse_stuck_s(Some("2")), STUCK_S);
+        assert_eq!(parse_stuck_s(Some("long")), STUCK_S);
     }
 
     #[test]
@@ -2272,6 +3668,340 @@ mod tests {
         assert_eq!(start_point(Route::Night), DOWNTOWN_CORNER);
         assert_eq!(start_point(Route::Drive), DRIVE_WAYPOINTS[0]);
         assert!(close(start_heading(Route::Downtown), -90.0));
+    }
+
+    #[test]
+    fn a_flight_starts_at_its_floor_when_the_ground_does_not_answer() {
+        assert_eq!(parse_ground_s(None), GROUND_S);
+        assert_eq!(parse_ground_s(Some(" 5 ")), 5.0);
+        assert_eq!(parse_ground_s(Some("0")), GROUND_S);
+        assert_eq!(parse_ground_s(Some("never")), GROUND_S);
+        // The start height is the flight's own floor: where the flight is
+        // when no ground has answered yet (45 m in every started run).
+        assert!(close(FLIGHT_START_Z, downtown_height(None)) && close(FLIGHT_START_Z, 45.0));
+        let flight = Some(FLIGHT_START_Z);
+        // The ground answers: there, at once, for a flight or a drive.
+        assert_eq!(hold_next(0.1, Some(3.5), flight, 20.0, 60.0), HoldNext::Ground(3.5));
+        assert_eq!(hold_next(59.0, Some(3.5), None, 20.0, 60.0), HoldNext::Ground(3.5));
+        // A flight waits 20 s, then starts at its floor, never gives up.
+        assert_eq!(hold_next(19.9, None, flight, 20.0, 60.0), HoldNext::Wait);
+        assert_eq!(hold_next(20.1, None, flight, 20.0, 60.0), HoldNext::Fallback(45.0));
+        assert_eq!(hold_next(600.0, None, flight, 100.0, 60.0), HoldNext::Fallback(45.0));
+        assert_eq!(hold_next(61.0, None, flight, 100.0, 60.0), HoldNext::Wait);
+        // A drive needs the ground: waits 60 s, then the route does not start.
+        assert_eq!(hold_next(30.0, None, None, 20.0, 60.0), HoldNext::Wait);
+        assert_eq!(hold_next(60.1, None, None, 20.0, 60.0), HoldNext::GiveUp);
+        // A file's point with a height: on at it after the wait.
+        assert_eq!(hold_next(60.1, None, Some(-12.0), 60.0, 60.0), HoldNext::Fallback(-12.0));
+    }
+
+    #[test]
+    fn the_city_routes_drive_the_city_points_in_a_loop() {
+        assert_eq!(Route::parse(" CityDrive "), Some(Route::CityDrive));
+        assert_eq!(Route::CityDrive.name(), "citydrive");
+        assert!(!Route::CityDrive.flies() && Route::CityDrive.hour() == 12);
+        // Both start at the first point, facing the second, the ground
+        // probed from 3 m over its street level.
+        let (p0, p1) = ((CITY_POINTS[0].0, CITY_POINTS[0].1), (CITY_POINTS[1].0, CITY_POINTS[1].1));
+        for r in [Route::CityDrive, Route::CityWander] {
+            assert_eq!(start_point(r), p0);
+            assert!(close(start_heading(r), heading(p0, p1)));
+            assert!(close(start_probe_z(r), CITY_POINTS[0].2 + 3.0));
+            let w = waypoints(r);
+            assert_eq!(w.len(), CITY_POINTS.len());
+            assert!(w.iter().zip(CITY_POINTS).all(|(p, c)| (p.x, p.y, p.z) == (c.0, c.1, Some(c.2))));
+        }
+        assert_eq!(start_probe_z(Route::Drive), PROBE_Z);
+        assert_eq!(waypoints(Route::Drive).iter().map(|p| p.xy()).collect::<Vec<_>>(), DRIVE_WAYPOINTS.to_vec());
+        assert!(waypoints(Route::Drive).iter().all(|p| p.z.is_none()));
+        // The four corners are gone: every point in the dense city (none on
+        // the airport west of x -2000, none in the bay east of x -350), at
+        // street level.
+        assert!(CITY_POINTS.iter().all(|p| p.0 > -1300.0 && p.0 < -600.0 && (2.0..=7.0).contains(&p.2)));
+        assert!(close(CITY_REACH, 100.0) && close(CITY_CRUISE, 22.0));
+        // Every point is in the bounds, and so is the straight line between
+        // each and the next.
+        let n = CITY_POINTS.len();
+        for k in 0..n {
+            let (a, b) = (CITY_POINTS[k], CITY_POINTS[(k + 1) % n]);
+            for i in 0..=20 {
+                let f = i as f32 / 20.0;
+                let at = (a.0 + (b.0 - a.0) * f, a.1 + (b.1 - a.1) * f, 3.0);
+                assert_eq!(out_of_bounds(at), None, "leg {k} at {f}");
+            }
+        }
+        // The loop: from point 0 to 1, ... the last to 0: n legs a lap, each
+        // lap ending at the start point, then on to point 1 again.
+        let (mut goal, mut legs, mut laps) = (1, 0, 0);
+        for leg in 1..=25 {
+            let (next, l, lap) = next_leg(goal, legs, n);
+            assert_eq!((next, l), ((goal + 1) % n, leg));
+            if lap {
+                laps += 1;
+                assert_eq!(goal, 0, "a lap ends at the start point");
+            }
+            (goal, legs) = (next, l);
+        }
+        assert_eq!((laps, goal), (25 / n as u32, (1 + 25) % n));
+        // The legs are long drives: 300 m or more.
+        for k in 0..n {
+            let (a, b) = (CITY_POINTS[k], CITY_POINTS[(k + 1) % n]);
+            assert!((a.0 - b.0).hypot(a.1 - b.1) > 300.0, "leg {k}");
+        }
+        assert_eq!(next_leg(1, 0, 2), (0, 1, false));
+        assert_eq!(next_leg(0, 1, 2), (1, 2, true));
+    }
+
+    #[test]
+    fn a_car_out_of_the_city_is_out_of_bounds() {
+        assert_eq!(out_of_bounds((-800.0, 350.0, 4.0)), None);
+        assert_eq!(out_of_bounds((-800.0, 350.0, -1.9)), None);
+        let why = out_of_bounds((-800.0, 350.0, -2.5)).unwrap();
+        assert!(why.starts_with("-2.5 m high, under -2 m"), "{why}");
+        // Under the world at the old route's third corner.
+        assert!(out_of_bounds((-200.0, 1399.0, -30.0)).is_some());
+        // Up to 1200 m from the centre: in; beyond it and away from every
+        // point: out.
+        assert_eq!(out_of_bounds((-800.0 + 1199.0, 350.0, 3.0)), None);
+        let why = out_of_bounds((500.0, 350.0, 3.0)).unwrap();
+        assert!(why.starts_with("1300 m from the centre (-800, 350), 1305 m from the nearest route point"), "{why}");
+        // The old route's start on the airport: out.
+        assert!(out_of_bounds((-2600.0, -1000.0, 4.0)).is_some());
+        // Beyond 1200 m but within 450 m of the third point: in (where rt4's
+        // AI drove, 1258 m from the centre).
+        assert_eq!(out_of_bounds((-1139.6, -1100.0, 2.4)), None);
+        assert_eq!(out_of_bounds((-847.0, -907.0, 2.7)), None);
+        assert!(out_of_bounds((-1139.6, -1500.0, 2.4)).is_some());
+        assert!(out_of_bounds((f32::NAN, 0.0, 0.0)).is_some());
+        // `citywander` drives back to the point nearest the centre: the
+        // fourth, west off the main road.
+        assert_eq!(city_centre_point(), 3);
+        // Only the water (or under the world) puts the car back.
+        assert!(sunk((-800.0, 350.0, -2.5)) && sunk((0.0, 0.0, f32::NAN)) && !sunk((5000.0, 0.0, 3.0)));
+    }
+
+    #[test]
+    fn a_stuck_car_is_sent_on_and_only_put_back_as_a_last_resort() {
+        // By default stuck after 12 s with less than 20 m gone.
+        assert!(close(STUCK_S as f32, 12.0) && close(CREEP_M, 20.0) && BREADCRUMB_S >= 90.0);
+        let mut d = StuckWatch::default();
+        assert_eq!(d.step(0.0, 0.0, (0.0, 0.0)), Unstuck::Nothing);
+        assert_eq!(d.step(11.9, 0.0, (0.0, 0.0)), Unstuck::Nothing);
+        assert!(close(d.standing(11.9) as f32, 11.9));
+        assert_eq!(d.step(12.0, 0.0, (0.0, 0.0)), Unstuck::Skip);
+        assert_eq!(d.stopped(), Some(0.0));
+        assert_eq!(d.step(13.0, 12.0, (0.0, 12.0)), Unstuck::Nothing);
+        assert_eq!(d.standing(13.0), 0.0);
+        // Standing from 0 s, a reading every 0.5 s: the next point each
+        // 10 s, then (slow for 120 s) the breadcrumb.
+        let mut w = StuckWatch::new(10.0);
+        let mut said = Vec::new();
+        for i in 0..=260 {
+            let t = i as f64 * 0.5;
+            let a = w.step(t, 0.2, (5.0, 5.0));
+            if a != Unstuck::Nothing {
+                said.push((t, a));
+            }
+        }
+        let skips: Vec<f64> = said.iter().filter(|s| s.1 == Unstuck::Skip).map(|s| s.0).collect();
+        assert_eq!(skips, vec![10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0, 90.0, 100.0, 110.0]);
+        assert_eq!(said.iter().filter(|s| s.1 == Unstuck::Breadcrumb).map(|s| s.0).next(), Some(120.0));
+        assert_eq!(w.stopped(), Some(0.0));
+        // Put elsewhere: from the start.
+        w.reset();
+        assert_eq!((w.stopped(), w.standing(200.0)), (None, 0.0));
+        assert_eq!(w.step(200.0, 0.0, (0.0, 0.0)), Unstuck::Nothing);
+        assert_eq!(w.step(210.0, 0.0, (0.0, 0.0)), Unstuck::Skip);
+        // Creeping forward in a queue (3 m/s for 2 s, standing 4 s, ...)
+        // goes 6 m in 6 s, under 20 m in 10 s: stuck all the same, though
+        // never standing 10 s at a time.
+        let mut q = StuckWatch::new(10.0);
+        let (mut y, mut first) = (0.0f32, None);
+        for i in 0..=60 {
+            let t = i as f64 * 0.5;
+            let speed = if (t as u32) % 6 < 2 { 3.0 } else { 0.0 };
+            y += speed * 0.5;
+            if q.step(t, speed, (0.0, y)) != Unstuck::Nothing && first.is_none() {
+                first = Some(t);
+            }
+            assert!(q.standing(t) < 4.5);
+        }
+        assert_eq!(first, Some(10.0));
+        // Driving (20 m or more in 10 s; 2.5 m/s is 25 m) forgets it all.
+        let mut v = StuckWatch::new(10.0);
+        for i in 0..=100 {
+            let t = i as f64 * 0.5;
+            assert_eq!(v.step(t, 2.5, (0.0, 2.5 * t as f32)), Unstuck::Nothing);
+        }
+        assert_eq!(v.stopped(), None);
+        // Then 10 m/s until 50 s and standing: the first answer once the
+        // last 10 s hold under 20 m (after 58 s).
+        for i in 0..=100 {
+            let t = 50.0 + i as f64 * 0.1;
+            let _ = v.step(t, 10.0, (0.0, 125.0 + 10.0 * (t - 50.0) as f32));
+        }
+        let at = (0.0, 225.0);
+        let mut t = 60.0;
+        let mut a = Unstuck::Nothing;
+        while a == Unstuck::Nothing && t < 80.0 {
+            t += 0.5;
+            a = v.step(t, 0.0, at);
+        }
+        assert_eq!(a, Unstuck::Skip);
+        assert!(t > 68.0 && t <= 69.0, "{t}");
+        assert_eq!(v.stopped(), Some(t - v.trail.front().map_or(0.0, |s| t - s.0)));
+    }
+
+    #[test]
+    fn breadcrumbs_are_kept_at_speed_and_taken_from_before_the_stop() {
+        let mut c = Crumbs::default();
+        // North at 10 m/s for 40 s, a reading every 0.5 s: a sample every
+        // 2 s, a breadcrumb from the second on (2, 4, ... 40 s).
+        for i in 0..=80 {
+            let t = i as f64 * 0.5;
+            c.step(t, (0.0, 10.0 * t as f32, 3.0), 10.0);
+        }
+        assert_eq!(c.count(), 20);
+        let last = c.last().unwrap();
+        assert!(last.t == 40.0 && close(last.at.1, 400.0) && close(last.at.2, 3.0) && close(last.heading, 0.0));
+        // Under 8 m/s: none more.
+        for i in 81..=100 {
+            let t = i as f64 * 0.5;
+            c.step(t, (0.0, 400.0 + (t as f32 - 40.0), 3.0), 2.0);
+        }
+        assert_eq!(c.count(), 20);
+        // Stopped at 41 s: the newest from 31 s or before (30 s); it and the
+        // newer ones taken out, so the next goes further back.
+        assert_eq!(c.take_before(41.0).unwrap().t, 30.0);
+        assert_eq!((c.count(), c.last().unwrap().t), (14, 28.0));
+        assert_eq!(c.take_before(41.0).unwrap().t, 28.0);
+        // Only newer ones than 10 s before the stop: the oldest.
+        let mut d = Crumbs::default();
+        for i in 0..=8 {
+            let t = 100.0 + i as f64 * 0.5;
+            d.step(t, (10.0 * t as f32, 0.0, 1.0), 12.0);
+        }
+        assert_eq!(d.count(), 2);
+        let crumb = d.take_before(104.5).unwrap();
+        // Driven east: heading -90.
+        assert!(crumb.t == 102.0 && close(crumb.heading, -90.0));
+        assert_eq!((d.count(), d.take_before(104.5)), (0, None));
+        // The last 30 are kept; the out-of-bounds put takes the newest.
+        let mut e = Crumbs::default();
+        for i in 0..=200 {
+            let t = i as f64;
+            e.step(t, (0.0, 20.0 * t as f32, 0.0), 20.0);
+        }
+        assert_eq!(e.count(), CRUMBS);
+        assert_eq!(e.take_last().unwrap().t, 200.0);
+        assert_eq!(e.last().unwrap().t, 198.0);
+        // After a jump the heading starts again: no breadcrumb across it.
+        e.jumped();
+        e.step(300.0, (5000.0, 0.0, 0.0), 20.0);
+        assert_eq!(e.last().unwrap().t, 198.0);
+        e.step(302.0, (5000.0, 40.0, 0.0), 20.0);
+        assert_eq!(e.last().unwrap().t, 302.0);
+        // The recoveries as the lines count them.
+        let mut r = Recoveries::default();
+        assert_eq!(r.said(), "recoveries 0 (retask 0, breadcrumb 0, skip 0, out of bounds 0)");
+        (r.retask, r.breadcrumb, r.out_of_bounds) = (3, 1, 2);
+        assert_eq!(r.total(), 6);
+        assert_eq!(r.said(), "recoveries 6 (retask 3, breadcrumb 1, skip 0, out of bounds 2)");
+        // The totals line.
+        assert_eq!(
+            totals_line("citydrive", 200.0, 3000.0, 25.0, 150.0, "recoveries 0"),
+            "bench route citydrive: totals after 200 s: 3000 m driven, top speed 90 km/h, 150 s moving (75 %), average 72 km/h while moving, 54 km/h overall, recoveries 0"
+        );
+        assert!(totals_line("citydrive", 0.0, 0.0, 0.0, 0.0, "x").contains("0 s moving (0 %)"));
+    }
+
+    #[test]
+    fn model_keys_are_murmur3_of_the_lower_case_name() {
+        // The reference's own checks: nothing with seed 0 is all zero, and
+        // SMHasher's verification value of MurmurHash3_x64_128 (key[0..i]
+        // hashed with seed 256 - i for each i, those 256 hashes hashed with
+        // seed 0, its first four bytes).
+        assert_eq!(murmur3_x64_128(b"", 0), (0, 0));
+        let key: Vec<u8> = (0..=255u8).collect();
+        let mut hashes = Vec::with_capacity(256 * 16);
+        for i in 0..256 {
+            let (h1, h2) = murmur3_x64_128(&key[..i], 256 - i as u32);
+            hashes.extend(h1.to_le_bytes());
+            hashes.extend(h2.to_le_bytes());
+        }
+        assert_eq!(murmur3_x64_128(&hashes, 0).0 as u32, 0x6384_ba69);
+        // The game's keys: the Blista's (the vehicle create's), the others
+        // from the mod menu's table.
+        assert_eq!(model_key("blista2"), BLISTA);
+        assert_eq!(model_key("BLISTA2"), BLISTA);
+        assert_eq!(model_key("comet7"), 0xf061_c096_18df_81f2);
+        assert_eq!(model_key("banshee"), 0x4892_be1f_9e76_de37);
+        assert_eq!(model_key("coquette4"), 0x96f7_9e5e_3405_b7e9);
+        assert_eq!(model_key("italirsx"), 0xfc18_ef4c_ce88_602d);
+        // A whole 16-byte block and a tail.
+        assert_eq!(model_key("act_streetracer_f_00"), 0x9139_77d9_fa7b_59d3);
+        // Not the Blista's, and no Comet: the study's checks.
+        assert_eq!(model_key("blista"), 0x7695_3388_96c6_6b49);
+        assert_eq!(model_key("comets2"), 0x65b9_2713_5ba4_9194);
+    }
+
+    #[test]
+    fn cars_are_named_or_keyed_and_tried_in_order_the_blista_last() {
+        let blista = Car { name: "blista2".into(), key: Some(BLISTA) };
+        let car = |name: &str| Car { name: name.into(), key: Some(model_key(name)) };
+        // The old name is the Blista's; comets2 the Comet S2's (comet7).
+        assert_eq!(parse_cars("blista"), vec![blista.clone()]);
+        assert_eq!(parse_cars("Blista2"), vec![blista.clone()]);
+        assert_eq!(parse_cars("comets2"), vec![car("comet7"), blista.clone()]);
+        assert_eq!(parse_cars("COMETS2")[0].key, Some(0xf061_c096_18df_81f2));
+        // The drives' cars: the Comet S2 first, the Blista last; the flights
+        // keep the Blista.
+        assert_eq!(parse_cars(DRIVE_CARS), vec![car("comet7"), car("banshee"), car("coquette4"), car("italirsx"), blista.clone()]);
+        assert_eq!(cars_said(&parse_cars(DRIVE_CARS)), "comet7, banshee, coquette4, italirsx, blista2");
+        for r in [Route::CityDrive, Route::CityWander, Route::Drive] {
+            assert_eq!(default_cars(r), DRIVE_CARS);
+        }
+        for r in [Route::Downtown, Route::Night] {
+            assert_eq!(parse_cars(default_cars(r)), vec![blista.clone()]);
+        }
+        // Keys and any model name; what is neither is kept, to be passed
+        // over with a line.
+        assert_eq!(
+            parse_cars(" 0x1D2791CEE56C976B, Emerus blista"),
+            vec![Car { name: "0x1d2791cee56c976b".into(), key: Some(0x1d27_91ce_e56c_976b) }, car("emerus"), blista.clone()]
+        );
+        assert_eq!(parse_cars("emerus")[0].key, Some(0x9132_b1fa_6b15_6c7c));
+        assert_eq!(parse_cars("0x"), vec![Car { name: "0x".into(), key: None }, blista.clone()]);
+        assert_eq!(parse_cars("0x12345678901234567")[0].key, None);
+        assert_eq!(parse_cars("comet-7;"), vec![Car { name: "comet-7;".into(), key: None }, blista.clone()]);
+        assert_eq!(parse_cars(&format!("{BLISTA:#x}")).len(), 1);
+        // A key's name in the lines.
+        assert_eq!(car_named(BLISTA), blista);
+        assert_eq!(car_named(0xf061_c096_18df_81f2).name, "comet7");
+        assert_eq!(car_named(0x1d27_91ce_e56c_976b).name, "0x1d2791cee56c976b");
+        assert!(ALIASES.iter().all(|(a, m)| KNOWN_MODELS.contains(m) && !KNOWN_MODELS.contains(a)));
+        assert_eq!(cars_said(&[]), "none left");
+    }
+
+    #[test]
+    fn the_hold_says_what_is_missing() {
+        let s = hold_missing(None, None, 120);
+        assert!(s.starts_with("still missing: the TLS block, the collision and ground height") && s.contains("asked on 120 frames"), "{s}");
+        let s = hold_missing(Some(17), None, 60);
+        assert!(s.starts_with("still missing: the collision and ground height") && s.ends_with("TLS block found (slot 17)"), "{s}");
+        let s = hold_missing(None, Some(3.5), 2);
+        assert!(s.starts_with("still missing: the TLS block; ground height 3.5 m"), "{s}");
+        let s = hold_missing(Some(17), Some(4.0), 90);
+        assert!(s.starts_with("nothing missing: TLS block found (slot 17), ground height 4.0 m"), "{s}");
+    }
+
+    #[test]
+    fn the_route_clock_marks_say_route_and_process_time() {
+        assert_eq!(
+            mark_line("downtown", 120.0, (-200.04, 201.0, 45.0), 180.24, 5486),
+            "bench route downtown: mark t=120 s at (-200.0, 201.0, 45.0), process 180.2 s, frame 5486"
+        );
+        assert_eq!(mark_line("drive", 30.0, (1.0, 2.0, 3.0), 90.0, 7), "bench route drive: mark t=30 s at (1.0, 2.0, 3.0), process 90.0 s, frame 7");
     }
 
     #[test]

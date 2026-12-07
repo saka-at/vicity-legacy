@@ -280,6 +280,25 @@ static BAKE_SERVED: AtomicU64 = AtomicU64::new(0);
 pub(crate) const BAKE_PIXEL_SHADERS: [&str; 4] =
     ["c0a7fe77b1862e10", "0d1575a396dfe513", "b7cfd8dda91ebb6b", "280967ad158cee0b"];
 
+/// Pixel shaders the title draws with once, into targets it keeps: dropped
+/// for want of their pipeline, those stay zero for the run (black skin, dark
+/// interiors). With [`BAKE_PIXEL_SHADERS`] they are the lasting draws of
+/// `crate::pipeline` (`VICTORY_PIPELINE_LASTING_WAIT`); not in that list,
+/// which also chooses the texture pass before a bake. (The hashes are GIMZZY
+/// larp 2.0.0's `draw.rs`, after its base's #335; GPL-3.0-or-later.)
+pub(crate) const ONE_TIME_PIXEL_SHADERS: [&str; 8] = [
+    // PS_DecorationBlend_*: the characters' decoration, once.
+    "fcee612943c008e0",
+    "d126bcae5d5d8d26",
+    // Environment BRDF, area light and hair phase tables, integrated once.
+    "a467d848ace5810d",
+    "8992ac65c3b6b5eb",
+    "f9b6e2728e0628b0",
+    "1b86ffadd1d70850",
+    "8919e24c5ce2816a",
+    "2a0d503ba0532798",
+];
+
 /// Since the start: early runs of the texture pass, and those of them
 /// made for a bake draw.
 pub(crate) static EARLY_TEXTURE_PASSES: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
@@ -632,6 +651,28 @@ pub(crate) struct State {
     /// was held when an entry of this list's tables found them stale, to be
     /// made before the chunk being translated ends ([`State::slot_drain`]).
     slot_deferred: Vec<Deferred>,
+    /// Round bindC, the bind census only: what the last direct group at
+    /// each root slot (graphics, then compute; 256 each) went by, and
+    /// whether `table_entry`'s last entry ended quick.
+    census_groups: Vec<Option<GroupKey>>,
+    census_quick: bool,
+}
+
+/// Round bindC, the bind census only: what a direct group of `tables` went
+/// by: the plan and its group, the table, its heap, the memo stamp at its
+/// head, stores, the depth target only tested, and the frame. A group of a
+/// bind with all of these as the list's last at its root slot is what a
+/// shortcut by "nothing changed" could skip (`VICTORY_BIND_DIRTY`).
+#[derive(Clone, Copy, PartialEq)]
+struct GroupKey {
+    plan: usize,
+    group: usize,
+    table: u64,
+    heap: usize,
+    stamp: MemoStamp,
+    stores: bool,
+    tested: usize,
+    frame: u64,
 }
 
 /// What a bind had, for the bind census's count of binds with the same as
@@ -787,6 +828,33 @@ impl State {
 fn scissor_test() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_SCISSOR_TEST").as_deref() == Ok("full"))
+}
+
+/// Direct mesh dispatches over the host's 65,535 groups since the start: of
+/// more console groups than that (run empty with
+/// `VICTORY_MESH_OVER_EMPTY=1`, else cut), and those cut to 65,535 (those
+/// and the ones a split made more). Said at the run's end
+/// ([`mesh_over_line`]).
+pub(crate) static MESH_OVER: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// `VICTORY_MESH_OVER_EMPTY=1` (`on`, `true`; off by default): a direct mesh
+/// dispatch of more console groups than the host takes runs empty instead of
+/// cut to 65,535.
+fn mesh_over_empty() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        matches!(std::env::var("VICTORY_MESH_OVER_EMPTY").as_deref().map(str::trim), Ok("1" | "on" | "true"))
+    })
+}
+
+/// The line said at the run's end about [`MESH_OVER`].
+pub(crate) fn mesh_over_line() -> String {
+    format!(
+        "mesh dispatches over 65,535 groups at exit: asked_over={} empty_switch={} cut={}",
+        MESH_OVER[0].load(Ordering::Relaxed),
+        u8::from(mesh_over_empty()),
+        MESH_OVER[1].load(Ordering::Relaxed)
+    )
 }
 
 /// An experiment on mesh draws (`VICTORY_MESH_TEST`): 1 for `skip` (none
@@ -2694,7 +2762,8 @@ impl State {
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         // The bind census (`VICTORY_BIND_CENSUS=1`): the bind counted and
         // timed (1 in 16), not the rebinding one inside it.
-        let _timed = if crate::census::on() && !self.rebinding {
+        let laps = crate::census::on() && !self.rebinding;
+        let mut timed = if laps {
             self.census_bind(list, p, compute);
             crate::census::start(crate::census::T_BIND)
         } else {
@@ -2725,6 +2794,10 @@ impl State {
         self.early_textures(list, p, compute);
         if crate::host::walls_trace() {
             self.walls_census(p, compute);
+        }
+        // (Round bindC, the bind census: the parts of a bind, as laps.)
+        if laps {
+            crate::census::lap(&mut timed, crate::census::T_BIND_EARLY);
         }
         // A list without a view heap: one of the title's for the views the
         // host itself puts into heap slots.
@@ -2808,6 +2881,9 @@ impl State {
             // The title may release the pipeline before it submits the list.
             list.bind_pipeline(&p.name, &p.pso, &p.root);
         }
+        if laps {
+            crate::census::lap(&mut timed, crate::census::T_BIND_HEAD);
+        }
         for stage in &p.stages {
             let t = stage.translated();
             STORES.set(t.stores);
@@ -2816,6 +2892,9 @@ impl State {
             }
             let made = self.tables(list, &t.tables, compute);
             STORES.set(true);
+            if laps {
+                crate::census::lap(&mut timed, crate::census::T_BIND_TABLES);
+            }
             // A depth plane this draw reads was drawn just now
             // (`HostList::twin_use`): our pass took the pipeline, root
             // signature, targets and the rest that were set above. The
@@ -2904,6 +2983,9 @@ impl State {
                     }
                 }
             }
+            if laps {
+                crate::census::lap(&mut timed, crate::census::T_BIND_USER);
+            }
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
                 for &(slot, param) in views {
                     if srv && slot == victory_shader::emit::SLOT_MEMORY {
@@ -2987,6 +3069,9 @@ impl State {
                     self.set_root_view(list, compute, param, if srv { RootKind::Srv } else { RootKind::Cbv }, gpu);
                 }
             }
+            if laps {
+                crate::census::lap(&mut timed, crate::census::T_BIND_ROOTS);
+            }
             for &(slot, param) in &stage.root_uavs {
                 if slot == victory_shader::emit::SLOT_FAULTS {
                     // Ours: where shaders note the pages they found empty.
@@ -3020,6 +3105,9 @@ impl State {
                 if !self.root_uav(list, address, param, compute, writes) {
                     return false;
                 }
+            }
+            if laps {
+                crate::census::lap(&mut timed, crate::census::T_BIND_UAVS);
             }
         }
         // Depth textures it writes through unordered access: their colour
@@ -3670,6 +3758,9 @@ impl State {
             if room {
                 host.texture_slots_waiting(frame);
             }
+            // The next slice of the sweep of textures let go, on
+            // `victory-later` (`VICTORY_SWEEP_SLICES`; once a frame).
+            crate::resource::sweep_slice_tick();
         }
         let baking = crate::texture::BAKING.get();
         // A bake whose textures are known: those of them that are due, or
@@ -5219,12 +5310,24 @@ impl State {
         #[cfg(not(feature = "diagnostics"))]
         let skipped = false;
         let pipeline = (!skipped).then(|| crate::pipeline::host_pipeline(self.pipeline as This)).flatten();
+        // More console groups than the host takes is no count the title
+        // filled in: counted, and with `VICTORY_MESH_OVER_EMPTY=1` run empty
+        // rather than cut to 65,535, whose meshlets would read past every
+        // buffer (GIMZZY larp 2.0.0 does so for indirect records).
+        if x > 65_535 {
+            MESH_OVER[0].fetch_add(1, Ordering::Relaxed);
+        }
+        let empty = x > 65_535 && mesh_over_empty();
         // A program that runs each console group as several host groups
         // (`victory_shader::emit::USER_MESH_SPLIT`).
         let x = x.saturating_mul(pipeline.map_or(1, |p| p.mesh_split));
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
         let ran = match pipeline {
+            Some(_) if empty => {
+                once!(x, "a mesh dispatch of more groups than the host takes: run empty (VICTORY_MESH_OVER_EMPTY)");
+                true
+            }
             Some(p)
                 if mesh_test() != 1
                     && mesh_kept(self.pipeline)
@@ -5240,6 +5343,7 @@ impl State {
                         // (The host takes 65,535 groups in a dimension: more is
                         // undefined there.)
                         if x > 65_535 {
+                            MESH_OVER[1].fetch_add(1, Ordering::Relaxed);
                             once!(x, "a mesh dispatch of more groups than the host takes: cut");
                         }
                         list.pass_draw(|| crate::host::passes::pipeline_name(p));
@@ -5634,6 +5738,36 @@ impl State {
                 crate::census::count(crate::census::CBV_AGAIN);
             }
         }
+        // Round bindC (`VICTORY_KEPT_QUICK`, [`kept_quick`]): a kept constant
+        // buffer whose slot is made from this record already ends here, as
+        // the mirror's quick return would leave it (`audit`: the mirror all
+        // the same, and what it did compared below).
+        let mut kept_audit = false;
+        if kept_cbv {
+            let made = host.made_from(index, words);
+            if census {
+                crate::census::count(if made { crate::census::KC_MADE } else { crate::census::KC_NOT_MADE });
+            }
+            if made && r26.kept == Mode::On {
+                if census {
+                    crate::census::count(crate::census::KC_QUICK);
+                }
+                crate::port_cbv::in_place_here(1, 0);
+                host.tabled_in(index, false, frame);
+                return (words, None);
+            }
+            kept_audit = made && r26.kept == Mode::Audit;
+        }
+        // (Round bindC, the bind census: a slot made from another record,
+        // whether that record's view is this one's.)
+        if census && !kept_cbv {
+            match host.shown_view_same(index, words) {
+                Some(Some(true)) => crate::census::count(crate::census::OR_SAME_VIEW),
+                Some(Some(false)) => crate::census::count(crate::census::OR_OTHER_VIEW),
+                Some(None) => crate::census::count(crate::census::OR_OLD_GONE),
+                None => {}
+            }
+        }
         // Round 27 (`VICTORY_SLOT_ONCE`, [`slot_once`]): a slot not made from
         // the record is made the lean way first where it can be, ahead of the
         // census and the quick return, which then go as they would; or, with
@@ -5657,6 +5791,7 @@ impl State {
             // `made_from` tests, and the memo entry is looked at as
             // `entry_done` does.
             if let Some((texture, depth)) = self.entry_census(host, index, kind, kept, entry_quick, words, stores, tested_depth, *now) {
+                self.census_quick = true;
                 host.tabled_in(index, texture, frame);
                 return (words, Some(EntryEnd { stamp: *now, depth, texture }));
             }
@@ -5685,6 +5820,14 @@ impl State {
         }
         if let Some(before) = audit {
             Self::cbv_audit_after(host, index, handle, words, before);
+        }
+        // (`VICTORY_KEPT_QUICK=audit`: the mirror found the slot made from
+        // this record, a constant view, and left it so.)
+        if kept_audit {
+            crate::census::count(crate::census::KC_AUDIT_COMPARED);
+            if !matches!(mirrored, Some(View::Constant(..))) || !host.made_from(index, words) {
+                crate::census::count(crate::census::KC_AUDIT_DIFFERS);
+            }
         }
         if let Some(view) = mirrored {
             if kept_cbv {
@@ -6302,7 +6445,9 @@ impl State {
         // anything in the list then (it would have been left out).
         let hard_hit = scope == Mode::Audit && found.is_some_and(|(stamp, ..)| stamp.epoch != now.epoch && MemoStamp { epoch: now.epoch, ..stamp } == now);
         TESTED_DEPTH.set((tested.0, false));
+        let timed = if census { crate::census::start(crate::census::T_READABLE) } else { None };
         readable(list, kind, view);
+        drop(timed);
         let depth = TESTED_DEPTH.get().1;
         TESTED_DEPTH.set((tested.0, tested.1 || depth));
         if hard_hit {
@@ -6442,6 +6587,8 @@ impl State {
             slot: slot_once(),
             defer: slot_defer(),
             reuse: fresh_reuse(),
+            kept: kept_quick(),
+            table_memo: bind_table_memo(),
         };
         // `VICTORY_CBV_KEPT=1`: kept tables whose constant buffers the
         // groups loop made from their records, all of them.
@@ -6539,6 +6686,7 @@ impl State {
             let memo = r26.memo != Mode::Off && entry_quick;
             let mut skipped = usize::MAX;
             let mut gather: Option<Gather> = None;
+            let mut census_same = false;
             for &(g, e) in &plan.direct {
                 if g == skipped {
                     continue;
@@ -6563,6 +6711,31 @@ impl State {
                             _ => None,
                         });
                     last = (g, resolved);
+                    // (Round bindC, the bind census: whether this group is the
+                    // list's last at its root slot again, nothing changed.)
+                    census_same = false;
+                    if census && let Some((table, heap, _)) = resolved {
+                        let key = GroupKey {
+                            plan: std::ptr::from_ref(plan) as usize,
+                            group: g,
+                            table,
+                            heap: std::ptr::from_ref(heap) as usize,
+                            stamp: MemoStamp::now_in(list, r26.scope),
+                            stores,
+                            tested: tested_depth,
+                            frame,
+                        };
+                        if self.census_groups.is_empty() {
+                            self.census_groups.resize(512, None);
+                        }
+                        let at = usize::from(compute) * 256 + usize::from(group.slot);
+                        crate::census::count(crate::census::DG_GROUPS);
+                        census_same = self.census_groups[at] == Some(key);
+                        if census_same {
+                            crate::census::count(crate::census::DG_SAME);
+                        }
+                        self.census_groups[at] = Some(key);
+                    }
                     // (Not a table with constant buffers kept: those end at
                     // the mirror or `tabled_in`, never quick.)
                     if memo
@@ -6592,6 +6765,7 @@ impl State {
                 if let Some(Gather { hit: Some(_), .. }) = &gather {
                     self.group_memo_audit(host, index, handle, u.kind, now, stores, tested_depth);
                 }
+                self.census_quick = false;
                 let (words, end) = self.table_entry(
                     list,
                     host,
@@ -6610,6 +6784,12 @@ impl State {
                 );
                 if let Some(gather) = &mut gather {
                     gather.end(index, words, u.kind, end);
+                }
+                if census_same {
+                    crate::census::count(crate::census::DG_SAME_ENTRIES);
+                    if !self.census_quick {
+                        crate::census::count(crate::census::DG_SAME_NOT_QUICK);
+                    }
                 }
             }
             if let Some(done) = gather.take() {
@@ -6638,6 +6818,9 @@ impl State {
             let Some(host) = heap.host() else {
                 continue;
             };
+            // (Round bindC, the bind census: each table found made and made
+            // afresh timed, every one.)
+            let fresh_began = if census { crate::census::ticks() } else { 0 };
             let mut selected: Vec<u32> = group
                 .indexed
                 .iter()
@@ -6718,6 +6901,7 @@ impl State {
                             ready: known.ready.clone(),
                             hard: known.hard,
                             textures: known.textures,
+                            noted: None,
                         };
                         fresh_title_slots(list, heap, host, group, &selected, table, n, copy.textures);
                         self.fresh_tables.insert(key, copy);
@@ -6730,19 +6914,28 @@ impl State {
                 // This reader had it brought up to date, and nothing in the
                 // list changed since: nothing to do again.
                 let once = ready_once() && selected.is_empty() && !group.has_uav;
-                if once
-                    && known.epoch == memo_epoch(list, r26.scope)
-                    && let Some((_, depth)) = known.ready.iter().find(|(r, _)| *r == reader)
-                {
-                    if *depth {
+                if once && let Some(depth) = known.ready_for(memo_epoch(list, r26.scope), reader) {
+                    if depth {
                         TESTED_DEPTH.set((reader.3, true));
                     }
                     if census {
                         crate::census::count(crate::census::FRESH_READY);
+                        if known.noted.is_some() {
+                            crate::census::count(crate::census::TM_READY);
+                        }
+                        crate::census::took(crate::census::T_FRESH_FOUND, fresh_began);
                     }
                     made.push((slot, first * 32));
                     continue;
                 }
+                // (`VICTORY_BIND_TABLE_MEMO=audit`: the making noted this
+                // reader ready at this epoch: gone through all the same, and
+                // whether that changed anything compared.)
+                let memo_audit = if r26.table_memo == Mode::Audit && once {
+                    known.noted_only(memo_epoch(list, r26.scope), reader).map(|depth| (list.epoch(), depth))
+                } else {
+                    None
+                };
                 if census {
                     crate::census::count(if !once {
                         crate::census::FRESH_AGAIN_NOT_ONCE
@@ -6791,6 +6984,12 @@ impl State {
                 }
                 let depth = TESTED_DEPTH.get().1;
                 TESTED_DEPTH.set((depth_before.0, depth_before.1 || depth));
+                if let Some((epoch, noted_depth)) = memo_audit {
+                    crate::census::count(crate::census::TM_AUDIT_COMPARED);
+                    if list.epoch() != epoch || depth != noted_depth {
+                        crate::census::count(crate::census::TM_AUDIT_DIFFERS);
+                    }
+                }
                 if let Some(epoch) = hard_hit {
                     Self::epoch_audit(list, epoch, crate::census::EP_TABLE_HITS, crate::census::EP_TABLE_MOVED);
                 }
@@ -6801,6 +7000,7 @@ impl State {
                     if known.epoch != epoch {
                         known.epoch = epoch;
                         known.ready.clear();
+                        known.noted = None;
                         if r26.scope == Mode::Audit {
                             known.hard = list.epoch_hard();
                         }
@@ -6811,6 +7011,7 @@ impl State {
                 }
                 if census {
                     crate::census::count(crate::census::FRESH_AGAIN);
+                    crate::census::took(crate::census::T_FRESH_FOUND, fresh_began);
                 }
                 made.push((slot, first * 32));
                 continue;
@@ -6857,20 +7058,32 @@ impl State {
                 let why = fresh_why.iter().find(|&&(s, _)| s == slot).map_or(FRESH_WHY_UNKNOWN, |&(_, why)| why);
                 crate::census::count(crate::census::FR_AFRESH + usize::from(why));
             }
+            if census {
+                fresh_seen(content, recording, n);
+            }
             let Some(first) = host.dynamic(n) else {
                 // No room: the draw must not run with the title's own
                 // offsets (slots never made for it); `bind` drops it.
                 if census {
                     crate::census::count(crate::census::FRESH_NO_ROOM);
+                    crate::census::took(crate::census::T_FRESH_MADE, fresh_began);
                 }
                 made.push((slot, u32::MAX));
                 continue;
             };
+            // Round bindC ([`bind_table_memo`]): what the making reads, with
+            // the depth target's flag of its own, to note its reader ready.
+            let once = ready_once() && selected.is_empty() && !group.has_uav;
+            let memo_depth = (r26.table_memo != Mode::Off && once).then(|| {
+                let before = TESTED_DEPTH.get();
+                TESTED_DEPTH.set((before.0, false));
+                before
+            });
             // (`VICTORY_FRESH_ROOM=1`: begun with a kept map's room.)
             if self.fresh_tables.capacity() == 0 && fresh_room() {
                 Rooms::fresh_for(&mut self.fresh_tables);
             }
-            self.fresh_tables.insert(key, FreshTable { first, epoch: 0, hard: 0, ready: Vec::new(), part, textures: u64::MAX });
+            self.fresh_tables.insert(key, FreshTable { first, epoch: 0, hard: 0, ready: Vec::new(), part, textures: u64::MAX, noted: None });
             self.dynamic
                 .push((std::ptr::from_ref(heap) as usize, first, n));
             if holds && crate::descriptor::host::null_released() {
@@ -6921,6 +7134,12 @@ impl State {
                 // (Round 28, `VICTORY_FRESH_REUSE=audit`.)
                 if let Some(from) = audit_from {
                     fresh_audit(host, from, first, n, table);
+                }
+                if let Some(before) = memo_depth {
+                    self.fresh_noted(list, key, reader, before, r26, census);
+                }
+                if census {
+                    crate::census::took(crate::census::T_FRESH_MADE, fresh_began);
                 }
                 made.push((slot, first * 32));
                 continue;
@@ -7066,6 +7285,12 @@ impl State {
                     crate::census::count(crate::census::FR_REUSE_REWRITTEN);
                 }
             }
+            if let Some(before) = memo_depth {
+                self.fresh_noted(list, key, reader, before, r26, census);
+            }
+            if census {
+                crate::census::took(crate::census::T_FRESH_MADE, fresh_began);
+            }
             made.push((slot, first * 32));
         }
         if census {
@@ -7077,6 +7302,28 @@ impl State {
             self.slot_drain(SlotDrain::Tables);
         }
         made
+    }
+
+    /// Round bindC ([`bind_table_memo`]): the fresh table `key` was just made
+    /// for `reader`, its making's reads with the depth target's flag of their
+    /// own since `before` (`TESTED_DEPTH` then, put back here as the table
+    /// found made puts it back). `1`: the reader noted ready at the list's
+    /// epoch now, as going through it again would note it; `audit`: noted
+    /// beside, for the next finding to compare.
+    fn fresh_noted(&mut self, list: &HostList, key: (u64, u32, u64), reader: FreshReader, before: (usize, bool), r26: Round26, census: bool) {
+        let depth = TESTED_DEPTH.get().1;
+        TESTED_DEPTH.set((before.0, before.1 || depth));
+        let epoch = memo_epoch(list, r26.scope);
+        let Some(known) = self.fresh_tables.get_mut(&key) else {
+            return;
+        };
+        if census || r26.table_memo == Mode::Audit {
+            crate::census::count(crate::census::TM_NOTED);
+        }
+        known.note_made(epoch, reader, depth, r26.table_memo);
+        if r26.table_memo == Mode::On && r26.scope == Mode::Audit {
+            known.hard = list.epoch_hard();
+        }
     }
 
     /// Round 27 ([`slot_defer`]): makes the slots this list's entries left
@@ -8051,6 +8298,9 @@ struct Round26 {
     slot: Mode,
     defer: bool,
     reuse: Mode,
+    /// Round bindC: [`kept_quick`], [`bind_table_memo`].
+    kept: Mode,
+    table_memo: Mode,
 }
 
 /// Round 27 ([`slot_defer`]): a table entry's title slot left to be made
@@ -8145,6 +8395,34 @@ impl CbvResolve {
     }
 }
 
+/// Round bindC, the bind census only: a table of `content` (title heap, slot
+/// count, records' hash) is made afresh in recording `recording`: counted as
+/// the first of its content this title frame, made before in this list, or in
+/// another list (what a memo of tables across lists could take).
+#[cold]
+fn fresh_seen(content: (usize, u32, u64), recording: u64, n: u32) {
+    type Seen = std::collections::HashMap<(usize, u32, u64), u64, std::hash::BuildHasherDefault<crate::host::AddressHash>>;
+    static SEEN: std::sync::Mutex<(u64, Option<Seen>)> = std::sync::Mutex::new((u64::MAX, None));
+    let frame = crate::frame::current();
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.0 != frame {
+        seen.0 = frame;
+        seen.1.get_or_insert_with(Seen::default).clear();
+    }
+    let map = seen.1.get_or_insert_with(Seen::default);
+    match map.get(&content) {
+        None => {
+            map.insert(content, recording);
+            crate::census::count(crate::census::FX_FIRST);
+        }
+        Some(&r) if r == recording => crate::census::count(crate::census::FX_SAME_LIST),
+        Some(_) => {
+            crate::census::count(crate::census::FX_OTHER_LIST);
+            crate::census::add(crate::census::FX_OTHER_LIST_SLOTS, u64::from(n));
+        }
+    }
+}
+
 /// A table made afresh in dynamic slots, in a list ([`State::tables`]).
 struct FreshTable {
     first: u32,
@@ -8163,6 +8441,53 @@ struct FreshTable {
     /// texture (all bits: not known, or past 64), for the title's slots of
     /// another table that reuses it ([`fresh_title_slots`]).
     textures: u64,
+    /// Round bindC ([`bind_table_memo`]): its reader was noted ready at its
+    /// making (`1`: in `ready`, until the epoch moves; `audit`: here only,
+    /// the list's epoch and the reader, whether it read the depth target).
+    noted: Option<(u64, FreshReader, bool)>,
+}
+
+/// A reader of a fresh table, as [`State::tables`] tells them apart: the
+/// plan, its direct entries' count, whether it stores, the depth target only
+/// tested.
+type FreshReader = (usize, usize, bool, usize);
+
+impl FreshTable {
+    /// Whether `reader` was brought up to date at `epoch` (the list's, as
+    /// now): then whether that read the depth target only tested.
+    fn ready_for(&self, epoch: u64, reader: FreshReader) -> Option<bool> {
+        if self.epoch != epoch {
+            return None;
+        }
+        self.ready.iter().find(|(r, _)| *r == reader).map(|&(_, depth)| depth)
+    }
+
+    /// Round bindC ([`bind_table_memo`]): made just now for `reader`, the
+    /// list's epoch `epoch` after the making, which read the depth target
+    /// only tested if `depth`. `On`: the reader is ready at that epoch, as
+    /// going through the table again would leave it (a table just made has
+    /// no other reader ready); `Audit`: noted only, for the next finding to
+    /// compare ([`FreshTable::noted_only`]); `Off`: nothing.
+    fn note_made(&mut self, epoch: u64, reader: FreshReader, depth: bool, mode: Mode) {
+        if mode == Mode::Off {
+            return;
+        }
+        self.noted = Some((epoch, reader, depth));
+        if mode == Mode::On {
+            self.epoch = epoch;
+            self.ready.clear();
+            self.ready.push((reader, depth));
+        }
+    }
+
+    /// `VICTORY_BIND_TABLE_MEMO=audit`: the making noted `reader` at `epoch`
+    /// (the list's now) and it is not ready otherwise: it would have been
+    /// found ready with the memo on. Then what the making noted of the depth
+    /// target.
+    fn noted_only(&self, epoch: u64, reader: FreshReader) -> Option<bool> {
+        let (at, r, depth) = self.noted?;
+        (at == epoch && r == reader && self.ready_for(epoch, reader).is_none()).then_some(depth)
+    }
 }
 
 /// Since the last frame-rate line: draws and dispatches whose table was made
@@ -8303,8 +8628,9 @@ impl Mode {
     }
 }
 
-/// A [`Mode`] kept in `cell` (0: not read yet, else one more than the mode),
-/// read from `name` the first time.
+/// A [`Mode`] kept in `cell` (0: not read yet, off when unset; [`ON_UNSET`]:
+/// not read yet, on when unset; else one more than the mode), read from
+/// `name` the first time.
 #[inline]
 fn mode_in(cell: &std::sync::atomic::AtomicU8, name: &str) -> Mode {
     match cell.load(Ordering::Relaxed) {
@@ -8315,9 +8641,14 @@ fn mode_in(cell: &std::sync::atomic::AtomicU8, name: &str) -> Mode {
     }
 }
 
+/// A switch's cell starting at this is on by default (r32e): unset reads as
+/// `1`; `0` (or anything but `1` and `audit`) turns it off.
+const ON_UNSET: u8 = 4;
+
 #[cold]
 fn mode_first(cell: &std::sync::atomic::AtomicU8, name: &str) -> Mode {
-    let mode = Mode::of(std::env::var_os(name).as_deref());
+    let value = std::env::var_os(name);
+    let mode = if value.is_none() && cell.load(Ordering::Relaxed) == ON_UNSET { Mode::On } else { Mode::of(value.as_deref()) };
     cell.store(1 + mode as u8, Ordering::Relaxed);
     if mode != Mode::Off {
         tracing::info!("{name}={}", mode.name());
@@ -8442,7 +8773,7 @@ pub(crate) fn round27_audit() -> bool {
     slot_once() == Mode::Audit
 }
 
-/// `VICTORY_FRESH_REUSE` (round 28, off by default): a table to be made
+/// `VICTORY_FRESH_REUSE` (round 28, on by default from r32e, `0` off): a table to be made
 /// afresh in dynamic slots whose records (all of its slots', by the hash
 /// fresh tables are keyed by) and slot count equal those of one this part of
 /// the list made afresh already in the same title heap, at another address,
@@ -8458,8 +8789,60 @@ pub(crate) fn round27_audit() -> bool {
 /// its own, given back when it has run. `audit`: made afresh as before, and
 /// its slots compared with those it would have reused ([`fresh_audit`]).
 pub(crate) fn fresh_reuse() -> Mode {
-    static CELL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    static CELL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(ON_UNSET);
     mode_in(&CELL, "VICTORY_FRESH_REUSE")
+}
+
+/// `VICTORY_BIND_TABLE_MEMO` (round bindC, off by default): a table made
+/// afresh in dynamic slots notes its reader ready at its making, as a table
+/// found made notes it after going through its entries again: its making went
+/// through what that would ([`readable`] for each entry read, the slots picked
+/// by index aside: such tables are never left as they are). The next bind of
+/// the same table (address, slot count, records) by the same reader, with the
+/// list's epoch where the making left it, finds it ready instead of going
+/// through it again: 2,229 of the 3,560 tables a title frame went through
+/// again were "first found since made afresh" (round 28 census, the club).
+/// `audit`: noted, but gone through again all the same, and counted different
+/// where that moved the list's epoch or found the depth target read
+/// otherwise than the making noted (the bind census's line).
+pub(crate) fn bind_table_memo() -> Mode {
+    static CELL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    mode_in(&CELL, "VICTORY_BIND_TABLE_MEMO")
+}
+
+/// `VICTORY_KEPT_QUICK` (round bindC, on by default from r32e, `0` off): a constant buffer of a
+/// table that keeps the title's slots ([`State::constants_in_place`] or
+/// [`State::constants_direct`]), whose slot is made from its record already
+/// ([`HostHeap::made_from`]), ends without the mirror, as the mirror would
+/// find it (its quick return: the same quick key, the record live) and do
+/// nothing; counted in this thread's cells, not in two shared counts by every
+/// translating thread. 22,000 entries a title frame, every one through the
+/// mirror (the club, round 28 census). `audit`: the mirror all the same, and
+/// counted different where it changed the slot or gave no constant view.
+///
+/// [`HostHeap::made_from`]: crate::descriptor::host::HostHeap::made_from
+pub(crate) fn kept_quick() -> Mode {
+    static CELL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(ON_UNSET);
+    mode_in(&CELL, "VICTORY_KEPT_QUICK")
+}
+
+/// `VICTORY_BIND_DIRTY`: measured only (round bindC): the bind census counts
+/// the direct groups that are the same as the list's last at their root
+/// slot. A skip of such groups is `VICTORY_GROUP_MEMO` (round 26), which
+/// checks each entry's record and slot as it must (the title rewrites records
+/// with plain stores, other threads remake and unmake slots).
+pub(crate) fn bind_dirty() -> Mode {
+    Mode::Off
+}
+
+/// For the bind census's line: round bindC's switches, as set.
+pub(crate) fn round_c_modes() -> [&'static str; 3] {
+    [bind_dirty().name(), bind_table_memo().name(), kept_quick().name()]
+}
+
+/// Whether a switch of round bindC is at `audit`.
+pub(crate) fn round_c_audit() -> bool {
+    bind_table_memo() == Mode::Audit || kept_quick() == Mode::Audit
 }
 
 /// For the bind census's line: round 28's switches, as set
@@ -8473,8 +8856,8 @@ pub(crate) fn round28_audit() -> bool {
     fresh_reuse() == Mode::Audit || slot_once_wide() == Mode::Audit
 }
 
-/// `VICTORY_SLOT_ONCE_WIDE` (round 28, with [`slot_once`] on; off by
-/// default): an entry [`HostHeap::slot_once`] misses because this thread's
+/// `VICTORY_SLOT_ONCE_WIDE` (round 28, with [`slot_once`] on; on by
+/// default from r32e, `0` off): an entry [`HostHeap::slot_once`] misses because this thread's
 /// cache of made views does not hold its record's view, where that view is
 /// one the cache keeps (a buffer view whose memory has a copy), has the view
 /// made into the cache first, as the mirror's making would put it there
@@ -8486,7 +8869,7 @@ pub(crate) fn round28_audit() -> bool {
 /// [`HostHeap::slot_once`]: crate::descriptor::host::HostHeap::slot_once
 /// [`HostHeap::slot_once_audit`]: crate::descriptor::host::HostHeap::slot_once_audit
 pub(crate) fn slot_once_wide() -> Mode {
-    static CELL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    static CELL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(ON_UNSET);
     mode_in(&CELL, "VICTORY_SLOT_ONCE_WIDE")
 }
 
@@ -10135,6 +10518,56 @@ mod round26_tests {
 
     fn used(slot: u8, dword: u32, kind: ResourceType) -> UsedResource {
         UsedResource { kind, root: RootType::Table, table_offset_dwords: dword, lower_bound: 0, stride: 0, dwords: 8, user_data: 0, slot }
+    }
+
+    /// Round bindC: `VICTORY_BIND_DIRTY` is measured only, never on.
+    #[test]
+    fn round_c_switches_read_1_audit_or_off() {
+        // (Read once per process: the reading itself, as round 26's are.)
+        assert_eq!(super::bind_dirty(), Mode::Off, "measured only");
+        assert_eq!(super::round_c_modes()[0], "0");
+    }
+
+    /// Round bindC (`VICTORY_BIND_TABLE_MEMO`): a fresh table made for a
+    /// reader is ready for that reader alone, at the list's epoch the
+    /// making left, with the depth flag the making found (`1`); `audit`
+    /// notes it beside only, for the next finding to compare; off, nothing.
+    /// A moved epoch, another reader, or the table gone through and noted
+    /// again for another epoch leave it not ready.
+    #[test]
+    fn a_table_made_afresh_is_ready_for_its_maker_until_the_epoch_moves() {
+        use super::FreshTable;
+        let fresh = || FreshTable { first: 0, part: 0, epoch: 0, ready: Vec::new(), hard: 0, textures: u64::MAX, noted: None };
+        let reader = (0x1000usize, 3usize, false, 0usize);
+        let other = (0x1000usize, 3usize, true, 0usize);
+        // On.
+        let mut t = fresh();
+        assert_eq!(t.ready_for(7, reader), None, "nothing ready before the making");
+        t.note_made(7, reader, true, Mode::On);
+        assert_eq!(t.ready_for(7, reader), Some(true));
+        assert_eq!(t.ready_for(8, reader), None, "the epoch moved");
+        assert_eq!(t.ready_for(7, other), None, "another reader (stores)");
+        assert_eq!(t.ready_for(7, (0x2000, 3, false, 0)), None, "another plan");
+        assert_eq!(t.ready_for(7, (0x1000, 3, false, 5)), None, "another depth target");
+        assert_eq!(t.noted_only(7, reader), None, "ready: nothing for the audit");
+        // Audit: not ready, noted beside.
+        let mut a = fresh();
+        a.note_made(7, reader, false, Mode::Audit);
+        assert_eq!(a.ready_for(7, reader), None);
+        assert_eq!(a.noted_only(7, reader), Some(false));
+        assert_eq!(a.noted_only(8, reader), None);
+        assert_eq!(a.noted_only(7, other), None);
+        // Off: nothing at all.
+        let mut o = fresh();
+        o.note_made(7, reader, true, Mode::Off);
+        assert_eq!(o.ready_for(7, reader), None);
+        assert_eq!(o.noted_only(7, reader), None);
+        // A table made at epoch 0 (the list's first) is not taken for one
+        // never brought up to date: nothing is ready without a reader.
+        let mut z = fresh();
+        assert_eq!(z.ready_for(0, reader), None);
+        z.note_made(0, reader, false, Mode::On);
+        assert_eq!(z.ready_for(0, reader), Some(false));
     }
 
     /// The switches read `1`, `audit`, or off.

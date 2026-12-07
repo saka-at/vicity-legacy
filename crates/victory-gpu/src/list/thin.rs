@@ -143,14 +143,25 @@ impl Front {
         let fresh = held(&WORDS).pop().unwrap_or_else(|| Vec::with_capacity(CHUNK + 256));
         let words = std::mem::replace(&mut self.words, fresh);
         CHUNKS.fetch_add(1, Relaxed);
+        if late_look() {
+            recording.handed.fetch_add(1, Relaxed);
+        }
         let schedule = {
             let mut inner = held(&recording.inner);
             inner.chunks.push_back(words);
+            recording.waiting.store(inner.chunks.len() as u64, Relaxed);
             !std::mem::replace(&mut inner.scheduled, true)
         };
         if schedule {
             recording.queued_at.store(micros_now(), Relaxed);
-            held(&READY).push_back(recording.clone());
+            {
+                let mut ready = held(&READY);
+                if oldest_on() {
+                    put_by_serial(&mut ready, recording.clone(), |r| r.serial);
+                } else {
+                    ready.push_back(recording.clone());
+                }
+            }
             WORK.notify_one();
         }
     }
@@ -180,6 +191,11 @@ fn urgent_on() -> bool {
     crate::toggled!("VICTORY_THIN_URGENT")
 }
 
+/// How many recordings wait in [`URGENT`] (kept under its lock, read without
+/// it): whether a thread on a list not submitted yet has something more
+/// pressing to do ([`yield_on`]).
+static URGENT_LEN: AtomicU64 = AtomicU64::new(0);
+
 /// The title submitted `recording`: if it waits among [`READY`], it is
 /// translated before them.
 fn hurry(recording: &Arc<Recording>) {
@@ -190,9 +206,557 @@ fn hurry(recording: &Arc<Recording>) {
     if let Some(at) = ready.iter().position(|r| Arc::ptr_eq(r, recording))
         && let Some(r) = ready.remove(at)
     {
-        held(&URGENT).push_back(r);
+        let mut urgent = held(&URGENT);
+        urgent.push_back(r);
+        URGENT_LEN.store(urgent.len() as u64, Relaxed);
         HURRIED.fetch_add(1, Relaxed);
     }
+}
+
+/// Whether the lists the submitting thread stands at are looked into
+/// (`VICTORY_LATE_LOOK=1`; off: nothing of it is noted). For each list it
+/// stood at: how long, how far it was when the title submitted it, how long
+/// it then waited for a thread and was translated, the locks waited for in
+/// that time, and what the translating threads did when it began to stand;
+/// one line a second ([`late_line`]). Read once.
+fn late_look() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_LATE_LOOK"))
+}
+
+/// Whether a thread translating a list the title has not submitted yet
+/// leaves it between two chunks when a submitted one waits for a thread
+/// (`VICTORY_THIN_YIELD=1`; off: as before, a thread stays with a list for as
+/// long as it has words). The submitting thread needs the submitted lists in
+/// the order they were submitted, and a list not submitted yet only after all
+/// of those; yet in the club 85 % of the time submitted lists were late was
+/// spent waiting for a thread (run ab128 club q4: 561 of 669 ms a frame,
+/// summed over the lists), and a thread that took a list still being recorded
+/// stayed with it for as long as it had words. A list's chunks are still
+/// translated in order, one thread
+/// at a time: the list goes back to the front of [`READY`], still scheduled,
+/// and the next chunk may go to another thread, as it could before. Read once.
+fn yield_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_THIN_YIELD"))
+}
+
+/// Whether the recordings not submitted yet are taken by the translating
+/// threads in the order they were begun (`VICTORY_THIN_OLDEST=1`; off: as
+/// before, in the order they came to have words to translate). A recording
+/// that ran out of words while the title still writes it went to the back of
+/// [`READY`] each time its next chunk came, behind every list begun after it;
+/// yet the title submits its lists about in the order it begins them, and the
+/// submitting thread needs them in the order they are submitted. A long list,
+/// written over much of the frame, was so translated last of all and stood
+/// in the line's way. Each list's chunks are translated in order, one thread
+/// at a time, as before; only which list a free thread takes changes. Read
+/// once.
+fn oldest_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_THIN_OLDEST"))
+}
+
+/// The serial of the next recording begun ([`Recording::serial`]).
+static SERIALS: AtomicU64 = AtomicU64::new(1);
+
+/// [`oldest_on`]: `item` goes into `line` before the first of a higher serial
+/// (after those of its own and lower), so that the line stays in the order of
+/// serials when it was.
+fn put_by_serial<T>(line: &mut VecDeque<T>, item: T, serial: impl Fn(&T) -> u64) {
+    let mine = serial(&item);
+    // (From the back: a new list's chunk most often goes last.)
+    let at = line.iter().rposition(|t| serial(t) <= mine).map_or(0, |at| at + 1);
+    line.insert(at, item);
+}
+
+/// Whether a free translating thread takes, among the submitted lists
+/// waiting for a thread (and if none, among the others), the one with the
+/// most words waiting, when that is [`LONG_CHUNKS`] chunks or more
+/// (`VICTORY_THIN_LONG=1`; off: as before, the first of them). The list the
+/// submitting thread stood at longest in the club was a direct list of some
+/// 2,200 calls handed over whole at its submission, which then waited 13-15
+/// ms for a thread behind short lists and took 23-29 ms to translate, one
+/// thread at a time (run lateA-ctl-1); the short ones ahead of it are done
+/// by the other threads meanwhile. A long list started first ends first.
+/// Only which list a free thread takes changes: each list's chunks are
+/// translated in order, one thread at a time, and the lists are still sent
+/// in the order they were submitted. Read once.
+fn long_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_THIN_LONG"))
+}
+
+/// [`long_on`]: chunks waiting from which a list counts as long.
+const LONG_CHUNKS: u64 = 4;
+
+/// [`long_on`]: takes from `line` the first of those with the most chunks
+/// waiting (`waiting`) if that is [`LONG_CHUNKS`] or more, else its first.
+fn take_longest<T>(line: &mut VecDeque<T>, waiting: impl Fn(&T) -> u64) -> Option<T> {
+    let mut best: Option<(usize, u64)> = None;
+    for (at, t) in line.iter().enumerate() {
+        let w = waiting(t);
+        if w >= LONG_CHUNKS && best.is_none_or(|(_, most)| w > most) {
+            best = Some((at, w));
+        }
+    }
+    match best {
+        Some((at, _)) => line.remove(at),
+        None => line.pop_front(),
+    }
+}
+
+/// Whether the list the submitting thread stands at goes first among those
+/// waiting for a thread, with the other lists of its submission not
+/// translated yet behind it (`VICTORY_THIN_NEED=1`; off: as before, in the
+/// order they were submitted, whatever queue they belong to). Read once.
+fn need_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_THIN_NEED"))
+}
+
+/// Whether the thread translating the list the submitting thread stands at
+/// runs at "highest" until it leaves that list (`VICTORY_THIN_BOOST=1`; off:
+/// as before, all translators alike). The processors are shared with the
+/// title's threads (some of them above normal) and our other pools: the one
+/// list the frame waits for was translated in pieces between them, and a
+/// thread holding a lock it needs could be off the processor (waits for a
+/// descriptor slot's lock of up to 6.7 ms, run ab128 club q4). Read once.
+fn boost_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_THIN_BOOST"))
+}
+
+/// Per translating thread (by [`lane`]): what it is on (0 nothing, 1 a list
+/// not submitted yet, 2 a submitted one), for [`stood_begin`].
+static WORKER_ON: [std::sync::atomic::AtomicU8; 33] = [const { std::sync::atomic::AtomicU8::new(0) }; 33];
+/// Per translating thread: a handle of it that can set its priority (0:
+/// none), the priority it had when it began, and whether it was raised
+/// ([`boost_on`]).
+static WORKER_HANDLE: [std::sync::atomic::AtomicUsize; 33] = [const { std::sync::atomic::AtomicUsize::new(0) }; 33];
+static WORKER_BASE: [std::sync::atomic::AtomicI32; 33] = [const { std::sync::atomic::AtomicI32::new(0) }; 33];
+static WORKER_BOOSTED: [AtomicBool; 33] = [const { AtomicBool::new(false) }; 33];
+/// How many threads translate lists.
+static THREADS: AtomicU64 = AtomicU64::new(0);
+
+/// Since the last line ([`late_line`]), each time the submitting thread
+/// began to stand at a list: the times, the list waiting for a thread, being
+/// translated, neither; the lists waiting for a thread before it; the
+/// translating threads with nothing to do, on lists not submitted, on
+/// submitted ones; lists moved to the front ([`need_on`]); threads raised
+/// ([`boost_on`]); lists left between chunks ([`yield_on`]); and the
+/// microseconds it then stood, by what the list was doing when it began
+/// (waiting for a thread, being translated, neither): the samples above
+/// counted once a stand, these weighed by how long it lasted.
+static LOOKS: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
+const LOOK_TIMES: usize = 0;
+const LOOK_QUEUED: usize = 1;
+const LOOK_RUNNING: usize = 2;
+const LOOK_NEITHER: usize = 3;
+const LOOK_AHEAD: usize = 4;
+const LOOK_IDLE: usize = 5;
+const LOOK_UNSUBMITTED: usize = 6;
+const LOOK_SUBMITTED: usize = 7;
+const LOOK_MOVED: usize = 8;
+const LOOK_BOOSTED: usize = 9;
+const LOOK_YIELDED: usize = 10;
+/// [`LOOK_QUEUED`]..=[`LOOK_NEITHER`] weighed by the stand's microseconds:
+/// at `LOOK_US - LOOK_QUEUED + state`.
+const LOOK_US: usize = 11;
+
+/// Since the last line, of the lists the submitting thread stood at, once
+/// each when it is seen translated ([`critical_done`]); the indices below.
+static CRIT: [AtomicU64; CRIT_LEN] = [const { AtomicU64::new(0) }; CRIT_LEN];
+/// Lists.
+const C_LISTS: usize = 0;
+/// Microseconds the submitting thread stood at them.
+const C_STOOD: usize = 1;
+/// From their submission to their end of translation.
+const C_LATE: usize = 2;
+/// Of that, waiting for a thread, and translating (of which waiting for
+/// locks).
+const C_QUEUED: usize = 3;
+const C_BUSY: usize = 4;
+const C_LOCKS: usize = 5;
+/// Calls in all, and translated after their submission.
+const C_CALLS: usize = 6;
+const C_CALLS_AFTER: usize = 7;
+/// Times a thread took them after their submission.
+const C_PICKS: usize = 8;
+/// How many had a thread on them when they were submitted.
+const C_RAN: usize = 9;
+/// From their submission to the first time the submitting thread stood at
+/// them, and from then to their end.
+const C_AGE: usize = 10;
+const C_EXPOSED: usize = 11;
+/// Before their submission: microseconds they waited for a thread.
+const C_QUEUED_BEFORE: usize = 12;
+/// Chunks of their words not translated when they were submitted, and in all.
+const C_PENDING: usize = 13;
+const C_CHUNKS: usize = 14;
+/// Microseconds stood at them by why they were late (one of the three, by
+/// what took most of their time after their submission): waiting for a
+/// thread; translating with a quarter or more of it waiting for locks;
+/// translating.
+const C_WHY_QUEUED: usize = 15;
+const C_WHY_LOCKS: usize = 16;
+const C_WHY_BUSY: usize = 17;
+/// The most stood at one.
+const C_MOST: usize = 18;
+const CRIT_LEN: usize = 19;
+/// The one stood at longest since the last line ([`CRIT`]).
+static CRIT_WORST: Mutex<Option<Critical>> = Mutex::new(None);
+
+/// What is known of a list the submitting thread stood at, when it is seen
+/// translated ([`critical_done`]); microseconds.
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+struct Critical {
+    stood: u64,
+    late: u64,
+    queued: u64,
+    busy: u64,
+    waited: u64,
+    calls: u64,
+    calls_after: u64,
+    picks: u64,
+    ran: bool,
+    age: u64,
+    exposed: u64,
+    queued_before: u64,
+    pending: u64,
+    chunks: u64,
+    kind: u32,
+    worker: usize,
+}
+
+impl Critical {
+    /// Why it was late, by what took most of its time after its submission:
+    /// [`C_WHY_QUEUED`], [`C_WHY_LOCKS`] or [`C_WHY_BUSY`].
+    fn why(&self) -> usize {
+        if self.queued >= self.busy {
+            C_WHY_QUEUED
+        } else if self.waited * 4 >= self.busy {
+            C_WHY_LOCKS
+        } else {
+            C_WHY_BUSY
+        }
+    }
+}
+
+std::thread_local! {
+    /// On the submitting thread: the list it stands at now ([`stood_begin`])
+    /// and what it was doing then (`LOOK_QUEUED`..=`LOOK_NEITHER`).
+    static BLOCKER: std::cell::RefCell<Option<(Arc<Recording>, usize)>> = const { std::cell::RefCell::new(None) };
+    /// The lists it stood at that were not seen translated yet (a few).
+    static STOOD_AT: std::cell::RefCell<Vec<Arc<Recording>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Whether the submitting thread tells [`stood_begin`] and [`stood_end`].
+pub(crate) fn stood_told() -> bool {
+    late_look() || need_on() || boost_on()
+}
+
+/// The submitting thread begins to stand at the submission of `recordings`,
+/// none of them free to go: the first not translated is what it waits for.
+/// Notes what that list and the translators are doing ([`late_look`]), puts
+/// it first among those waiting for a thread ([`need_on`]), or raises the
+/// thread translating it ([`boost_on`]).
+pub(crate) fn stood_begin(recordings: &[Arc<Recording>]) {
+    if !(late_look() || need_on() || boost_on()) {
+        return;
+    }
+    if late_look() {
+        critical_sweep();
+    }
+    let Some(r) = recordings.iter().find(|r| !r.done()) else {
+        return;
+    };
+    let worker = r.on.load(Relaxed);
+    if late_look() {
+        LOOKS[LOOK_TIMES].fetch_add(1, Relaxed);
+        if r.stood_at.load(Relaxed) == 0 {
+            r.stood_at.store(micros_now(), Relaxed);
+            STOOD_AT.with(|s| {
+                let mut s = s.borrow_mut();
+                // (Bounded: one never seen translated is let go of.)
+                if s.len() >= 64 {
+                    s.remove(0);
+                }
+                s.push(r.clone());
+            });
+        }
+        let threads = (THREADS.load(Relaxed) as usize).min(32);
+        for on in &WORKER_ON[1..=threads] {
+            LOOKS[match on.load(Relaxed) {
+                1 => LOOK_UNSUBMITTED,
+                2 => LOOK_SUBMITTED,
+                _ => LOOK_IDLE,
+            }]
+            .fetch_add(1, Relaxed);
+        }
+    }
+    let mut state = LOOK_NEITHER;
+    {
+        let mut ready = held(&READY);
+        let mut urgent = held(&URGENT);
+        if let Some(at) = urgent.iter().position(|q| Arc::ptr_eq(q, r)) {
+            state = LOOK_QUEUED;
+            LOOKS[LOOK_AHEAD].fetch_add(at as u64, Relaxed);
+        } else if ready.iter().any(|q| Arc::ptr_eq(q, r)) {
+            state = LOOK_QUEUED;
+            LOOKS[LOOK_AHEAD].fetch_add(urgent.len() as u64, Relaxed);
+        } else if worker != 0 {
+            state = LOOK_RUNNING;
+        }
+        if need_on() {
+            // The submission's lists not translated, in their order, at
+            // the front; one being translated stays with its thread.
+            let wanted: Vec<&Arc<Recording>> = recordings.iter().filter(|q| !q.done()).collect();
+            let moved = put_first(&mut urgent, &mut ready, &wanted, Arc::ptr_eq);
+            URGENT_LEN.store(urgent.len() as u64, Relaxed);
+            if moved {
+                LOOKS[LOOK_MOVED].fetch_add(1, Relaxed);
+            }
+        }
+    }
+    if late_look() {
+        LOOKS[state].fetch_add(1, Relaxed);
+    }
+    if boost_on() && state == LOOK_RUNNING {
+        boost(worker);
+    }
+    if late_look() {
+        BLOCKER.with(|b| *b.borrow_mut() = Some((r.clone(), state)));
+    }
+}
+
+/// [`need_on`]: of `wanted`, those waiting in `urgent` or `ready` go to the
+/// front of `urgent`, in the order of `wanted` (one found in neither is being
+/// translated, or done: left as it is); the rest keep their order. Whether
+/// anything moved (not when they stood first in `urgent` in that order).
+fn put_first<T>(urgent: &mut VecDeque<T>, ready: &mut VecDeque<T>, wanted: &[&T], same: impl Fn(&T, &T) -> bool) -> bool {
+    let mut moved = false;
+    let mut taken = Vec::new();
+    for &q in wanted {
+        if let Some(at) = urgent.iter().position(|u| same(u, q)) {
+            // (Each taken from the front: they were first, in this order.)
+            moved |= at != 0;
+            taken.extend(urgent.remove(at));
+        } else if let Some(at) = ready.iter().position(|u| same(u, q)) {
+            moved = true;
+            taken.extend(ready.remove(at));
+        }
+    }
+    for q in taken.into_iter().rev() {
+        urgent.push_front(q);
+    }
+    moved
+}
+
+/// The submitting thread stood `us` microseconds since [`stood_begin`].
+pub(crate) fn stood_end(us: u64) {
+    if !late_look() {
+        return;
+    }
+    if let Some((r, state)) = BLOCKER.with(|b| b.borrow_mut().take()) {
+        r.stood.fetch_add(us, Relaxed);
+        LOOKS[LOOK_US - LOOK_QUEUED + state].fetch_add(us, Relaxed);
+    }
+    critical_sweep();
+}
+
+/// Of the lists the submitting thread stood at, those translated now are
+/// noted ([`critical_done`]) and let go of.
+fn critical_sweep() {
+    STOOD_AT.with(|s| {
+        s.borrow_mut().retain(|r| {
+            if r.done() {
+                critical_done(r);
+                false
+            } else {
+                true
+            }
+        })
+    });
+}
+
+/// `r`, which the submitting thread stood at, is translated: what is known of
+/// it goes into [`CRIT`] (once).
+fn critical_done(r: &Recording) {
+    let submitted = r.submitted_at.load(Relaxed);
+    let first = r.stood_at.load(Relaxed);
+    let end = r.finished_at.load(Relaxed);
+    if submitted == 0 || first == 0 || end == 0 {
+        return;
+    }
+    let busy = r.busy.load(Relaxed);
+    let calls = r.calls.load(Relaxed);
+    let c = Critical {
+        stood: r.stood.load(Relaxed),
+        late: end.saturating_sub(submitted),
+        queued: r.queued_after.load(Relaxed),
+        busy: busy.saturating_sub(r.at_submit[0].load(Relaxed)),
+        waited: r.waited.load(Relaxed).saturating_sub(r.at_submit[1].load(Relaxed)),
+        calls,
+        calls_after: calls.saturating_sub(r.at_submit[2].load(Relaxed)),
+        picks: r.picks_after.load(Relaxed),
+        ran: r.ran_at_submit.load(Relaxed),
+        age: first.saturating_sub(submitted),
+        exposed: end.saturating_sub(first),
+        queued_before: r.queued_before.load(Relaxed),
+        pending: r.pending_at_submit.load(Relaxed),
+        chunks: r.ran_chunks.load(Relaxed),
+        kind: r.kind,
+        worker: r.last_on.load(Relaxed),
+    };
+    critical_add(&c);
+}
+
+/// [`critical_done`]'s sums.
+fn critical_add(c: &Critical) {
+    let sums = [
+        (C_LISTS, 1),
+        (C_STOOD, c.stood),
+        (C_LATE, c.late),
+        (C_QUEUED, c.queued),
+        (C_BUSY, c.busy),
+        (C_LOCKS, c.waited),
+        (C_CALLS, c.calls),
+        (C_CALLS_AFTER, c.calls_after),
+        (C_PICKS, c.picks),
+        (C_RAN, u64::from(c.ran)),
+        (C_AGE, c.age),
+        (C_EXPOSED, c.exposed),
+        (C_QUEUED_BEFORE, c.queued_before),
+        (C_PENDING, c.pending),
+        (C_CHUNKS, c.chunks),
+        (c.why(), c.stood),
+    ];
+    for (i, v) in sums {
+        CRIT[i].fetch_add(v, Relaxed);
+    }
+    CRIT[C_MOST].fetch_max(c.stood, Relaxed);
+    let mut worst = held(&CRIT_WORST);
+    if (*worst).is_none_or(|w| w.stood < c.stood) {
+        *worst = Some(*c);
+    }
+}
+
+/// Translating thread `worker` runs at "highest" until it leaves its list
+/// ([`unboost`]).
+fn boost(worker: usize) {
+    use windows_sys::Win32::System::Threading::{GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
+    if worker == 0 || worker > 32 {
+        return;
+    }
+    let handle = WORKER_HANDLE[worker].load(Relaxed);
+    if handle == 0 || WORKER_BOOSTED[worker].load(Relaxed) {
+        return;
+    }
+    // (What it runs at now, to go back to: read before it is marked raised,
+    // so that [`unboost`] never puts back a priority older than this.)
+    // SAFETY: a handle of ours to one of our threads, kept open.
+    WORKER_BASE[worker].store(unsafe { GetThreadPriority(handle as _) }, Relaxed);
+    if WORKER_BOOSTED[worker].swap(true, AcqRel) {
+        return;
+    }
+    // SAFETY: as above. (Should the thread leave its list just before, it
+    // runs raised until it leaves the next one.)
+    unsafe { SetThreadPriority(handle as _, THREAD_PRIORITY_HIGHEST) };
+    if late_look() {
+        LOOKS[LOOK_BOOSTED].fetch_add(1, Relaxed);
+    }
+}
+
+/// On a translating thread that left its list: back at the priority it had
+/// if [`boost`] raised it.
+fn unboost() {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+    let worker = lane();
+    if worker == 0 || worker > 32 || !WORKER_BOOSTED[worker].swap(false, AcqRel) {
+        return;
+    }
+    // SAFETY: this thread's own priority.
+    unsafe { SetThreadPriority(GetCurrentThread(), WORKER_BASE[worker].load(Relaxed)) };
+}
+
+/// For the frame-rate line ([`late_look`]).
+fn late_line(frames: f64, pool: f64) {
+    let l: Vec<f64> = LOOKS.iter().map(|s| s.swap(0, Relaxed) as f64).collect();
+    let c: Vec<f64> = CRIT.iter().map(|s| s.swap(0, Relaxed) as f64).collect();
+    let worst = held(&CRIT_WORST).take().unwrap_or_default();
+    let looks = l[LOOK_TIMES].max(1.0);
+    let lists = c[C_LISTS].max(1.0);
+    let ms = |us: f64| us / 1000.0;
+    tracing::info!(
+        "the lists the line stood at (VICTORY_LATE_LOOK), per frame: {:.1} lists, stood at them {:.2} ms ({:.1} times it began \
+         to stand), of that with the list waiting for a thread {:.2} ms, being translated {:.2} ms, neither {:.2} ms; by why \
+         each was late (what took most of its time after its submission): waiting for a thread {:.2} ms, translating with a \
+         quarter or more waiting for locks {:.2} ms, translating {:.2} ms; when it began to stand: {:.1} submitted lists before \
+         it waiting for a thread, the translating threads with nothing to do {:.2}, on lists not submitted {:.2}, on submitted \
+         ones {:.2}; of each list stood at, on average: from its submission to translated {:.2} ms, of it waiting for a thread \
+         {:.2} ms and translating {:.2} ms ({:.2} ms of that waiting for locks; {:.2} us a call against {:.2} of all lists), \
+         {:.0} calls of which {:.0} after its submission, taken by a thread {:.2} times after it, a thread on it when submitted \
+         {:.0} %, {:.1} of {:.1} chunks not translated when submitted, before that {:.2} ms waiting for a thread; the line came \
+         to it {:.2} ms after its submission and stood {:.2} ms until it was translated; the most stood at one {:.2} ms; moved \
+         to the front (VICTORY_THIN_NEED) {:.1}, threads raised (VICTORY_THIN_BOOST) {:.1}, lists not submitted left between \
+         chunks (VICTORY_THIN_YIELD) {:.1}; the one stood at longest: {:.2} ms, {:.2} ms from its submission to translated, \
+         {:.2} waiting for a thread, {:.2} translating ({:.2} for locks), {} calls, {} of them after its submission, taken {} times \
+         after it, a thread on it when submitted: {}, {} of {} chunks not translated then, {:.2} ms waiting for a thread \
+         before, the line came {:.2} ms after its submission, a {} list, last on thread {}",
+        c[C_LISTS] / frames,
+        ms(c[C_STOOD]) / frames,
+        l[LOOK_TIMES] / frames,
+        ms(l[LOOK_US]) / frames,
+        ms(l[LOOK_US + 1]) / frames,
+        ms(l[LOOK_US + 2]) / frames,
+        ms(c[C_WHY_QUEUED]) / frames,
+        ms(c[C_WHY_LOCKS]) / frames,
+        ms(c[C_WHY_BUSY]) / frames,
+        l[LOOK_AHEAD] / looks,
+        l[LOOK_IDLE] / looks,
+        l[LOOK_UNSUBMITTED] / looks,
+        l[LOOK_SUBMITTED] / looks,
+        ms(c[C_LATE]) / lists,
+        ms(c[C_QUEUED]) / lists,
+        ms(c[C_BUSY]) / lists,
+        ms(c[C_LOCKS]) / lists,
+        c[C_BUSY] / c[C_CALLS_AFTER].max(1.0),
+        pool,
+        c[C_CALLS] / lists,
+        c[C_CALLS_AFTER] / lists,
+        c[C_PICKS] / lists,
+        100.0 * c[C_RAN] / lists,
+        c[C_PENDING] / lists,
+        c[C_CHUNKS] / lists,
+        ms(c[C_QUEUED_BEFORE]) / lists,
+        ms(c[C_AGE]) / lists,
+        ms(c[C_EXPOSED]) / lists,
+        ms(c[C_MOST]),
+        l[LOOK_MOVED] / frames,
+        l[LOOK_BOOSTED] / frames,
+        l[LOOK_YIELDED] / frames,
+        ms(worst.stood as f64),
+        ms(worst.late as f64),
+        ms(worst.queued as f64),
+        ms(worst.busy as f64),
+        ms(worst.waited as f64),
+        worst.calls,
+        worst.calls_after,
+        worst.picks,
+        if worst.ran { "yes" } else { "no" },
+        worst.pending,
+        worst.chunks,
+        ms(worst.queued_before as f64),
+        ms(worst.age as f64),
+        match worst.kind {
+            0 => "direct",
+            2 => "compute",
+            3 => "copy",
+            _ => "other",
+        },
+        worst.worker
+    );
 }
 
 /// Recordings moved ahead since the last line ([`hurry`]).
@@ -391,6 +955,11 @@ fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// yet, and the list of ours it goes to.
 pub(crate) struct Recording {
     kind: u32,
+    /// In the order recordings were begun ([`oldest_on`]).
+    serial: u64,
+    /// Chunks of its words handed over and not taken by a thread yet (kept
+    /// under `inner`'s lock, read without it: [`long_on`]).
+    waiting: AtomicU64,
     inner: Mutex<Inner>,
     /// Translated to its end.
     done: AtomicBool,
@@ -413,6 +982,29 @@ pub(crate) struct Recording {
     /// Claimed once by an R2 `SubmissionPrep` (prevents background inspection
     /// if the same recording is ever submitted twice without reset).
     prep_claimed: AtomicBool,
+    /// The translating thread on it now ([`lane`]; 0: none).
+    on: std::sync::atomic::AtomicUsize,
+    /// For [`late_look`]: its time translating, its waits for locks and its
+    /// calls when the title submitted it; whether a thread was on it then;
+    /// after it, the microseconds it waited for a thread and the times one
+    /// took it; microseconds the submitting thread stood at it; when it first
+    /// did ([`micros_now`]; 0: never).
+    at_submit: [AtomicU64; 3],
+    ran_at_submit: AtomicBool,
+    queued_after: AtomicU64,
+    picks_after: AtomicU64,
+    stood: AtomicU64,
+    stood_at: AtomicU64,
+    /// Also for [`late_look`]: microseconds it waited for a thread before it
+    /// was submitted; chunks of words handed over and translated; of those
+    /// not translated when it was submitted; when it was translated to its
+    /// end ([`micros_now`]; 0: not yet), and by which thread ([`lane`]).
+    queued_before: AtomicU64,
+    handed: AtomicU64,
+    ran_chunks: AtomicU64,
+    pending_at_submit: AtomicU64,
+    finished_at: AtomicU64,
+    last_on: std::sync::atomic::AtomicUsize,
 }
 
 /// Since the last line, of the recordings translated to their end: the one
@@ -466,6 +1058,8 @@ impl Recording {
     fn new(kind: u32) -> Self {
         Recording {
             kind,
+            serial: SERIALS.fetch_add(1, Relaxed),
+            waiting: AtomicU64::new(0),
             inner: Mutex::default(),
             done: AtomicBool::new(false),
             moved: Condvar::new(),
@@ -478,6 +1072,19 @@ impl Recording {
             work: AtomicU64::new(0),
             waited: AtomicU64::new(0),
             prep_claimed: AtomicBool::new(false),
+            on: std::sync::atomic::AtomicUsize::new(0),
+            at_submit: [const { AtomicU64::new(0) }; 3],
+            ran_at_submit: AtomicBool::new(false),
+            queued_after: AtomicU64::new(0),
+            picks_after: AtomicU64::new(0),
+            stood: AtomicU64::new(0),
+            stood_at: AtomicU64::new(0),
+            queued_before: AtomicU64::new(0),
+            handed: AtomicU64::new(0),
+            ran_chunks: AtomicU64::new(0),
+            pending_at_submit: AtomicU64::new(0),
+            finished_at: AtomicU64::new(0),
+            last_on: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -508,6 +1115,12 @@ impl Recording {
     fn picked(&self) {
         let submitted = self.submitted_at.load(Relaxed);
         if submitted == 0 {
+            if late_look() {
+                let queued = self.queued_at.load(Relaxed);
+                if queued != 0 {
+                    self.queued_before.fetch_add(micros_now().saturating_sub(queued), Relaxed);
+                }
+            }
             return;
         }
         let since = submitted.max(self.queued_at.load(Relaxed));
@@ -515,9 +1128,14 @@ impl Recording {
         QUEUED[0].fetch_add(1, Relaxed);
         QUEUED[1].fetch_add(waited, Relaxed);
         QUEUED[2].fetch_max(waited, Relaxed);
+        if late_look() {
+            self.queued_after.fetch_add(waited, Relaxed);
+            self.picks_after.fetch_add(1, Relaxed);
+        }
     }
 
-    /// Translated to its end: noted for [`LONGEST`].
+    /// Translated to its end: noted for [`LONGEST`] (and when, for
+    /// [`critical_done`]; before [`Recording::done`] is set).
     fn finished(&self) {
         let busy = self.busy.load(Relaxed);
         if busy > LONG_LIST_US {
@@ -554,12 +1172,57 @@ impl Recording {
         held(&self.inner).back as This
     }
 
-    /// Translates what there is.
-    fn run(&self) {
+    /// [`yield_on`]: this list, not submitted, goes back to the front of
+    /// [`READY`] with the words it has left, still scheduled (nothing else
+    /// puts it there meanwhile, and no other thread has it), for the thread to
+    /// take a submitted one. Not while the title waits for its list of ours
+    /// ([`for_external`]), and not with nothing left (it is let go of as
+    /// usual). Whether it went back.
+    fn leave_for_urgent(self: &Arc<Self>) -> bool {
+        {
+            let inner = held(&self.inner);
+            if inner.chunks.is_empty() || inner.waiting_for_back {
+                return false;
+            }
+        }
+        self.queued_at.store(micros_now(), Relaxed);
+        {
+            let mut ready = held(&READY);
+            if oldest_on() {
+                put_by_serial(&mut ready, self.clone(), |r| r.serial);
+            } else {
+                ready.push_front(self.clone());
+            }
+        }
+        // Submitted meanwhile: `hurry` may not have found it among READY.
+        if self.submitted_at.load(Relaxed) != 0 {
+            hurry(self);
+        }
+        if late_look() {
+            LOOKS[LOOK_YIELDED].fetch_add(1, Relaxed);
+        }
+        true
+    }
+
+    /// Translates what there is; with [`yield_on`], of a list not submitted
+    /// yet only up to the end of a chunk while a submitted list waits for a
+    /// thread.
+    fn run(self: &Arc<Self>) {
+        let mut first = true;
         loop {
+            if !std::mem::take(&mut first)
+                && yield_on()
+                && URGENT_LEN.load(Relaxed) > 0
+                && self.submitted_at.load(Relaxed) == 0
+                && self.leave_for_urgent()
+            {
+                return;
+            }
             let (chunk, back) = {
                 let mut inner = held(&self.inner);
-                let Some(chunk) = inner.chunks.pop_front() else {
+                let popped = inner.chunks.pop_front();
+                self.waiting.store(inner.chunks.len() as u64, Relaxed);
+                let Some(chunk) = popped else {
                     inner.scheduled = false;
                     if inner.waiting_for_back {
                         self.moved.notify_all();
@@ -584,6 +1247,10 @@ impl Recording {
             drop(translating);
             if let Some(began) = census {
                 crate::census::chunk_done(began);
+            } else if crate::draw::round_c_audit() {
+                // (Round bindC's audits count with the census off: the
+                // chunk's counts go into the shared ones for the line.)
+                crate::census::flush();
             }
             self.work.fetch_add(work, Relaxed);
             self.waited.fetch_add(WAITED.get().saturating_sub(waited), Relaxed);
@@ -593,6 +1260,14 @@ impl Recording {
             STATS[1].fetch_add(us, Relaxed);
             self.busy.fetch_add(us, Relaxed);
             self.calls.fetch_add(calls, Relaxed);
+            if late_look() {
+                self.ran_chunks.fetch_add(1, Relaxed);
+                if closed {
+                    // (Before `done`, which publishes them to the line.)
+                    self.finished_at.store(micros_now(), Relaxed);
+                    self.last_on.store(lane(), Relaxed);
+                }
+            }
             let mut inner = held(&self.inner);
             inner.kept.push(chunk);
             if closed {
@@ -678,21 +1353,42 @@ fn back_list(kind: u32) -> This {
 
 fn start() {
     let threads = std::env::var("VICTORY_THIN_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8usize).clamp(1, 32);
+    THREADS.store(threads as u64, Relaxed);
     for i in 0..threads {
         let worker = move || {
             crate::cores::translates();
             crate::queue::no_drain_here();
             TRANSLATOR.set(true);
             LANE.set(i + 1);
+            if boost_on() && i < 32 {
+                use windows_sys::Win32::System::Threading::{
+                    GetCurrentThread, GetCurrentThreadId, GetThreadPriority, OpenThread, THREAD_QUERY_LIMITED_INFORMATION,
+                    THREAD_SET_INFORMATION,
+                };
+                // SAFETY: our own thread; the handle stays open for as long
+                // as the process runs (the thread does too).
+                unsafe {
+                    let handle = OpenThread(THREAD_SET_INFORMATION | THREAD_QUERY_LIMITED_INFORMATION, 0, GetCurrentThreadId());
+                    WORKER_BASE[i + 1].store(GetThreadPriority(GetCurrentThread()), Relaxed);
+                    WORKER_HANDLE[i + 1].store(handle as usize, Relaxed);
+                }
+            }
             loop {
                 let recording = {
                     let mut ready = held(&READY);
                     loop {
                         // Submitted ones first ([`URGENT`], under the same lock).
-                        if let Some(r) = held(&URGENT).pop_front() {
+                        let urgent = {
+                            let mut urgent = held(&URGENT);
+                            let r = if long_on() { take_longest(&mut urgent, |r| r.waiting.load(Relaxed)) } else { urgent.pop_front() };
+                            URGENT_LEN.store(urgent.len() as u64, Relaxed);
+                            r
+                        };
+                        if let Some(r) = urgent {
                             break r;
                         }
-                        match ready.pop_front() {
+                        let next = if long_on() { take_longest(&mut ready, |r| r.waiting.load(Relaxed)) } else { ready.pop_front() };
+                        match next {
                             Some(r) => break r,
                             None => {
                                 let (r, waited) = WORK.wait_timeout(ready, IDLE).unwrap_or_else(|e| e.into_inner());
@@ -710,9 +1406,17 @@ fn start() {
                     }
                 };
                 recording.picked();
+                let lane = (i + 1).min(32);
+                recording.on.store(lane, Relaxed);
+                WORKER_ON[lane].store(if recording.submitted_at.load(Relaxed) != 0 { 2 } else { 1 }, Relaxed);
                 if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| recording.run())).is_err() {
                     crate::host::fail(format_args!("a thread that translates lists panicked"));
                 }
+                // (Left between chunks, `VICTORY_THIN_YIELD`, another thread
+                // may have taken it already: then it is that one's.)
+                let _ = recording.on.compare_exchange(lane, 0, Relaxed, Relaxed);
+                WORKER_ON[lane].store(0, Relaxed);
+                unboost();
             }
         };
         if let Err(e) = std::thread::Builder::new().name(format!("victory-list-{i}")).spawn(worker) {
@@ -720,6 +1424,17 @@ fn start() {
         }
     }
     tracing::info!(threads, "list calls are written down and translated by threads of ours (VICTORY_THIN=1)");
+    tracing::info!(
+        "the lists the submitting thread stands at: looked into (VICTORY_LATE_LOOK) {}; a list not submitted left between \
+         chunks for a submitted one (VICTORY_THIN_YIELD) {}; the one stood at put first (VICTORY_THIN_NEED) {}; its thread raised \
+         (VICTORY_THIN_BOOST) {}; lists not submitted taken in the order they were begun (VICTORY_THIN_OLDEST) {}; the list with the          most words waiting taken first (VICTORY_THIN_LONG) {}",
+        late_look(),
+        yield_on(),
+        need_on(),
+        boost_on(),
+        oldest_on(),
+        long_on()
+    );
 }
 
 /// The recordings of submitted lists, in order (one that was not begun is left
@@ -737,6 +1452,19 @@ pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
             if let Some(r) = &recording
                 && !r.done()
             {
+                if late_look() {
+                    r.at_submit[0].store(r.busy.load(Relaxed), Relaxed);
+                    r.at_submit[1].store(r.waited.load(Relaxed), Relaxed);
+                    r.at_submit[2].store(r.calls.load(Relaxed), Relaxed);
+                    let on = r.on.load(Relaxed);
+                    r.ran_at_submit.store(on != 0, Relaxed);
+                    if on != 0 {
+                        WORKER_ON[on.min(32)].store(2, Relaxed);
+                    }
+                    // (Its last words were just handed over, by `close`.)
+                    let pending = r.handed.load(Relaxed).saturating_sub(r.ran_chunks.load(Relaxed));
+                    r.pending_at_submit.store(pending, Relaxed);
+                }
                 r.submitted_at.store(micros_now(), Relaxed);
                 hurry(r);
             }
@@ -803,11 +1531,14 @@ pub(crate) fn line(frames: f64) {
         crate::bigalloc::KEPT_COUNTS[2].load(Relaxed),
         crate::bigalloc::KEPT_COUNTS[3].load(Relaxed)
     );
+    if late_look() {
+        late_line(frames, s[1] / s[0].max(1.0));
+    }
     // (After the line above: its memo part takes the tables' counts this
     // one reports too.)
     if crate::census::on() {
         tracing::info!("{}", crate::census::line(frames, crate::draw::census_tables()));
-    } else if crate::draw::round26_audit() || crate::draw::round27_audit() || crate::draw::round28_audit() {
+    } else if crate::draw::round26_audit() || crate::draw::round27_audit() || crate::draw::round28_audit() || crate::draw::round_c_audit() {
         // (Round 26's and 27's audits count with the census off.)
         tracing::info!("{}", crate::census::r26_line(frames));
     }
@@ -1545,5 +2276,154 @@ mod tests {
             f2.fetch_add(10, Relaxed);
         });
         assert_eq!(fired.load(Relaxed), 11);
+    }
+
+    /// `VICTORY_THIN_NEED`: the lists stood at go first among those waiting
+    /// for a thread, in their submission's order, from either line; what is in
+    /// neither (being translated) is left, and the rest keep their order.
+    #[test]
+    fn the_lists_stood_at_go_first_in_their_order() {
+        let same = |a: &u32, b: &u32| a == b;
+        let mut urgent: VecDeque<u32> = [1, 2, 3, 4].into();
+        let mut ready: VecDeque<u32> = [7, 8].into();
+        assert!(put_first(&mut urgent, &mut ready, &[&3, &9, &8], same));
+        assert_eq!(urgent, VecDeque::from([3, 8, 1, 2, 4]));
+        assert_eq!(ready, VecDeque::from([7]));
+        // Already first: nothing moves.
+        assert!(!put_first(&mut urgent, &mut ready, &[&3], same));
+        assert_eq!(urgent, VecDeque::from([3, 8, 1, 2, 4]));
+        // Two behind others, the later one first in the line before.
+        assert!(put_first(&mut urgent, &mut ready, &[&2, &4], same));
+        assert_eq!(urgent, VecDeque::from([2, 4, 3, 8, 1]));
+        // None waiting: nothing moves.
+        assert!(!put_first(&mut urgent, &mut ready, &[&5, &6], same));
+        assert_eq!(urgent, VecDeque::from([2, 4, 3, 8, 1]));
+    }
+
+    /// `VICTORY_THIN_YIELD`: a list not submitted goes back to the front of
+    /// the recordings waiting for a thread, still scheduled, with its words;
+    /// not with nothing left, nor while the title waits for its list of ours.
+    #[test]
+    fn a_list_not_submitted_leaves_for_a_submitted_one() {
+        let rec = Arc::new(Recording::new(0));
+        let other = Arc::new(Recording::new(0));
+        held(&READY).push_back(other.clone());
+        // Nothing left to translate: it is not put back.
+        held(&rec.inner).scheduled = true;
+        assert!(!rec.leave_for_urgent());
+        // Words left: back at the front, still scheduled, words kept.
+        held(&rec.inner).chunks.push_back(vec![0; 4]);
+        assert!(rec.leave_for_urgent());
+        assert!(Arc::ptr_eq(&held(&READY)[0], &rec));
+        assert!(held(&rec.inner).scheduled);
+        assert_eq!(held(&rec.inner).chunks.len(), 1);
+        held(&READY).retain(|r| !Arc::ptr_eq(r, &rec));
+        // The title waits for its list of ours: it is not put back.
+        held(&rec.inner).waiting_for_back = true;
+        assert!(!rec.leave_for_urgent());
+        assert!(!held(&READY).iter().any(|r| Arc::ptr_eq(r, &rec)));
+        held(&READY).retain(|r| !Arc::ptr_eq(r, &other));
+        // (Its words are given back when it is dropped.)
+        held(&rec.inner).chunks.clear();
+    }
+
+    /// `VICTORY_THIN_OLDEST`: a recording goes before the first begun after
+    /// it, behind those begun before it (and one of its own serial), so the
+    /// line stays in the order they were begun.
+    #[test]
+    fn the_lists_not_submitted_go_in_the_order_they_were_begun() {
+        let mut line: VecDeque<u64> = VecDeque::new();
+        for s in [5, 3, 9, 4, 4, 1, 12] {
+            put_by_serial(&mut line, s, |&s| s);
+        }
+        assert_eq!(line, VecDeque::from([1, 3, 4, 4, 5, 9, 12]));
+        // A line not in order (left so by the switch off before): the new one
+        // goes behind the last of a lower serial.
+        let mut line: VecDeque<u64> = [7, 2, 8].into();
+        put_by_serial(&mut line, 5, |&s| s);
+        assert_eq!(line, VecDeque::from([7, 2, 5, 8]));
+        put_by_serial(&mut line, 1, |&s| s);
+        assert_eq!(line, VecDeque::from([1, 7, 2, 5, 8]));
+        // Recordings are numbered in the order they are made.
+        let (a, b) = (Recording::new(0), Recording::new(0));
+        assert!(a.serial < b.serial);
+    }
+
+    /// `VICTORY_THIN_LONG`: the first of those with the most chunks waiting,
+    /// if that is a long one; else the first.
+    #[test]
+    fn a_free_thread_takes_the_longest_list_first() {
+        let mut line: VecDeque<(char, u64)> = [('a', 1), ('b', 5), ('c', 9), ('d', 9), ('e', 0)].into();
+        let w = |t: &(char, u64)| t.1;
+        assert_eq!(take_longest(&mut line, w), Some(('c', 9)));
+        assert_eq!(take_longest(&mut line, w), Some(('d', 9)));
+        assert_eq!(take_longest(&mut line, w), Some(('b', 5)));
+        // None long: in their order.
+        assert_eq!(take_longest(&mut line, w), Some(('a', 1)));
+        assert_eq!(take_longest(&mut line, w), Some(('e', 0)));
+        assert_eq!(take_longest(&mut line, w), None);
+        let mut line: VecDeque<(char, u64)> = [('a', 3), ('b', LONG_CHUNKS)].into();
+        assert_eq!(take_longest(&mut line, w), Some(('b', LONG_CHUNKS)));
+    }
+
+    /// `VICTORY_LATE_LOOK`: why a list stood at was late is what took most
+    /// of its time after its submission.
+    #[test]
+    fn why_a_list_stood_at_was_late() {
+        let c = |queued, busy, waited| Critical { queued, busy, waited, ..Critical::default() };
+        assert_eq!(c(5_000, 4_000, 3_000).why(), C_WHY_QUEUED);
+        assert_eq!(c(4_000, 4_000, 0).why(), C_WHY_QUEUED);
+        assert_eq!(c(1_000, 8_000, 2_000).why(), C_WHY_LOCKS);
+        assert_eq!(c(1_000, 8_000, 1_999).why(), C_WHY_BUSY);
+        assert_eq!(c(0, 0, 0).why(), C_WHY_QUEUED);
+    }
+
+    /// `VICTORY_LATE_LOOK`: a list stood at is noted once it is translated,
+    /// with its times counted from its submission and from the first stand;
+    /// one not submitted, never stood at or not translated is not.
+    #[test]
+    fn a_list_stood_at_is_noted_when_translated() {
+        for s in &CRIT {
+            s.store(0, Relaxed);
+        }
+        held(&CRIT_WORST).take();
+        let r = Recording::new(0);
+        critical_done(&r);
+        assert_eq!(CRIT[C_LISTS].load(Relaxed), 0);
+        r.submitted_at.store(1_000, Relaxed);
+        r.stood_at.store(3_000, Relaxed);
+        critical_done(&r);
+        assert_eq!(CRIT[C_LISTS].load(Relaxed), 0, "not translated yet");
+        r.finished_at.store(10_000, Relaxed);
+        r.stood.store(6_500, Relaxed);
+        r.busy.store(9_000, Relaxed);
+        r.at_submit[0].store(2_000, Relaxed);
+        r.waited.store(2_500, Relaxed);
+        r.at_submit[1].store(500, Relaxed);
+        r.calls.store(900, Relaxed);
+        r.at_submit[2].store(300, Relaxed);
+        r.queued_after.store(1_000, Relaxed);
+        r.pending_at_submit.store(3, Relaxed);
+        r.ran_chunks.store(5, Relaxed);
+        critical_done(&r);
+        let at = |i: usize| CRIT[i].load(Relaxed);
+        assert_eq!(at(C_LISTS), 1);
+        assert_eq!(at(C_STOOD), 6_500);
+        assert_eq!(at(C_LATE), 9_000);
+        assert_eq!(at(C_AGE), 2_000);
+        assert_eq!(at(C_EXPOSED), 7_000);
+        assert_eq!(at(C_BUSY), 7_000);
+        assert_eq!(at(C_LOCKS), 2_000);
+        assert_eq!(at(C_CALLS_AFTER), 600);
+        assert_eq!(at(C_PENDING), 3);
+        assert_eq!(at(C_CHUNKS), 5);
+        // 2 of 7 ms waiting for locks: a quarter or more.
+        assert_eq!(at(C_WHY_LOCKS), 6_500);
+        assert_eq!(at(C_MOST), 6_500);
+        assert_eq!((*held(&CRIT_WORST)).map(|w| w.stood), Some(6_500));
+        for s in &CRIT {
+            s.store(0, Relaxed);
+        }
+        held(&CRIT_WORST).take();
     }
 }

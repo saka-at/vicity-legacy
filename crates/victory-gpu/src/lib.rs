@@ -31,6 +31,8 @@ mod capture;
 mod compose;
 pub mod console;
 #[cfg(windows)]
+mod allocount;
+#[cfg(windows)]
 mod bigalloc;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
@@ -78,11 +80,19 @@ pub mod frame;
 mod frame_end;
 #[cfg(windows)]
 pub mod framegen;
+/// Final ranges of streamed chunks from the title's pager
+/// (`VICTORY_STREAM_FINALS=audit|1`; off by default).
+#[cfg(windows)]
+pub mod finals;
 /// Streamed geometry's windows on the card (`VICTORY_GEOMETRY_ON_CARD=1`).
 #[cfg(windows)]
 mod geomcard;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod book;
+/// Where the title memory copies read: in the title's write-combined heap or
+/// not, with a buffer's record or not (`VICTORY_HEAP_CENSUS=1`; off by default).
+#[cfg(windows)]
+mod heapcensus;
 #[cfg(windows)]
 mod host;
 /// Hardware ray tracing (`VICTORY_HW_RT=1`, off by default): DXR 1.1
@@ -138,12 +148,18 @@ pub mod shader_cache;
 #[cfg(windows)]
 mod memory;
 #[cfg(windows)]
+mod memmap;
+#[cfg(windows)]
 mod shadow;
 #[cfg(windows)]
 mod soft;
 /// What the screen shows: refreshes per shown picture (`VICTORY_SHOWN_INTERVALS=1`; off by default).
 #[cfg(windows)]
 mod shown;
+/// Presents at a whole number of refreshes with the frame clock locked to
+/// the display (`VICTORY_PRESENT_ALIGN=1`; off by default).
+#[cfg(windows)]
+mod present_align;
 /// DirectStorage's reads as they complete: the long-frame line's count of
 /// bytes taken again that a read put there before, and `VICTORY_COPY_AHEAD`.
 #[cfg(windows)]
@@ -177,6 +193,10 @@ mod upload;
 mod vram;
 #[cfg(windows)]
 mod others;
+/// What holds the working set, the title's write-combined heap's resident
+/// pages among it (`VICTORY_MEM_CENSUS=1`; off by default).
+#[cfg(windows)]
+mod wccensus;
 #[cfg(windows)]
 mod watch;
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -210,6 +230,7 @@ pub fn switched(switch: &str) -> Option<bool> {
 pub fn note_title_image(base: usize) {
     if base != 0 {
         landreads::title_image(base);
+        heapcensus::title_image(base);
     }
 }
 
@@ -328,6 +349,10 @@ pub use late::landed as title_memory_landed;
 pub use synctell::{Telling, title_memory_telling};
 #[cfg(windows)]
 pub use texback::waiting_now as texback_waiting;
+#[cfg(windows)]
+pub use heapcensus::title_memory_wc_heap;
+#[cfg(windows)]
+pub use wccensus::{title_memory_heap, title_texture_pool};
 #[cfg(windows)]
 pub use watch::{
     kernel_writing, title_memory_allocated, title_memory_freed, title_memory_reading, title_memory_remapped,

@@ -416,24 +416,263 @@ pub extern "C" fn __p___argv() -> *mut *mut *mut c_char {
 /// one of them busy such a thread ran once in four seconds or so, when the
 /// host's scheduler took pity, and the loading that waits for it with it
 /// (run stream-3: loads seen to be done 1.1 s late on average, 4.8 s at
-/// worst). `VICTORY_TITLE_PRIORITIES=0`: as the title sets them.
+/// worst). `VICTORY_TITLE_PRIORITIES` ([`TitlePriorities`]): `0` as the title
+/// sets them; `normal` and `highest` the lowest two at those instead; `cap`
+/// as unset, and its "highest" and "time critical" threads held at normal;
+/// `jobs` as `cap`, but "time critical" stays.
+#[cfg(test)]
 fn title_priority(asked: i32) -> i32 {
-    const IDLE: i32 = -15;
-    const LOWEST: i32 = -2;
-    const BELOW_NORMAL: i32 = -1;
-    match asked {
-        IDLE..=LOWEST => BELOW_NORMAL,
-        other => other,
+    title_priority_by(TitlePriorities::Below, asked)
+}
+
+/// What is done with the priorities the title asks for its threads
+/// (`VICTORY_TITLE_PRIORITIES`, read once).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TitlePriorities {
+    /// As the title sets them (`0`).
+    AsSet,
+    /// Its idle and lowest threads at below normal (unset, or `below`).
+    Below,
+    /// Its idle and lowest threads at normal (`normal`).
+    Normal,
+    /// Its idle and lowest threads at highest (`highest`): the streaming
+    /// pager and the others it keeps idle win every processor.
+    Highest,
+    /// As `below`, and its threads at "highest" and "time critical" held at
+    /// normal (`cap`). Its job workers run at "highest" and poll for work
+    /// when they have none, above our list translators at normal: on a
+    /// processor that is busy throughout, a worker that polls takes the
+    /// processor from a translator that has a list.
+    ///
+    /// Held in the club (7 December, proc-cap-1): thirteen job workers
+    /// (entry title+0x221c1f0) at highest and one at time critical; at time
+    /// critical its submitting thread (+0x2481e90), the watchdog
+    /// (+0x2215a60), the three audio threads (+0x5b94c00, +0x5c60800,
+    /// +0x43adc30) and five threads made elsewhere (set from +0x22411db and
+    /// +0x577fa91); one thread of its second image at highest. Club, 2 runs
+    /// against 4: 32.1 fps against 30.3, frames over 50 ms 0.3 % against
+    /// 4.7 %, 13.7 processors busy against 13.0 at the same 426 processor-ms a
+    /// frame; Chapter 3, one run each: 34.8 against 32.5. The opening, two
+    /// pairs: 23.7 against 29.6 and 38.3 against 35.3, its copies 48 to 139 MB
+    /// a frame from run to run: not known. Not listened to: the audio threads
+    /// run at normal with it.
+    Cap,
+    /// As `cap`, but the threads it asks "time critical" for keep it
+    /// (`jobs`): only its "highest" threads, the job workers among them, are
+    /// held at normal. Its submitting thread, its watchdog and its three
+    /// audio threads ask "time critical"; with `cap` they ran at normal.
+    Jobs,
+}
+
+impl TitlePriorities {
+    fn from_switch(value: Option<&str>) -> Self {
+        match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            Some("0") => Self::AsSet,
+            Some("normal") => Self::Normal,
+            Some("highest") => Self::Highest,
+            Some("cap") => Self::Cap,
+            Some("jobs") => Self::Jobs,
+            _ => Self::Below,
+        }
+    }
+
+    fn says(self) -> &'static str {
+        match self {
+            Self::AsSet => "as the title sets them (VICTORY_TITLE_PRIORITIES=0)",
+            Self::Below => "idle and lowest at below normal, the rest as the title sets them",
+            Self::Normal => "idle and lowest at normal, the rest as the title sets them (VICTORY_TITLE_PRIORITIES=normal)",
+            Self::Highest => "idle and lowest at highest, the rest as the title sets them (VICTORY_TITLE_PRIORITIES=highest)",
+            Self::Cap => "idle and lowest at below normal, highest and time critical at normal (VICTORY_TITLE_PRIORITIES=cap)",
+            Self::Jobs => {
+                "idle and lowest at below normal, highest at normal, time critical as the title sets it (VICTORY_TITLE_PRIORITIES=jobs)"
+            }
+        }
     }
 }
 
-/// [`title_priority`].
+/// The priority given for the one the title asked for, in `mode`.
+fn title_priority_by(mode: TitlePriorities, asked: i32) -> i32 {
+    const IDLE: i32 = -15;
+    const LOWEST: i32 = -2;
+    const BELOW_NORMAL: i32 = -1;
+    const NORMAL: i32 = 0;
+    const HIGHEST: i32 = 2;
+    const TIME_CRITICAL: i32 = 15;
+    match (mode, asked) {
+        (TitlePriorities::AsSet, other) => other,
+        (TitlePriorities::Below | TitlePriorities::Cap | TitlePriorities::Jobs, IDLE..=LOWEST) => BELOW_NORMAL,
+        (TitlePriorities::Normal, IDLE..=LOWEST) => NORMAL,
+        (TitlePriorities::Highest, IDLE..=LOWEST) => HIGHEST,
+        // Highest (2) and time critical (15); "above normal" stays.
+        (TitlePriorities::Cap, HIGHEST..) => NORMAL,
+        // Highest only; time critical (15) stays.
+        (TitlePriorities::Jobs, HIGHEST..TIME_CRITICAL) => NORMAL,
+        (_, other) => other,
+    }
+}
+
+/// [`title_priority_by`]. A thread whose priority was held lower than
+/// asked is said once (with each value asked), with the entry the title
+/// started it at ([`CreateThread`]) and the place in the title that asked;
+/// 20 s into play one line counts the title's threads by what they asked
+/// and got ([`priorities_line`]).
 pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
-    static AS_SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let as_set = *AS_SET.get_or_init(|| std::env::var_os("VICTORY_TITLE_PRIORITIES").is_some_and(|v| v == "0"));
-    let priority = if as_set { priority } else { title_priority(priority) };
+    static MODE: std::sync::OnceLock<TitlePriorities> = std::sync::OnceLock::new();
+    let mode = *MODE.get_or_init(|| {
+        let mode = TitlePriorities::from_switch(std::env::var("VICTORY_TITLE_PRIORITIES").ok().as_deref());
+        tracing::info!("the title's thread priorities: {}", mode.says());
+        let _ = std::thread::Builder::new().name("victory-priorities-line".into()).spawn(move || priorities_line(mode));
+        mode
+    });
+    let given = title_priority_by(mode, priority);
+    if given < priority {
+        held_lower(thread, priority, given);
+    }
+    // SAFETY: a plain query with the title's handle.
+    let id = unsafe { windows_sys::Win32::System::Threading::GetThreadId(thread) };
+    {
+        let mut set = PRIORITIES_SET.lock().unwrap_or_else(|e| e.into_inner());
+        // (Ids are used again: the newest holds.)
+        if let Some(t) = set.iter_mut().find(|t| t.0 == id) {
+            *t = (id, priority, given);
+        } else if set.len() < 4096 {
+            set.push((id, priority, given));
+        }
+    }
     // SAFETY: the title passes a thread handle.
-    unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, priority) }
+    unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, given) }
+}
+
+/// The title's threads by id, with the priority each last asked for and the
+/// one it got ([`SetThreadPriority`]).
+static PRIORITIES_SET: std::sync::Mutex<Vec<(u32, i32, i32)>> = std::sync::Mutex::new(Vec::new());
+
+/// Once, 20 s after the play clock starts (or 180 s after the title first
+/// set a priority, if the clock never starts: no scripted input): how many
+/// of the title's threads asked for each priority, and what they got.
+fn priorities_line(mode: TitlePriorities) {
+    let began = std::time::Instant::now();
+    let mut played: Option<std::time::Instant> = None;
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        if played.is_none() && crate::modules::gameinput::play_clock_started() {
+            played = Some(std::time::Instant::now());
+        }
+        let due = played.map_or(began.elapsed().as_secs() >= 180, |p| p.elapsed().as_secs() >= 20);
+        if due {
+            break;
+        }
+    }
+    let counts = priority_counts(&PRIORITIES_SET.lock().unwrap_or_else(|e| e.into_inner()));
+    let text: Vec<String> = counts.iter().map(|&((asked, given), n)| format!("asked {asked} got {given}: {n}")).collect();
+    tracing::info!(
+        mode = ?mode,
+        when = if played.is_some() { "20 s into play" } else { "180 s after the first priority (no play clock)" },
+        "the title's thread priorities by what they asked and got: {}",
+        text.join("; ")
+    );
+}
+
+/// Threads counted by (asked, got), in order.
+fn priority_counts(set: &[(u32, i32, i32)]) -> Vec<((i32, i32), usize)> {
+    let mut counts = std::collections::BTreeMap::new();
+    for &(_, asked, given) in set {
+        *counts.entry((asked, given)).or_insert(0usize) += 1;
+    }
+    counts.into_iter().collect()
+}
+
+/// Says a title thread held at `given` for `asked`, once for each thread and
+/// value ([`SetThreadPriority`]).
+#[cold]
+#[inline(never)]
+fn held_lower(thread: *mut c_void, asked: i32, given: i32) {
+    static SAID: std::sync::Mutex<Vec<(u32, i32)>> = std::sync::Mutex::new(Vec::new());
+    // SAFETY: a plain query with the title's handle.
+    let id = unsafe { windows_sys::Win32::System::Threading::GetThreadId(thread) };
+    {
+        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+        if said.len() >= 256 || said.contains(&(id, asked)) {
+            return;
+        }
+        said.push((id, asked));
+    }
+    let entry = TITLE_ENTRIES.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|e| e.0 == id).map(|e| (e.1, e.2));
+    let caller = return_address_of_caller();
+    tracing::info!(
+        thread = id,
+        asked,
+        given,
+        entry = %entry.map_or("not seen made".to_string(), |(rva, arg)| format!("title+{rva:#x} (argument {arg:#x})")),
+        caller = %victory_loader::locate(caller),
+        "a title thread's priority held lower than asked"
+    );
+}
+
+/// The return address in the title's code that called [`SetThreadPriority`]
+/// (past this function's, [`held_lower`]'s and its own), for the line.
+#[inline(never)]
+fn return_address_of_caller() -> usize {
+    use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
+    let mut frames = [std::ptr::null_mut(); 1];
+    // SAFETY: fills at most one return address.
+    let n = unsafe { RtlCaptureStackBackTrace(3, 1, frames.as_mut_ptr(), std::ptr::null_mut()) };
+    if n == 1 { frames[0] as usize } else { 0 }
+}
+
+/// The title's threads made through its thread trampoline: id, the entry
+/// behind it (offset in the title) and its argument; for the lines of
+/// [`held_lower`] only.
+static TITLE_ENTRIES: std::sync::Mutex<Vec<(u32, usize, usize)>> = std::sync::Mutex::new(Vec::new());
+
+/// The start every thread of the title's thread maker gets; its parameter
+/// is a block of {entry, argument, handle} (offset in the title image of
+/// retail 1.0.2.1).
+const TITLE_TRAMPOLINE: usize = 0x2215ea0;
+
+/// The host's `CreateThread`, as asked; a thread the title starts at its
+/// trampoline has the entry behind it noted (read from the block it passes,
+/// before the thread can run), for [`held_lower`]'s lines. Nothing else
+/// changes.
+pub extern "system" fn CreateThread(
+    security: *const windows_sys::Win32::Security::SECURITY_ATTRIBUTES,
+    stack: usize,
+    start: windows_sys::Win32::System::Threading::LPTHREAD_START_ROUTINE,
+    parameter: *const c_void,
+    flags: windows_sys::Win32::System::Threading::THREAD_CREATION_FLAGS,
+    id_out: *mut u32,
+) -> windows_sys::Win32::Foundation::HANDLE {
+    let start_at = start.map_or(0, |f| f as usize);
+    let entry = match runtime::main_image() {
+        Some(base) if start_at == base + TITLE_TRAMPOLINE && !parameter.is_null() => {
+            // SAFETY: the block the trampoline reads first thing, alive
+            // until the thread has started.
+            let (entry, argument) = unsafe {
+                let words = parameter.cast::<usize>();
+                (words.read_unaligned(), words.add(1).read_unaligned())
+            };
+            Some((entry.wrapping_sub(base), argument))
+        }
+        _ => None,
+    };
+    let mut id = 0u32;
+    // SAFETY: the title's own arguments, passed on; our id beside its.
+    let handle = unsafe { windows_sys::Win32::System::Threading::CreateThread(security, stack, start, parameter, flags, &mut id) };
+    if !id_out.is_null() {
+        // SAFETY: the title's place for the id.
+        unsafe { id_out.write(id) };
+    }
+    if !handle.is_null()
+        && let Some((rva, argument)) = entry
+    {
+        let mut entries = TITLE_ENTRIES.lock().unwrap_or_else(|e| e.into_inner());
+        // (Ids are used again: the newest holds.)
+        entries.retain(|e| e.0 != id);
+        if entries.len() < 4096 {
+            entries.push((id, rva, argument));
+        }
+    }
+    handle
 }
 
 /// The title names the console's processors a thread runs on: noted, and the
@@ -508,6 +747,7 @@ pub(crate) fn module() -> HleModule {
             hle_export!(TerminateProcess),
             hle_export!(SetUnhandledExceptionFilter),
             hle_export!(SetThreadPriority),
+            hle_export!(CreateThread),
             hle_export!(SetThreadGroupAffinity),
             hle_export!(GetThreadGroupAffinity),
         ],
@@ -730,6 +970,29 @@ mod tests {
     fn no_title_thread_waits_for_idle_processors() {
         let given: Vec<i32> = [-15, -2, -1, 0, 1, 2, 15].into_iter().map(title_priority).collect();
         assert_eq!(given, [-1, -1, -1, 0, 1, 2, 15]);
+        let by = |mode| [-15, -2, -1, 0, 1, 2, 15].map(|asked| title_priority_by(mode, asked));
+        assert_eq!(by(TitlePriorities::AsSet), [-15, -2, -1, 0, 1, 2, 15]);
+        assert_eq!(by(TitlePriorities::Normal), [0, 0, -1, 0, 1, 2, 15]);
+        assert_eq!(by(TitlePriorities::Highest), [2, 2, -1, 0, 1, 2, 15]);
+        assert_eq!(by(TitlePriorities::Cap), [-1, -1, -1, 0, 1, 0, 0]);
+        assert_eq!(by(TitlePriorities::Jobs), [-1, -1, -1, 0, 1, 0, 15]);
+        assert_eq!(by(TitlePriorities::Below), [-1, -1, -1, 0, 1, 2, 15]);
+        assert_eq!(
+            priority_counts(&[(1, 2, 0), (2, 15, 15), (3, 2, 0), (4, -15, -1)]),
+            [((-15, -1), 1), ((2, 0), 2), ((15, 15), 1)]
+        );
+        for (value, mode) in [
+            (None, TitlePriorities::Below),
+            (Some("below"), TitlePriorities::Below),
+            (Some("0"), TitlePriorities::AsSet),
+            (Some(" Cap "), TitlePriorities::Cap),
+            (Some("normal"), TitlePriorities::Normal),
+            (Some("highest"), TitlePriorities::Highest),
+            (Some("jobs"), TitlePriorities::Jobs),
+            (Some("1"), TitlePriorities::Below),
+        ] {
+            assert_eq!(TitlePriorities::from_switch(value), mode, "{value:?}");
+        }
         use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority};
         std::thread::spawn(|| {
             // SAFETY: plain calls on this thread.

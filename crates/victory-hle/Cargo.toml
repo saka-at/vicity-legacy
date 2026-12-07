@@ -15,6 +15,10 @@ victory-pe.workspace = true
 victory-formats.workspace = true
 opus-pure.workspace = true
 zlib-rs.workspace = true
+# DirectStorage's fast inflater (`VICTORY_DSTORAGE_FAST`): libdeflate (MIT) built
+# from source through its bindings (Apache-2.0). 1.27 needs C11 from MSVC
+# (`/std:c11`, set in `.cargo/config.toml`).
+libdeflater = "1.27"
 tracing.workspace = true
 
 [target.'cfg(windows)'.dependencies]

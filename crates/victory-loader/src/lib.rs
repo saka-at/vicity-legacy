@@ -40,14 +40,21 @@ pub mod haptics;
 #[cfg(windows)]
 mod minidump;
 pub mod pad_effects;
+/// The title held where it has built its render phases until our pipeline
+/// queue is empty (`VICTORY_PIPELINE_HOLD`; off by default), and its hang
+/// watchdog's heartbeat for our long waits to feed.
+pub mod pipeline_hold;
 pub mod prepare;
 pub(crate) mod publish;
 /// The title's range allocator: its slot rebuild under its lock, -1 no free
-/// node (`VICTORY_RANGE_ALLOC_FIX`; off by default).
+/// node (`VICTORY_RANGE_ALLOC_FIX`; on by default, `=0` off).
 pub mod range_alloc;
 pub mod resolution;
 pub mod resolve;
 pub mod rt_preset;
+/// The title's streaming pager's placements and releases and its vertex-copy
+/// fills detoured to ours (`VICTORY_STREAM_FINALS`; off by default).
+pub mod stream_events;
 pub mod stream_limits;
 pub mod queue_hook;
 pub mod settings_hook;
@@ -60,6 +67,10 @@ pub mod tick_hook;
 /// The title's buffer calls and table fills detoured to ours
 /// (`VICTORY_CARD_CLASS`; off by default).
 pub mod title_buffers;
+/// Code patches that make the title draw less: shadow cascades, shadow
+/// distances, world LOD distances, ... (`VICTORY_TITLE_PATCH`; each off
+/// unless named).
+pub mod title_patch;
 pub mod title_quality;
 /// The view finish job leaves out an object its instance map lacks instead
 /// of turning for ever (`VICTORY_VIEW_FINISH_FIX`; off by default).

@@ -103,29 +103,37 @@ pub(crate) fn generated_asked(generated: bool) {
     }
     if let Some(shown) = SHOWN.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         shown.generated += 1;
+        shown.generating = true;
     }
 }
 
-/// After a host `Present` (`presented`: it said so) on `swap_chain`.
+/// After a host `Present` (`presented`: it said so) on `swap_chain`, which
+/// was called at `called_at` (the performance counter).
 #[inline]
-pub(crate) fn after_present(swap_chain: &IDXGISwapChain3, presented: bool) {
+pub(crate) fn after_present(swap_chain: &IDXGISwapChain3, presented: bool, called_at: i64) {
     match STATE.load(Relaxed) {
         2 => {}
         0 if read() => {}
         _ => return,
     }
-    read_now(swap_chain, presented);
+    read_now(swap_chain, presented, called_at);
 }
 
 #[cold]
-fn read_now(swap_chain: &IDXGISwapChain3, presented: bool) {
+fn read_now(swap_chain: &IDXGISwapChain3, presented: bool, called_at: i64) {
+    // (This present's number, as the statistics count presents.)
+    // SAFETY: plain queries of our swap chain.
+    let number = if presented { unsafe { swap_chain.GetLastPresentCount() }.ok() } else { None };
     let mut stats = DXGI_FRAME_STATISTICS::default();
-    // SAFETY: a plain query of our swap chain.
+    // SAFETY: as above.
     let got = unsafe { swap_chain.GetFrameStatistics(&mut stats) };
     let mut held = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
     let shown = held.get_or_insert_with(Shown::new);
     shown.presents += u64::from(presented);
     shown.calls += 1;
+    if let Some(number) = number {
+        shown.called(number, called_at);
+    }
     match got {
         Ok(()) => shown.reading(&stats),
         Err(e) if e.code() == DXGI_ERROR_FRAME_STATISTICS_DISJOINT => {
@@ -209,7 +217,25 @@ struct Shown {
     to_screen: u64,
     /// Frame generation: presents with a generated frame asked before them.
     generated: u64,
+    /// The last presents' numbers (as the statistics count them) and when
+    /// `Present` was called for them (the performance counter), a ring.
+    called: [(u32, i64); CALLED],
+    called_next: usize,
+    /// A refresh in performance counter ticks, as last measured (kept
+    /// across lines; 0: not yet).
+    refresh_ticks: f64,
+    /// Present to screen: from the `Present` call to the refresh the
+    /// picture went up at, of the newest picture of each reading (ticks).
+    latency_sum: i64,
+    latency_most: i64,
+    latency_n: u64,
+    /// A generated frame was asked for (once true, stays): the swap chain
+    /// then counts presents of its own, and no present to screen is said.
+    generating: bool,
 }
+
+/// Presents whose `Present` call time is kept.
+const CALLED: usize = 16;
 
 impl Shown {
     fn new() -> Self {
@@ -235,8 +261,23 @@ impl Shown {
             sync: self.sync,
             window_start: start,
             pending: self.pending,
+            called: self.called,
+            called_next: self.called_next,
+            refresh_ticks: self.refresh_ticks,
+            generating: self.generating,
             ..Shown::new()
         }
+    }
+
+    /// Present number `number` was called at `at`.
+    fn called(&mut self, number: u32, at: i64) {
+        self.called[self.called_next % CALLED] = (number, at);
+        self.called_next = (self.called_next + 1) % CALLED;
+    }
+
+    /// When present number `number` was called, if it is still kept.
+    fn called_at(&self, number: u32) -> Option<i64> {
+        self.called.iter().find(|&&(n, at)| n == number && at != 0).map(|&(_, at)| at)
     }
 
     fn reading(&mut self, stats: &DXGI_FRAME_STATISTICS) {
@@ -252,6 +293,7 @@ impl Shown {
             if moved > 0 && moved < GAP && took > 0 {
                 self.refreshes += u64::from(moved);
                 self.qpc += took;
+                self.refresh_ticks = self.qpc as f64 / self.refreshes as f64;
             }
         }
         self.sync = Some((stats.SyncRefreshCount, stats.SyncQPCTime));
@@ -279,6 +321,21 @@ impl Shown {
         self.to_screen += u64::from(k);
         let start = if comparable { self.window_start } else { None };
         self.attribute(k, r, refresh, start);
+        // Present to screen of the newest picture: the refresh it went up
+        // at is `behind` refreshes before the sync refresh read.
+        if comparable
+            && !self.generating
+            && let Some(at) = self.called_at(stats.PresentCount)
+            && (behind == 0 || self.refresh_ticks > 0.0)
+        {
+            let up = stats.SyncQPCTime - (f64::from(behind) * self.refresh_ticks).round() as i64;
+            let took = up - at;
+            if took >= 0 && took < frequency() {
+                self.latency_sum += took;
+                self.latency_most = self.latency_most.max(took);
+                self.latency_n += 1;
+            }
+        }
     }
 
     /// `r` refreshes from refresh `from` on shared by `k` pictures (see the
@@ -368,6 +425,15 @@ impl Shown {
             self.exact[4],
             self.to_screen,
         );
+        if self.latency_n > 0 {
+            let ms = |ticks: i64| ticks as f64 * 1e3 / frequency() as f64;
+            line += &format!(
+                "; present to screen (the host's Present call to the refresh its picture went up at, the newest picture of each reading) mean {:.1} ms, longest {:.1} ms, over {} pictures",
+                ms(self.latency_sum) / self.latency_n as f64,
+                ms(self.latency_most),
+                self.latency_n,
+            );
+        }
         if self.generated > 0 {
             let expected = self.presents + self.generated;
             line += &format!(
@@ -387,15 +453,18 @@ impl Shown {
 /// The performance counter's ticks a second (the statistics' sync times
 /// are in them).
 fn frequency() -> i64 {
-    let mut ticks = 0;
-    // SAFETY: a valid out pointer.
-    unsafe { windows_sys::Win32::System::Performance::QueryPerformanceFrequency(&mut ticks) };
-    ticks.max(1)
+    static TICKS: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    *TICKS.get_or_init(|| {
+        let mut ticks = 0;
+        // SAFETY: a valid out pointer.
+        unsafe { windows_sys::Win32::System::Performance::QueryPerformanceFrequency(&mut ticks) };
+        ticks.max(1)
+    })
 }
 
 /// The performance counter now (the statistics' sync times are in its
 /// ticks).
-fn counter_now() -> i64 {
+pub(crate) fn counter_now() -> i64 {
     let mut now = 0;
     // SAFETY: a valid out pointer.
     unsafe { windows_sys::Win32::System::Performance::QueryPerformanceCounter(&mut now) };
@@ -459,6 +528,37 @@ mod tests {
         assert!(line.contains("3 generated frames asked for beside 3 real presents, 6 pictures expected on the screen, 5 handed to it (1 fewer"), "{line}");
         assert!(line.contains("1 never up"), "{line}");
         assert!(line.contains("pictures shown a second"), "{line}");
+    }
+
+    /// Present to screen: from the `Present` call to the refresh its
+    /// picture went up at, that refresh read back from the sync refresh by
+    /// the refresh measured.
+    #[test]
+    fn present_to_screen_from_the_call_to_its_refresh() {
+        let mut s = Shown::new();
+        s.reading(&stats(10, 100, 100, 1000));
+        s.called(11, 1150);
+        // Up at refresh 102 (at 1200), read at it: 50 ticks.
+        s.reading(&stats(11, 102, 102, 1200));
+        assert_eq!((s.latency_n, s.latency_sum), (1, 50));
+        s.called(12, 1290);
+        // Up at 104, read a refresh later (105 at 1500, a refresh 100
+        // ticks): up at 1400, 110 ticks.
+        s.reading(&stats(12, 104, 105, 1500));
+        assert_eq!((s.latency_n, s.latency_sum, s.latency_most), (2, 160, 110));
+        // A present whose call is not kept is not counted; nor any once
+        // frame generation presents pictures of its own.
+        s.reading(&stats(13, 106, 106, 1600));
+        assert_eq!(s.latency_n, 2);
+        assert!(s.line().contains("present to screen"));
+        s.generating = true;
+        s.called(14, 1650);
+        s.reading(&stats(14, 108, 108, 1800));
+        assert_eq!(s.latency_n, 2);
+        // Kept across lines.
+        let t = s.next_window(None);
+        assert_eq!(t.called_at(12), Some(1290));
+        assert_eq!(t.latency_n, 0);
     }
 
     #[test]

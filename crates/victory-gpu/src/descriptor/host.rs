@@ -2380,21 +2380,51 @@ fn waiting_kind(w: &Waiting) -> usize {
     }
 }
 
-/// Whether a pass takes the due texture slots from the due index and serves
-/// the two kinds in turns (`VICTORY_TEX_DUE_INDEX=1`; off by default, the
-/// walk over every slot as before; `VICTORY_AB` can name it in diagnostics
-/// builds). [`TextureQueue::by_due`], [`TextureQueue::in_turns`].
-fn due_index() -> bool {
-    #[cfg(feature = "diagnostics")]
-    if let Some(on) = crate::ab::pick("VICTORY_TEX_DUE_INDEX") {
-        return on;
-    }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_TEX_DUE_INDEX").is_some_and(|v| v == "1"))
+/// How a pass takes the due texture slots (`VICTORY_TEX_DUE_INDEX`):
+/// [`TextureQueue::by_due`], [`TextureQueue::in_turns`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DueWay {
+    /// `0`: the walk over every slot that waits, as before r32i.
+    Walk,
+    /// Unset or `1` (the default since r32i): from the due index, looking at the due slots alone; served in
+    /// the walk's order ([`TextureQueue::in_order`]): the same slots in the
+    /// same order, at a fraction of the looks (round texC, proposal 4 of
+    /// work-per-frame-jobs-1207: the walk looked at 12,000-14,000 slots a
+    /// pass in the city drive for some hundreds due).
+    Index,
+    /// `turns`: from the due index, the two kinds served in turns (what
+    /// `1` was in round bindD).
+    Turns,
+    /// `audit`: both, each pass, under the same shard locks; the walk's
+    /// slots are served, and the differences counted on the line of
+    /// [`note_due_pass`] (they must be 0).
+    Audit,
 }
 
-/// Whether the queues keep the due index at all: with the switch on, or
-/// named in `VICTORY_AB` (then from the start, so that it is whole whenever
+/// [`DueWay`] from `VICTORY_TEX_DUE_INDEX` (`VICTORY_AB` can name it in
+/// diagnostics builds: on is [`DueWay::Index`]).
+fn due_way() -> DueWay {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_TEX_DUE_INDEX") {
+        return if on { DueWay::Index } else { DueWay::Walk };
+    }
+    static WAY: std::sync::OnceLock<DueWay> = std::sync::OnceLock::new();
+    *WAY.get_or_init(|| due_way_of(std::env::var("VICTORY_TEX_DUE_INDEX").ok().as_deref()))
+}
+
+/// [`DueWay`] for a value of `VICTORY_TEX_DUE_INDEX`: `0` the walk, `turns`
+/// and `audit` theirs, anything else (unset included) the due index.
+fn due_way_of(value: Option<&str>) -> DueWay {
+    match value.map(str::trim) {
+        Some("0") => DueWay::Walk,
+        Some("turns") => DueWay::Turns,
+        Some("audit") => DueWay::Audit,
+        _ => DueWay::Index,
+    }
+}
+
+/// Whether the queues keep the due index at all: unless the switch is `0`,
+/// or named in `VICTORY_AB` (then from the start, so that it is whole whenever
 /// the switch comes on). Off, the queue does nothing more than before.
 fn due_index_kept() -> bool {
     static KEPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -2403,7 +2433,7 @@ fn due_index_kept() -> bool {
         if crate::ab::bit("VICTORY_TEX_DUE_INDEX").is_some() {
             return true;
         }
-        std::env::var_os("VICTORY_TEX_DUE_INDEX").is_some_and(|v| v == "1")
+        due_way_of(std::env::var("VICTORY_TEX_DUE_INDEX").ok().as_deref()) != DueWay::Walk
     })
 }
 
@@ -2412,10 +2442,51 @@ fn due_index_kept() -> bool {
 /// looked at, slots in the queues (what a walk looks at), nanoseconds.
 static DUE_PASSES: [[std::sync::atomic::AtomicU64; 4]; 2] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 4] }; 2];
 
+/// `VICTORY_TEX_DUE_INDEX=audit`, since the start: passes compared, passes
+/// whose due slots, census or order differed between the walk and the due
+/// index, and the slots that differed (in one and not the other, or in
+/// another place of the order).
+pub(crate) static DUE_AUDIT: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// What the audit counts of one pass ([`DUE_AUDIT`]): the walk's due slots
+/// and census against the index's, both taken under the same locks, and the
+/// order each gives ([`TextureQueue::in_order`], `max`). The slots that
+/// differ (0: none).
+fn due_differences(walk: &Due, walk_census: &[u64; 5], index: &Due, index_census: &[u64; 5], max: usize) -> (u64, bool) {
+    let sorted = |due: &Due| {
+        let mut due = due.clone();
+        for kind in &mut due {
+            kind.sort_unstable();
+        }
+        due
+    };
+    let (a, b) = (sorted(walk), sorted(index));
+    let mut slots = 0u64;
+    for (a, b) in a.iter().zip(&b) {
+        // In one and not the other (both sorted).
+        let (mut i, mut j) = (0, 0);
+        while i < a.len() || j < b.len() {
+            match (a.get(i), b.get(j)) {
+                (Some(x), Some(y)) if x == y => (i, j) = (i + 1, j + 1),
+                (Some(x), Some(y)) if x < y => (slots, i) = (slots + 1, i + 1),
+                (Some(_), Some(_)) => (slots, j) = (slots + 1, j + 1),
+                (Some(_), None) => (slots, i) = (slots + 1, i + 1),
+                _ => (slots, j) = (slots + 1, j + 1),
+            }
+        }
+    }
+    let census = walk_census != index_census;
+    if slots == 0 && max != 0 {
+        let (x, y) = (TextureQueue::in_order(a, max), TextureQueue::in_order(b, max));
+        slots += x.iter().zip(&y).filter(|(x, y)| x != y).count() as u64 + x.len().abs_diff(y.len()) as u64;
+    }
+    (slots, census)
+}
+
 /// One collection of due slots (`indexed`: by the due index) looked at
-/// `walked` slots of `queued`, in `took`. Every five seconds a line, when
-/// `VICTORY_TEX_DUE_INDEX` is set (to anything: `0` gives the walk's own
-/// figures) or `VICTORY_AB` names it.
+/// `walked` slots of `queued`, in `took`. Every five seconds a line while
+/// the due index is kept (the default), when `VICTORY_TEX_DUE_INDEX` is set
+/// (to anything: `0` gives the walk's own figures) or `VICTORY_AB` names it.
 fn note_due_pass(indexed: bool, walked: u64, queued: u64, took: std::time::Duration) {
     use std::sync::atomic::Ordering::Relaxed;
     static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -2449,7 +2520,13 @@ fn note_due_pass(indexed: bool, walked: u64, queued: u64, took: std::time::Durat
             ns as f64 / per / 1e6
         )
     };
-    tracing::info!("texture due slots: walk: {}; due index: {}", text(0), text(1));
+    let [audited, differing, slots, census] = [0, 1, 2, 3].map(|k| DUE_AUDIT[k].load(Relaxed));
+    tracing::info!(
+        "texture due slots (VICTORY_TEX_DUE_INDEX={:?}): walk: {}; due index: {}; audit since the start: {audited} passes compared, {differing} differed ({slots} slots, {census} censuses)",
+        due_way(),
+        text(0),
+        text(1)
+    );
 }
 
 /// A bit for each slot of a heap's [`TextureQueue`], changed under its lock
@@ -2682,7 +2759,7 @@ impl TextureQueue {
 
     /// [`TextureQueue::in_order`] with the two kinds in turns, a slot looked
     /// at before first, then one never looked at, and so on
-    /// (`VICTORY_TEX_DUE_INDEX=1`). Each kind keeps its own order. (After
+    /// (`VICTORY_TEX_DUE_INDEX=turns`). Each kind keeps its own order. (After
     /// jaxe's `fair_due`: with all the slots looked at before first, a
     /// backlog of thousands streaming in a part at a time filled every pass
     /// in the opening cutscene, and slots never looked at waited 300 to
@@ -2938,17 +3015,28 @@ impl TextureShards {
     /// one queue would serve them ([`TextureQueue::in_order`]), and the
     /// census of all ([`TextureQueue::census`]).
     fn due(&self, frame: u64, max: usize) -> (Vec<(u32, u64)>, [u64; 5]) {
-        self.due_by(frame, max, due_index())
+        self.due_by(frame, max, due_way())
     }
 
-    /// [`TextureShards::due`]; `index`: from the due index, served in turns
-    /// ([`due_index`]), where a shard keeps it.
-    fn due_by(&self, frame: u64, max: usize, index: bool) -> (Vec<(u32, u64)>, [u64; 5]) {
+    /// [`TextureShards::due`] the way `way` says ([`DueWay`]): from the due
+    /// index where a shard keeps it, or by the walk.
+    fn due_by(&self, frame: u64, max: usize, way: DueWay) -> (Vec<(u32, u64)>, [u64; 5]) {
         let began = std::time::Instant::now();
+        let index = matches!(way, DueWay::Index | DueWay::Turns);
         let mut due = Due::default();
         let mut census = [0u64; 5];
         let mut walked = 0u64;
         let mut indexed = false;
+        let add = |census: &mut [u64; 5], c: [u64; 5]| {
+            for (sum, n) in census.iter_mut().zip(c).take(4) {
+                *sum += n;
+            }
+            census[4] = census[4].max(c[4]);
+        };
+        // `audit`: the index's due slots and census beside the walk's, under
+        // the same lock of each shard; its looks and the two ways' times.
+        let mut beside: Option<(Due, [u64; 5])> = (way == DueWay::Audit).then(Default::default);
+        let (mut looked, mut walk_ns, mut index_ns, mut all_indexed) = (0u64, 0u64, 0u64, true);
         self.each(|textures| {
             let c = if index && textures.indexed {
                 indexed = true;
@@ -2956,16 +3044,42 @@ impl TextureShards {
                 // (It looks at the due ones alone.)
                 walked += c[1];
                 c
+            } else if let Some((other, other_census)) = beside.as_mut() {
+                let at = std::time::Instant::now();
+                walked += textures.slots.len() as u64;
+                let c = textures.due_and_census(frame, max != 0, &mut due);
+                walk_ns += at.elapsed().as_nanos() as u64;
+                let at = std::time::Instant::now();
+                if textures.indexed {
+                    let i = textures.due_and_census_indexed(frame, max != 0, other);
+                    looked += i[1];
+                    add(other_census, i);
+                } else {
+                    all_indexed = false;
+                }
+                index_ns += at.elapsed().as_nanos() as u64;
+                c
             } else {
                 walked += textures.slots.len() as u64;
                 textures.due_and_census(frame, max != 0, &mut due)
             };
-            for (sum, n) in census.iter_mut().zip(c).take(4) {
-                *sum += n;
-            }
-            census[4] = census[4].max(c[4]);
+            add(&mut census, c);
         });
-        let order = if index { TextureQueue::in_turns(due, max) } else { TextureQueue::in_order(due, max) };
+        if let Some((other, other_census)) = beside.filter(|_| all_indexed) {
+            use std::sync::atomic::Ordering::Relaxed;
+            let (slots, census_differs) = due_differences(&due, &census, &other, &other_census, max);
+            DUE_AUDIT[0].fetch_add(1, Relaxed);
+            if slots > 0 || census_differs {
+                DUE_AUDIT[1].fetch_add(1, Relaxed);
+                DUE_AUDIT[2].fetch_add(slots, Relaxed);
+                DUE_AUDIT[3].fetch_add(u64::from(census_differs), Relaxed);
+            }
+            note_due_pass(false, walked, census[0], std::time::Duration::from_nanos(walk_ns));
+            note_due_pass(true, looked, census[0], std::time::Duration::from_nanos(index_ns));
+            // (The walk's, served as before.)
+            return (TextureQueue::in_order(due, max), census);
+        }
+        let order = if way == DueWay::Turns { TextureQueue::in_turns(due, max) } else { TextureQueue::in_order(due, max) };
         note_due_pass(indexed, walked, census[0], began.elapsed());
         (order, census)
     }
@@ -6387,6 +6501,25 @@ impl HostHeap {
             return Some(6);
         }
         None
+    }
+
+    /// Round bindC, the bind census only: for slot `index` made from another
+    /// record than `words` (`None` otherwise), whether that record's view is
+    /// the view `words` names (`Some(None)`: either is no view now). A
+    /// record written again for the same view would need only its key.
+    #[cold]
+    pub(crate) fn shown_view_same(&self, index: u32, words: [u32; 3]) -> Option<Option<bool>> {
+        if self.not_made_from(index, words) != Some(4) {
+            return None;
+        }
+        let shown = self.made.get(index).unwrap_or(0);
+        let [_, i, generation] = words;
+        let old = view_at(shown as u32, (shown >> 32) as u32);
+        let new = view_at(i, generation);
+        Some(match (old, new) {
+            (Some(old), Some(new)) => Some(old == new),
+            _ => None,
+        })
     }
 
     /// [`HostHeap::made_from`] but for whether the record is still live:
@@ -10292,8 +10425,11 @@ mod tests {
             assert_eq!(walked, taken, "frame {frame}");
             assert_eq!(TextureQueue::in_order(walked.clone(), max), TextureQueue::in_order(taken, max));
             let served = TextureQueue::in_turns(walked, max);
-            assert_eq!(shards.due_by(frame, max, true), (served.clone(), c), "frame {frame}");
-            assert_eq!(shards.due_by(frame, max, false), (walk.due(frame, max), c), "frame {frame}");
+            assert_eq!(shards.due_by(frame, max, DueWay::Turns), (served.clone(), c), "frame {frame}");
+            assert_eq!(shards.due_by(frame, max, DueWay::Walk), (walk.due(frame, max), c), "frame {frame}");
+            // `1`: the index's slots in the walk's order; `audit`: the walk's.
+            assert_eq!(shards.due_by(frame, max, DueWay::Index), (walk.due(frame, max), c), "frame {frame}");
+            assert_eq!(shards.due_by(frame, max, DueWay::Audit), (walk.due(frame, max), c), "frame {frame}");
             // What the pass reports of what it was handed.
             for (n, &(slot, write)) in served.iter().enumerate() {
                 let fate = next(7);
@@ -10326,7 +10462,7 @@ mod tests {
         assert_eq!(index.by_due.len(), index.slots.len());
     }
 
-    /// In turns (`VICTORY_TEX_DUE_INDEX=1`), slots never looked at are
+    /// In turns (`VICTORY_TEX_DUE_INDEX=turns`), slots never looked at are
     /// served beside those looked at before even when more of the latter
     /// are due than a pass takes; each kind keeps its own order.
     #[test]
@@ -10353,6 +10489,83 @@ mod tests {
         assert_eq!(order(&q, 4), [6, 13, 5, 10]);
         assert_eq!(order(&q, 100), [6, 13, 5, 10, 4, 12, 3, 11, 2, 1]);
         assert_eq!(order(&q, 0), Vec::<u32>::new());
+    }
+
+    /// The due index (`VICTORY_TEX_DUE_INDEX=1`): a slot due now is found
+    /// and one due later is not, until its frame; a slot queued again
+    /// (written anew, news of its memory, a look that found nothing, held
+    /// back and given room) is found from its new frame alone, and once; one
+    /// taken out is not found. At every step as the walk finds them.
+    #[test]
+    fn the_due_index_finds_what_is_due_and_nothing_else() {
+        let mut q = TextureQueue { indexed: true, ..Default::default() };
+        let due = |q: &TextureQueue, frame: u64| -> Vec<u32> {
+            let (mut d, mut w) = (Due::default(), Due::default());
+            let c = q.due_and_census_indexed(frame, true, &mut d);
+            assert_eq!(q.due_and_census(frame, true, &mut w), c, "frame {frame}");
+            assert_eq!(due_differences(&w, &c, &d, &c, 64), (0, false), "frame {frame}");
+            let mut slots: Vec<u32> = d.iter().flatten().map(|e| e.1).collect();
+            slots.sort_unstable();
+            assert_eq!(slots.len() as u64, c[1]);
+            slots
+        };
+        let write = |q: &TextureQueue, slot: u32| q.slots[&slot].write;
+        // Due now, and due later (a table's slot).
+        q.written(1, 10, 10, false);
+        q.written(2, 10, 15, false);
+        assert_eq!(due(&q, 9), Vec::<u32>::new());
+        assert_eq!(due(&q, 10), [1]);
+        assert_eq!(due(&q, 14), [1]);
+        assert_eq!(due(&q, 15), [1, 2]);
+        // A look that found nothing: due again a frame on, not now.
+        q.later(1, write(&q, 1), 10, 16);
+        assert_eq!(due(&q, 10), Vec::<u32>::new());
+        assert_eq!(due(&q, 11), [1]);
+        // Written again, due later: from its new frame alone, and once.
+        q.written(1, 12, 20, false);
+        assert_eq!(due(&q, 19), [2]);
+        assert_eq!(due(&q, 20), [1, 2]);
+        assert_eq!(q.by_due.len(), q.slots.len());
+        // News of its memory makes it due sooner, still once.
+        q.changed(1, 13, 14);
+        assert_eq!(due(&q, 14), [1]);
+        assert_eq!(q.by_due.len(), 2);
+        // Held back for lack of room until frame 100; room at 50.
+        let w2 = write(&q, 2);
+        q.hold(2, w2, 100);
+        assert_eq!(due(&q, 50), [1]);
+        assert_eq!(q.room(50), 1);
+        assert_eq!(due(&q, 50), [1, 2]);
+        // Taken out: served, or removed.
+        q.remove(1);
+        assert_eq!(due(&q, u64::MAX), [2]);
+        q.done(2, w2);
+        assert_eq!(due(&q, u64::MAX), Vec::<u32>::new());
+        assert!(q.by_due.is_empty() && q.slots.is_empty());
+        assert_eq!(q.kinds, [0; 3]);
+    }
+
+    /// The audit of the due index (`VICTORY_TEX_DUE_INDEX=audit`) finds no
+    /// difference where there is none, and counts one made.
+    #[test]
+    fn the_due_audit_counts_differences() {
+        let mut q = TextureQueue { indexed: true, ..Default::default() };
+        for slot in 0..20u32 {
+            q.written(slot, 1, u64::from(slot % 3), false);
+        }
+        let (mut walk, mut index) = (Due::default(), Due::default());
+        let c = q.due_and_census(1, true, &mut walk);
+        let i = q.due_and_census_indexed(1, true, &mut index);
+        assert_eq!(due_differences(&walk, &c, &index, &i, 8), (0, false));
+        index[1].pop();
+        let mut short = i;
+        short[1] -= 1;
+        assert_eq!(due_differences(&walk, &c, &index, &short, 8), (1, true));
+        assert_eq!(due_way_of(None), DueWay::Index);
+        assert_eq!(due_way_of(Some("0")), DueWay::Walk);
+        assert_eq!(due_way_of(Some("1")), DueWay::Index);
+        assert_eq!(due_way_of(Some("turns")), DueWay::Turns);
+        assert_eq!(due_way_of(Some("audit")), DueWay::Audit);
     }
 
     /// Slots held back for lack of room on the card are not handed out
@@ -10934,6 +11147,52 @@ mod tests {
         assert_eq!(heap.constant_kept(1, handle, [0, 1, 2], &buffer, gpu, address, 256), ConstantKept::Refused);
         assert_eq!(heap.constant_kept(heap.count, handle, words, &buffer, gpu, address, 256), ConstantKept::Refused);
         assert!(!ConstantKept::Refused.done() && !ConstantKept::Rewritten.done());
+    }
+
+    /// Round bindC (`VICTORY_KEPT_QUICK`): a kept constant buffer's entry
+    /// ends without the mirror only while its slot is made from the record
+    /// read now (`made_from`), and the mirror then finds it so and changes
+    /// nothing; a record the title wrote again (another view, or the same
+    /// view under another record) is the mirror's. The census tells the two
+    /// apart (`shown_view_same`).
+    #[test]
+    fn a_kept_constant_buffer_ends_quick_only_while_made_from_its_record() {
+        let _one = crate::watch::one_test_at_a_time();
+        let Some(heap) = HostHeap::new(false, 8) else { return };
+        if !quick_mirror() {
+            return;
+        }
+        let memory = vec![0u8; 3 << 16];
+        let mut slots = [[0u32; 8]; 4];
+        let Some((address, _buffer, _gpu, words)) = constant_record(&memory, 0, 256, &mut slots[0]) else { return };
+        let handle = slots[0].as_mut_ptr() as u64;
+        assert!(!heap.made_from(3, words), "not made yet: the mirror's");
+        assert_eq!(heap.shown_view_same(3, words), None, "not made from another record");
+        assert_eq!(heap.mirror(3, handle, true), Some(View::Constant(address, 256)));
+        assert!(heap.made_from(3, words));
+        let key = heap.made.get(3);
+        // What the shortcut leaves out: the mirror finds the slot made from
+        // the record and changes nothing.
+        assert_eq!(heap.mirror(3, handle, true), Some(View::Constant(address, 256)));
+        assert_eq!(heap.made.get(3), key);
+        assert!(heap.made_from(3, words));
+        // The same view written again under another record: not made from it.
+        crate::descriptor::record(handle, View::Constant(address, 256));
+        // SAFETY: the slot just written.
+        let again = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+        if again != words {
+            assert!(!heap.made_from(3, again));
+            assert_eq!(heap.shown_view_same(3, again), Some(Some(true)));
+        }
+        // Another view: not made from it either, and told apart.
+        crate::descriptor::record(handle, View::Constant(address + 256, 256));
+        // SAFETY: as above.
+        let other = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+        assert!(!heap.made_from(3, other));
+        assert!(matches!(heap.shown_view_same(3, other), Some(Some(false)) | Some(None)));
+        // The mirror makes it from the new record; then it is made from that one.
+        assert_eq!(heap.mirror(3, handle, true), Some(View::Constant(address + 256, 256)));
+        assert!(heap.made_from(3, other));
     }
 
     /// A record the title rewrote after the caller read it is left to the

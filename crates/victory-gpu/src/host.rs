@@ -1772,6 +1772,9 @@ fn create() -> windows::core::Result<Host> {
         // AMD Anti-Lag 2's interface on it (`VICTORY_ANTILAG2=1`; nothing
         // without it).
         crate::antilag::device_made(&device);
+        // `VICTORY_SAMPLER_ORDER=1`: the static samplers of the list, made
+        // before any pipeline (`crate::pipeline::samplers`).
+        crate::pipeline::samplers::prime(&device);
         // Before anything is made with it (`VICTORY_RECORD`).
         #[cfg(feature = "diagnostics")]
         crate::replay::record::from_env(&device);
@@ -5507,6 +5510,21 @@ fn cpu_reads(runs: &[&HostList], mut read: impl FnMut(&'static str, usize, usize
     }
 }
 
+/// The title memory the steps of `runs` done on the CPU write (what, where,
+/// how many bytes): the title's buffer copies, and those done at their place
+/// (whose destination title memory takes on the CPU as well).
+fn cpu_writes(runs: &[&HostList], mut write: impl FnMut(&'static str, usize, usize)) {
+    for list in runs {
+        for step in &list.deferred().copies {
+            match step {
+                &Step::Copy(dst, _, len) => write("a buffer copy's destination", dst, len),
+                Step::Placed(p) => write("a buffer copy's destination at its place", p.dst, p.len),
+                _ => {}
+            }
+        }
+    }
+}
+
 /// Which step of `runs` reads what `written` holds, for [`JOIN_READS`]; the
 /// first ones are said with the ranges (which title memory the title's
 /// shaders write that a later part's step on the CPU reads).
@@ -6185,6 +6203,7 @@ fn late_line(frames: f64) {
         }
     }
     crate::land::log(frames);
+    crate::pipeline::samplers::line();
     if place::on() {
         let t: Vec<f64> = place::STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
         tracing::info!(
@@ -6230,6 +6249,28 @@ fn late_line(frames: f64) {
             ms(6),
             ms(4),
             u[8],
+        );
+        // `VICTORY_UNDER_QUICK` (`crate::shadow::under_quick`); counted always.
+        let q = crate::shadow::under_quick_stats().map(|n| n as f64 / frames);
+        tracing::info!(
+            "of those, by copy (in the card's memory | the others) per frame: {:.1} | {:.1} stale pages, {:.1} | {:.1} still stale \
+             once the locks were taken, {:.2} | {:.2} ms waiting for the locks, {:.1} | {:.1} merges that put something in; \
+             looks with no lock (VICTORY_UNDER_QUICK={}): {:.2} ms, {:.1} pages found as held, {:.1} merges left out, {:.2} \
+             merges that put in what a look found as held ({:.0} bytes)",
+            q[0],
+            q[1],
+            q[2],
+            q[3],
+            q[4] / 1e6,
+            q[5] / 1e6,
+            q[6],
+            q[7],
+            crate::shadow::under_quick(),
+            q[8] / 1e6,
+            q[9],
+            q[10],
+            q[11],
+            q[12],
         );
     }
 }
@@ -8012,14 +8053,23 @@ impl Host {
     /// title memory again from here on, kept so. Whether any was.
     fn card_all_reads(&self, runs: &[&HostList]) -> bool {
         let began = std::time::Instant::now();
-        let mut reads: Vec<(&'static str, usize, usize)> = Vec::new();
+        let mut reads: Vec<(&'static str, usize, usize, bool)> = Vec::new();
         // (Only reads that may meet owned memory, by a look at the owned
         // stretches without the rule's lock: most submissions have none.)
         cpu_reads(runs, |what, at, len| {
             if crate::cardall::may_own(at, len) {
-                reads.push((what, at, len));
+                reads.push((what, at, len, false));
             }
         });
+        // `VICTORY_CARD_OWNS_ALL_STEPS` (round H): and the steps that write
+        // title memory on the CPU, as they read it.
+        if crate::cardall::steps_write() {
+            cpu_writes(runs, |what, at, len| {
+                if crate::cardall::may_own(at, len) {
+                    reads.push((what, at, len, true));
+                }
+            });
+        }
         let units = crate::cardall::steps_meet(&reads);
         crate::cardall::steps_spent(began);
         if units.is_empty() {
@@ -11314,6 +11364,7 @@ impl HostList {
                     batch.title_written();
                     crate::port::copied(dst, src, len);
                     crate::cardclass::moved(crate::cardclass::COPIES, src, len);
+                    crate::heapcensus::step(crate::heapcensus::Source::Copy, src, len);
                     // Renderer port #7: into a heap's records, the rounds
                     // asked earlier did not see it.
                     if crate::descriptor::in_shader_heap(dst, len) {
@@ -11346,6 +11397,7 @@ impl HostList {
                         continue;
                     }
                     crate::cardclass::moved(crate::cardclass::COPIES, src, len);
+                    crate::heapcensus::step(crate::heapcensus::Source::Fill, src, len);
                     if wide_fills() {
                         batch.fills.push((dst, src, len));
                         bytes += len as u64;
@@ -11372,6 +11424,7 @@ impl HostList {
                     // (The source's bytes are kept for a copy title memory
                     // does not take now, `early::forward`.)
                     crate::cardclass::moved(crate::cardclass::COPIES, p.src, p.len);
+                    crate::heapcensus::step(crate::heapcensus::Source::Placed, p.src, p.len);
                     let (taken, read) = p.prepare(free, !free && early::forward());
                     if let Some(bytes) = taken {
                         batch.placed.push((p.shadow.clone(), p.dst, bytes));
@@ -13571,6 +13624,10 @@ struct Presenter {
     /// Presents ask to be shown at once (`DXGI_PRESENT_ALLOW_TEARING`); off
     /// for the rest of the run once such a present is refused.
     presents_tearing: bool,
+    /// `VICTORY_PRESENT_ALIGN=1` where it applies: presents paced to a
+    /// whole number of refreshes, the frame clock locked to the display
+    /// ([`crate::present_align`]); `None`: as before.
+    align: Option<crate::present_align::Align>,
 }
 
 /// `VICTORY_TEARING=1` (off by default): the swap chain lets a frame be
@@ -13815,6 +13872,12 @@ impl Meter {
             crate::cardall::log(frames);
             // Buffer classes (`VICTORY_CARD_CLASS`): every 5 s, nothing without.
             crate::cardclass::log(frames);
+            // Where the title memory copies read (`VICTORY_HEAP_CENSUS`):
+            // every 5 s, nothing without.
+            crate::heapcensus::log(frames);
+            // What holds the working set (`VICTORY_MEM_CENSUS`): every 10 s,
+            // nothing without.
+            crate::wccensus::log();
             // What the refreshes copied against what was told
             // (`VICTORY_SYNC_TELL_COUNT` and its kin): every 5 s, nothing without.
             crate::synctell::log(frames);
@@ -14556,6 +14619,14 @@ impl Host {
             let mut showing = crate::timeline::span("the host's Present");
             // (Timed for the frame generation line, only with generation on.)
             let present_began = crate::framegen::timing().then(std::time::Instant::now);
+            // (When the present came, for the present-to-screen times.)
+            let called_at = crate::shown::counter_now();
+            // `VICTORY_PRESENT_ALIGN`: held until the refresh before its
+            // slot (not for a present with a generated frame); off, nothing.
+            if let Some(a) = p.align.as_mut() {
+                a.before_present(&p.swap_chain, generated);
+            }
+            let align_began = p.align.is_some().then(std::time::Instant::now);
             let mut status = p.swap_chain.Present(SYNC_INTERVAL, present_flags(SYNC_INTERVAL, p.presents_tearing));
             if status.is_err() && p.presents_tearing {
                 // Refused (DXGI_ERROR_INVALID_CALL: the window went full
@@ -14568,12 +14639,15 @@ impl Host {
                 status = p.swap_chain.Present(SYNC_INTERVAL, present_flags(SYNC_INTERVAL, false));
             }
             let presented_in = present_began.map(|t| t.elapsed());
+            if let (Some(a), Some(began)) = (p.align.as_mut(), align_began) {
+                a.after_present(&p.swap_chain, called_at, began.elapsed(), status.is_ok());
+            }
             // The tick meter's end of a frame (`VICTORY_TICK_METER`,
             // `VICTORY_ANTILAG2`; off: one relaxed load).
             crate::tick_meter::presented();
             // (Round 27, `VICTORY_SHOWN_INTERVALS=1`: what the screen shows,
             // from the swap chain's statistics; off: one relaxed load.)
-            crate::shown::after_present(&p.swap_chain, status.is_ok());
+            crate::shown::after_present(&p.swap_chain, status.is_ok(), called_at);
             showing.next("the frame meter");
             if status == windows::Win32::Foundation::S_OK {
                 if let Some(fg) = p.framegen.as_mut() {
@@ -14675,6 +14749,7 @@ impl Host {
             }
             let copy = self.new_list()?;
             copy.close();
+            let align = crate::present_align::Align::new(&swap_chain, hwnd, tearing);
             tracing::info!(width, height, format = format.0, client = ?client_size(hwnd), borderless = crate::borderless(), "presenting to a window");
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {
@@ -14692,6 +14767,7 @@ impl Host {
                 framegen,
                 tearing,
                 presents_tearing: tearing,
+                align,
             })
         }
     }
@@ -14948,7 +15024,8 @@ impl Host {
         if made.is_ok()
             && let Some(b) = &buffer
         {
-            crate::ledger::note(b, crate::ledger::slot_at("shared buffers", caller, false), crate::ledger::buffer_bytes(size), || {
+            let slot = crate::ledger::slot_at("shared buffers", caller, false);
+            crate::ledger::note_mapped(b, slot, crate::ledger::buffer_bytes(size), data.cast(), || {
                 format!("a shared buffer of {} MB", size >> 20)
             });
         }
@@ -15892,6 +15969,20 @@ mod refresh_tests {
     /// `VICTORY_TEST_ROUNDS`, if what is landed is noted before it is in.)
     #[test]
     fn landings_title_writes_and_light_refreshes_at_once() {
+        landings_title_writes_and_refreshes(0);
+    }
+
+    /// [`landings_title_writes_and_light_refreshes_at_once`] with the title's
+    /// bytes under shader writes looked at with no lock first
+    /// (`VICTORY_UNDER_QUICK=1`, `crate::shadow::under_quick`): a look that
+    /// finds them as the CPU side holds them while a landing puts bytes into
+    /// both loses nothing.
+    #[test]
+    fn landings_title_writes_and_quick_merges_at_once() {
+        landings_title_writes_and_refreshes(1);
+    }
+
+    fn landings_title_writes_and_refreshes(quick: u8) {
         let _one = crate::watch::one_test_at_a_time();
         use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
         assert!(crate::safecopy::on());
@@ -15987,7 +16078,7 @@ mod refresh_tests {
                 for c in &carded {
                     if c.shadow.writes_pending() {
                         let mut runs = usize::MAX;
-                        assert!(!c.shadow.merge_under_writes(c.start, c.len, &mut runs), "round {round}");
+                        assert!(!c.shadow.merge_under_writes_as(c.start, c.len, &mut runs, quick), "round {round}");
                     }
                 }
                 let mut ranges = Vec::new();

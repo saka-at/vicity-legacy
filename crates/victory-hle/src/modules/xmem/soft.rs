@@ -1401,16 +1401,13 @@ impl Behind {
         let filled = match super::window_of(&runs, self.within, self.len) {
             Some(mut window) => fill(window.bytes()).map(drop),
             None => {
-                let mut data = vec![0; self.len];
-                match fill(&mut data) {
-                    Ok(n) => {
-                        if !super::write_runs(&runs, self.within, &data[..n]) {
-                            return None;
-                        }
-                        Ok(())
-                    }
-                    Err(e) => Err(e),
-                }
+                // A buffer made for the request, or with `VICTORY_DSTORAGE_FAST`
+                // the worker's kept one ([`crate::modules::dstorage::request_buffer`]).
+                let written = crate::modules::dstorage::request_buffer(self.len, |data| match fill(data) {
+                    Ok(n) => super::write_runs(&runs, self.within, &data[..n]).then_some(Ok(())),
+                    Err(e) => Some(Err(e)),
+                });
+                written?
             }
         };
         super::tell_written(super::shown_of(&slices, self.within, self.len));

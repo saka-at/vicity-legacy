@@ -224,6 +224,36 @@ fn enabled() -> bool {
             }
         );
         if on {
+            tracing::info!(
+                "VICTORY_CARD_OWNS_ALL round H: a title write into owned memory {} (VICTORY_CARD_OWNS_ALL_WRITES); refreshes {} (VICTORY_CARD_OWNS_ALL_QUIET); units refreshes read through their guard {} (VICTORY_CARD_OWNS_ALL_STORM, {} faults a frame in {} of 64 frames); trace lines {} (VICTORY_CARD_OWNS_ALL_TRACE)",
+                if writes_fetch() {
+                    "waits for the card's bytes of its unit, which is then the title's memory for the run"
+                } else {
+                    "goes on at once (its dwords that differ from the copy's CPU side go up)"
+                },
+                if quiet() {
+                    "leave out owned memory whose guard is on"
+                } else {
+                    "take owned memory by the dwords that changed"
+                },
+                if storm() { "are given back" } else { "stay owned" },
+                STORM_FAULTS,
+                STORM_FRAMES,
+                if trace() { "on" } else { "off" },
+            );
+            tracing::info!(
+                "VICTORY_CARD_OWNS_ALL round H: a buffer copy of the title's done on the CPU into owned memory {} \
+                 (VICTORY_CARD_OWNS_ALL_STEPS)",
+                if steps_write() {
+                    "has its units fetched and given back first, as for one that reads it"
+                } else {
+                    "writes title memory only (the card keeps its own bytes there)"
+                },
+            );
+            WRITES_NOW.store(writes_fetch(), Relaxed);
+            STORM_NOW.store(storm(), Relaxed);
+            TRACE_NOW.store(trace(), Relaxed);
+            let _ = quiet();
             let _ = std::thread::Builder::new().name("victory-card-reads".into()).spawn(fetcher);
         }
         on
@@ -318,6 +348,313 @@ fn leave_most() -> usize {
 fn plain_back() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_OWNS_ALL_PLAIN_BACK").is_none_or(|v| v != "0"))
+}
+
+/// Whether `VICTORY_CARD_OWNS_ALL=1` itself is set (not the rule driven by
+/// `VICTORY_CARD_CLASS` or `VICTORY_AB` alone): round H's switches are on
+/// by default only then.
+fn owns_all_set() -> bool {
+    std::env::var_os("VICTORY_CARD_OWNS_ALL").is_some_and(|v| v == "1")
+}
+
+/// Round H's switch `name`, read once by its caller: `0` off, `1` on, unset
+/// (or anything else) on with `VICTORY_CARD_OWNS_ALL=1`.
+fn round_h(name: &str) -> bool {
+    match std::env::var(name).ok().as_deref().map(str::trim) {
+        Some("0") => false,
+        Some("1") => true,
+        _ => owns_all_set(),
+    }
+}
+
+/// `VICTORY_CARD_OWNS_ALL_WRITES` (round H, fault 1; on by default with
+/// `VICTORY_CARD_OWNS_ALL=1`, `0` off): a write of the title's code (or a
+/// library's) into owned memory, a write fault on our read guard, is made
+/// as a read is: the fault waits until the card's bytes of its unit are in
+/// title memory (and the copy's CPU side), the unit is given back and kept
+/// for the run (not on the kept list's file), and the write is made then,
+/// over the card's bytes. Before, the write went on at once and only the
+/// dwords whose value differed from the copy's CPU side went up: a value
+/// the title wrote that the CPU side held already (a counter or a flag set
+/// again to what it was before the shaders changed it on the card) never
+/// reached the card, which kept the shaders' value. Memory both the CPU and
+/// the shaders write cannot be kept on the card by the dwords.
+pub(crate) fn writes_fetch() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| round_h("VICTORY_CARD_OWNS_ALL_WRITES"))
+}
+
+/// `VICTORY_CARD_OWNS_ALL_QUIET` (round H, fault 2; on by default with
+/// `VICTORY_CARD_OWNS_ALL=1` and [`writes_fetch`], `0` off; never with view
+/// memory owned): refreshes leave out owned memory whose read guard is on,
+/// all of it, since it was owned: neither read nor compared nor opened.
+/// The title's CPU cannot write a guarded page without a fault, and a write
+/// fault gives the unit back ([`writes_fetch`]); the kernel's accesses give
+/// it back first ([`kernel_access`]). What is fresh (owned since the last
+/// refresh of it, [`FRESH`]: the title may have written it before the guard
+/// went on) or has no guard now (a fault's page until it is guarded again,
+/// opened by the kernel late, forgotten) is taken by the dwords that
+/// changed, as before. (The opening scene refreshed 45 MB a frame of owned
+/// memory so, every page told written by the kernel's asking and none with
+/// a byte changed, 24 ms threads together and 20 ms taking guards off and on.)
+pub(crate) fn quiet() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| writes_fetch() && !own_views() && round_h("VICTORY_CARD_OWNS_ALL_QUIET"))
+}
+
+/// `VICTORY_CARD_OWNS_ALL_STORM` (round H, fault 3; on by default with
+/// `VICTORY_CARD_OWNS_ALL=1`, `0` off): an owned unit that refreshes of ours
+/// read through its read guard, a fault a page ([`STORM_FAULTS`] or more in
+/// a frame, in [`STORM_FRAMES`] of the last 64), is given back (fetched whole
+/// with the next submission) and kept for the run. Such a refresh is of
+/// another copy that lies over the unit and declares no writes there, found
+/// by the look through every [`RECHECK_FRAMES`] frames only: until then it
+/// read the title's older bytes, a fault each page (round 32, Chapter 3
+/// with `VICTORY_CARD_CLASS=1`: 9,707 faults a frame, copies 59 ms).
+pub(crate) fn storm() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| round_h("VICTORY_CARD_OWNS_ALL_STORM"))
+}
+
+/// `VICTORY_CARD_OWNS_ALL_STEPS` (round H, fault 1; on by default with
+/// `VICTORY_CARD_OWNS_ALL=1`, `0` off): a step of a submission done on the
+/// CPU that writes owned memory (the title's buffer copy, `Step::Copy`, and a
+/// copy at its place, `Step::Placed`, into title memory) has the units it
+/// writes fetched and given back before the steps run, as one that reads
+/// them ([`steps_meet`]). Without it the copy writes title memory only: the
+/// card keeps the shaders' bytes there, and its bytes equal to what the
+/// copy's CPU side held never go up (round H trace, Chapter 3: a copy of ours
+/// wrote owned pages from the frame after they were owned on, frames
+/// 1975-1995; the runs that lost the device lost it in frames 1956-1977).
+pub(crate) fn steps_write() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| round_h("VICTORY_CARD_OWNS_ALL_STEPS"))
+}
+
+/// `VICTORY_CARD_OWNS_ALL_PENDING` (round H, fault 1; on by default with
+/// `VICTORY_CARD_OWNS_ALL=1`, `0` off): a unit that a submission in the air
+/// may still write (`Shadow::writes_pending_in`) is not decided: it stays
+/// undecided, and a later declaration over it decides it once none does
+/// (the rule by unit; not `VICTORY_CARD_CLASS`'s). (Round H trace, Chapter 3: the load that lost the device owned 5 copies
+/// while a submission in the air could still write them, two of them 2 MB
+/// copies no load that went on owned; the loads that went on owned 0 to 2
+/// so; the device hung within two frames of the first ownership, 26
+/// submissions sent ahead.)
+pub(crate) fn pending_wait() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| round_h("VICTORY_CARD_OWNS_ALL_PENDING"))
+}
+
+/// [`pending_wait`]'s rule (with `on`): of `units` of `copy`, those no
+/// submission in the air may still write; the others are counted and left
+/// undecided.
+fn not_pending(copy: &Shadow, units: Vec<(u64, u64)>, on: bool) -> Vec<(u64, u64)> {
+    if !on || !copy.writes_pending() {
+        return units;
+    }
+    let (left, free): (Vec<(u64, u64)>, Vec<(u64, u64)>) =
+        units.into_iter().partition(|&(a, b)| copy.writes_pending_in(a as usize, b as usize));
+    COUNTS[PENDING_LEFT].fetch_add(left.len() as u64, Relaxed);
+    free
+}
+
+/// [`writes_fetch`] and [`storm`] as the fault handler asks them: set
+/// once the rule is in force (no allocation, no first reading of the
+/// environment, in the handler).
+static WRITES_NOW: AtomicBool = AtomicBool::new(false);
+static STORM_NOW: AtomicBool = AtomicBool::new(false);
+static TRACE_NOW: AtomicBool = AtomicBool::new(false);
+
+/// [`trace`], for the fault handler.
+pub(crate) fn trace_now() -> bool {
+    TRACE_NOW.load(Relaxed)
+}
+
+/// [`writes_fetch`], for the fault handler.
+pub(crate) fn writes_fetch_now() -> bool {
+    WRITES_NOW.load(Relaxed)
+}
+
+/// [`storm`], for the fault handler.
+pub(crate) fn storm_now() -> bool {
+    STORM_NOW.load(Relaxed)
+}
+
+const STORM_FAULTS: u32 = 16;
+const STORM_FRAMES: u32 = 2;
+
+/// `VICTORY_CARD_OWNS_ALL_TRACE=1` (off by default): lines for round H's
+/// questions, the first so many of each: stretches newly owned (frame, copy,
+/// whether a submission in the air may still write them), title writes
+/// into owned memory (where, by whom), units given back for refresh faults;
+/// and whether a wait for a memory value waits on owned memory
+/// ([`owns_at`]).
+pub(crate) fn trace() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_OWNS_ALL_TRACE").is_some_and(|v| v == "1"))
+}
+
+/// Whether title memory at `at` is owned now (from what is published, no
+/// lock of the state's).
+pub(crate) fn owns_at(at: u64) -> bool {
+    if !ANY.load(Relaxed) {
+        return false;
+    }
+    let now = OWNED_NOW.read().unwrap_or_else(|e| e.into_inner());
+    let i = now.partition_point(|r| r.1 <= at);
+    now.get(i).is_some_and(|r| r.0 <= at)
+}
+
+/// Owned stretches not taken by the dwords since they were owned ([`quiet`]):
+/// first address, end, copy number. A refresh by the dwords of one takes it
+/// out ([`fresh_taken`]).
+static FRESH: Mutex<Vec<(u64, u64, u64)>> = Mutex::new(Vec::new());
+
+/// `[from, to)` of copy `id` was taken by the dwords (a refresh that began
+/// after it was owned): it is fresh no longer.
+pub(crate) fn fresh_taken(id: u64, from: usize, to: usize) {
+    if !quiet() {
+        return;
+    }
+    let (from, to) = (from as u64, to as u64);
+    let mut fresh = FRESH.lock().unwrap_or_else(|e| e.into_inner());
+    if fresh.is_empty() {
+        return;
+    }
+    let mut rest: Vec<(u64, u64, u64)> = Vec::new();
+    fresh.retain(|&(a, b, f)| {
+        if f != id || b <= from || to <= a {
+            return true;
+        }
+        if a < from {
+            rest.push((a, from, f));
+        }
+        if to < b {
+            rest.push((to, b, f));
+        }
+        false
+    });
+    fresh.extend(rest);
+}
+
+/// Intervals (in order, apart) of `base` that are not in `minus` (in order,
+/// apart).
+fn subtract(base: &[(usize, usize)], minus: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut j = 0;
+    for &(a, b) in base {
+        let mut here = a;
+        while j < minus.len() && minus[j].1 <= here {
+            j += 1;
+        }
+        let mut k = j;
+        while k < minus.len() && minus[k].0 < b {
+            let (x, y) = minus[k];
+            if x > here {
+                out.push((here, x.min(b)));
+            }
+            here = here.max(y);
+            if here >= b {
+                break;
+            }
+            k += 1;
+        }
+        if here < b {
+            out.push((here, b));
+        }
+    }
+    out
+}
+
+/// Intervals (in order, apart) in both `x` and `y` (each in order, apart).
+fn intersect(x: &[(usize, usize)], y: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let (mut i, mut j, mut out) = (0, 0, Vec::new());
+    while i < x.len() && j < y.len() {
+        let (a, b) = (x[i].0.max(y[j].0), x[i].1.min(y[j].1));
+        if a < b {
+            out.push((a, b));
+        }
+        if x[i].1 < y[j].1 {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    out
+}
+
+/// [`kept_plan`]'s rule: of `parts` (kept by the dwords, in order, apart),
+/// what lies in `owned` (by the copy now), not in `fresh` and in `intact`
+/// (its guard on) is left out (`false`); the rest is taken by the dwords
+/// (`true`). In order, covering `parts`.
+fn plan_parts(
+    parts: &[(usize, usize)],
+    owned: &[(usize, usize)],
+    fresh: &[(usize, usize)],
+    intact: &[(usize, usize)],
+) -> Vec<(usize, usize, bool)> {
+    let quiet = intersect(&subtract(&intersect(parts, owned), fresh), intact);
+    let mut out: Vec<(usize, usize, bool)> = Vec::new();
+    for (a, b) in subtract(parts, &quiet) {
+        out.push((a, b, true));
+    }
+    for (a, b) in quiet {
+        out.push((a, b, false));
+    }
+    out.sort_unstable();
+    out
+}
+
+/// `crate::shadow`'s refresh of title memory `[from, to)` of copy `id`: the
+/// parts the rule ever left on the card ([`kept_parts`]), each with whether
+/// it is taken by the dwords that changed (`true`) or left out for being
+/// owned with its guard on ([`quiet`], `false`). In order. Counted for the
+/// line with `count` (the refresh's own look; not its opening's).
+pub(crate) fn kept_plan(id: u64, from: usize, to: usize, count: bool) -> Vec<(usize, usize, bool)> {
+    let parts = kept_parts(id, from, to);
+    if parts.is_empty() || !quiet() {
+        return parts.into_iter().map(|(a, b)| (a, b, true)).collect();
+    }
+    let owned = owned_parts(id, from, to);
+    if owned.is_empty() {
+        return parts.into_iter().map(|(a, b)| (a, b, true)).collect();
+    }
+    let fresh: Vec<(usize, usize)> = {
+        let fresh = FRESH.lock().unwrap_or_else(|e| e.into_inner());
+        let mut f: Vec<(usize, usize)> = fresh
+            .iter()
+            .filter(|&&(a, b, f)| f == id && a < to as u64 && (from as u64) < b)
+            .map(|&(a, b, _)| ((a as usize).max(from), (b as usize).min(to)))
+            .collect();
+        f.sort_unstable();
+        let mut joined: Vec<(usize, usize)> = Vec::with_capacity(f.len());
+        for (a, b) in f {
+            match joined.last_mut() {
+                Some(last) if a <= last.1 => last.1 = last.1.max(b),
+                _ => joined.push((a, b)),
+            }
+        }
+        joined
+    };
+    let candidates = subtract(&intersect(&parts, &owned), &fresh);
+    let mut intact: Vec<(usize, usize)> = Vec::new();
+    for &(a, b) in &candidates {
+        intact.extend(crate::landreads::intact_runs(a, b));
+    }
+    let plan = plan_parts(&parts, &owned, &fresh, &intact);
+    let (mut quiet_bytes, mut taken_bytes) = (0u64, 0u64);
+    for &(a, b, dwords) in &plan {
+        if dwords {
+            taken_bytes += (b - a) as u64;
+        } else {
+            quiet_bytes += (b - a) as u64;
+        }
+    }
+    if count {
+        COUNTS[QUIET_BYTES].fetch_add(quiet_bytes, Relaxed);
+        COUNTS[QUIET_TAKEN].fetch_add(taken_bytes, Relaxed);
+    }
+    plan
 }
 
 /// `VICTORY_CARD_OWNS_ALL_VIEWS=1`: view memory is owned too (round 8).
@@ -779,6 +1116,9 @@ struct State {
     wants: Vec<(u64, usize, u8)>,
     /// Reads seen, for the line: page, thread, where, who. Within its room.
     sites: Vec<(u64, u32, usize, u8)>,
+    /// [`write_noted`]'s writes, told by the thread that fetches: page, who,
+    /// the instruction and the return addresses above it. Within its room.
+    noted: Vec<(u64, u8, [usize; 5])>,
     back: Vec<Back>,
     /// Kept-list lines not written to the file yet.
     to_save: Vec<String>,
@@ -827,6 +1167,8 @@ const SEEN_MOST: usize = 4096;
 struct Seen {
     written: Window,
     refreshed: Window,
+    /// Frames with [`STORM_FAULTS`] or more refreshes' faults ([`storm`]).
+    stormed: Window,
     faults: u64,
     frames: u64,
 }
@@ -868,6 +1210,7 @@ impl State {
             runs: Runs::default(),
             wants: Vec::with_capacity(WANTS),
             sites: Vec::with_capacity(SITES),
+            noted: Vec::with_capacity(NOTED),
             back: Vec::new(),
             to_save: Vec::new(),
             seeded: 0,
@@ -1138,6 +1481,7 @@ impl State {
             }
             block += BLOCK;
         }
+        let mut units = not_pending(copy, units, pending_wait());
         let (Some(&(first, _)), Some(&(_, last))) = (units.first(), units.last()) else {
             return;
         };
@@ -1195,6 +1539,7 @@ impl State {
                 self.runs.set(a, b, Some(Kind::Owned { copy: Arc::downgrade(copy), id }));
                 self.moved = true;
                 ever_add(a, b, id);
+                owned_new(copy, a, b, id, frame);
                 ANY.store(true, Relaxed);
                 COUNTS[OWNED_NEW].fetch_add((j - i) as u64, Relaxed);
                 let (pa, pb) = (a.max(from), b.min(to));
@@ -1253,6 +1598,7 @@ impl State {
                 } else {
                     self.runs.set(a, b, Some(Kind::Owned { copy: Arc::downgrade(copy), id }));
                     ever_add(a, b, id);
+                    owned_new(copy, a, b, id, frame);
                     ANY.store(true, Relaxed);
                     COUNTS[OWNED_NEW].fetch_add(1, Relaxed);
                     mine.push((a, b));
@@ -1270,6 +1616,7 @@ impl State {
             } else if crate::landreads::guard_range_all(a as usize, b as usize) {
                 self.runs.set(a, b, Some(Kind::Owned { copy: Arc::downgrade(copy), id }));
                 ever_add(a, b, id);
+                owned_new(copy, a, b, id, frame);
                 ANY.store(true, Relaxed);
                 COUNTS[OWNED_NEW].fetch_add(1, Relaxed);
                 mine.push((a, b));
@@ -1402,6 +1749,29 @@ fn ever_add(from: u64, to: u64, id: u64) {
 /// Copy `id` is gone.
 fn ever_forget(id: u64) {
     EVER.write().unwrap_or_else(|e| e.into_inner()).retain(|e| e.2 != id);
+    if quiet() {
+        FRESH.lock().unwrap_or_else(|e| e.into_inner()).retain(|e| e.2 != id);
+    }
+}
+
+/// `[from, to)` of `copy` (number `id`) was owned just now, at `frame`, its
+/// guard on: fresh until a refresh takes it by the dwords ([`quiet`]); told
+/// with [`trace`].
+fn owned_new(copy: &Arc<Shadow>, from: u64, to: u64, id: u64, frame: u64) {
+    if quiet() {
+        FRESH.lock().unwrap_or_else(|e| e.into_inner()).push((from, to, id));
+        COUNTS[FRESH_NEW].fetch_add(1, Relaxed);
+    }
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    if trace() && SAID.fetch_add(1, Relaxed) < 256 {
+        let (start, size) = copy.span();
+        tracing::info!(
+            "VICTORY_CARD_OWNS_ALL_TRACE: owned {from:#x}+{:#x} of the copy {start:#x}+{size:#x} (offset {:#x}, copy {id}) at frame {frame}; a submission in the air may still write there: {}",
+            to - from,
+            from - start,
+            if copy.writes_pending_in(from as usize, to as usize) { "yes" } else { "no" },
+        );
+    }
 }
 
 /// `[from, to)` of copy `id` left the rule and its fetch is in: its
@@ -1729,7 +2099,30 @@ pub(crate) fn owned_parts(id: u64, from: usize, to: usize) -> Vec<(usize, usize)
 }
 
 /// Since the last line.
-static COUNTS: [AtomicU64; 48] = [const { AtomicU64::new(0) }; 48];
+static COUNTS: [AtomicU64; 58] = [const { AtomicU64::new(0) }; 58];
+/// Round H: bytes of owned memory refreshes left out ([`quiet`]), and bytes
+/// of kept memory they took by the dwords all the same (fresh, unguarded, or
+/// not owned now).
+const QUIET_BYTES: usize = 48;
+const QUIET_TAKEN: usize = 49;
+/// Round H ([`writes_fetch`]): writes of the title's into owned memory whose
+/// unit's card bytes came in time, came late (the write went on over the
+/// older bytes); units given back for such a write.
+const W_IN_TIME: usize = 50;
+const W_LATE: usize = 51;
+const GIVEN_WRITE_FAULT: usize = 52;
+/// Round H ([`storm`]): units given back for refreshes' faults, and the
+/// refreshes' faults on owned units counted.
+const GIVEN_STORM: usize = 53;
+const STORM_SEEN: usize = 54;
+/// Round H ([`quiet`]): stretches newly owned and fresh.
+const FRESH_NEW: usize = 55;
+/// Round H ([`steps_write`]): units given back for a step of ours on the CPU
+/// that writes them.
+const GIVEN_STEP_WRITE: usize = 56;
+/// Round H ([`pending_wait`]): units left undecided for a submission in the
+/// air that may still write them.
+const PENDING_LEFT: usize = 57;
 /// Declarations with a part left on the card (each list once), and their
 /// bytes left on the card.
 const DECLS: usize = 0;
@@ -1824,6 +2217,19 @@ const KERNEL_UNITS: usize = 47;
 /// frames of 64 it was refreshed in, times 256, and written in).
 const WRITTEN_WANT: u8 = 255;
 const REFRESHED_WANT: u8 = 254;
+/// Added to a `Who`'s number in a want: a write of the title's, not a read
+/// ([`writes_fetch`]).
+const WRITE_WANT: u8 = 0x40;
+
+/// A want's `who` taken apart: the `Who`'s number, and whether it was a
+/// write fault ([`WRITE_WANT`]). The leave rule's wants are neither.
+fn want_who(who: u8) -> (u8, bool) {
+    match who {
+        WRITTEN_WANT | REFRESHED_WANT => (who, false),
+        w if w & WRITE_WANT != 0 => (w & !WRITE_WANT, true),
+        w => (w, false),
+    }
+}
 
 /// A declaration left `bytes` on the card (counted once per list and
 /// declared range).
@@ -1928,13 +2334,20 @@ pub(crate) struct Unit {
 /// fetches is asked for its unit, and this waits (a while at most) until the
 /// unit is given back: the read, made again, sees the card's bytes. No
 /// allocation here.
-pub(crate) fn read_fault(page: usize, who: Who, tid: u32, site: usize) {
+pub(crate) fn read_fault(page: usize, who: Who, tid: u32, site: usize, write: bool) {
     if !ANY.load(Relaxed) {
         return;
     }
     let page = page as u64;
     let began = std::time::Instant::now();
     let deadline = began + wait();
+    // (A write's want is told apart, [`WRITE_WANT`]; its counts too.)
+    let (in_time, late) = if write { (W_IN_TIME, W_LATE) } else { (IN_TIME, LATE) };
+    let stall = |done: bool| {
+        if class_rule() && !write {
+            crate::cardclass::read_stall(began.elapsed(), done);
+        }
+    };
     let mut state = lock();
     {
         let Some(st) = state.as_mut() else {
@@ -1948,33 +2361,91 @@ pub(crate) fn read_fault(page: usize, who: Who, tid: u32, site: usize) {
         }
         if !st.wants.iter().any(|w| w.0 / BLOCK == page / BLOCK) {
             if st.wants.len() >= st.wants.capacity() {
-                COUNTS[LATE].fetch_add(1, Relaxed);
-                if class_rule() {
-                    crate::cardclass::read_stall(began.elapsed(), false);
-                }
+                COUNTS[late].fetch_add(1, Relaxed);
+                stall(false);
                 return;
             }
-            st.wants.push((page, site, who as u8));
+            st.wants.push((page, site, who as u8 | if write { WRITE_WANT } else { 0 }));
         }
     }
     WANTED.notify_one();
     loop {
         let now = std::time::Instant::now();
         if now >= deadline {
-            COUNTS[LATE].fetch_add(1, Relaxed);
-            if class_rule() {
-                crate::cardclass::read_stall(began.elapsed(), false);
-            }
+            COUNTS[late].fetch_add(1, Relaxed);
+            stall(false);
             return;
         }
         state = DONE.wait_timeout(state, deadline - now).unwrap_or_else(|e| e.into_inner()).0;
         if !state.as_ref().is_some_and(|st| st.runs.owned_at(page).is_some()) {
-            COUNTS[IN_TIME].fetch_add(1, Relaxed);
-            if class_rule() {
-                crate::cardclass::read_stall(began.elapsed(), true);
-            }
+            COUNTS[in_time].fetch_add(1, Relaxed);
+            stall(true);
             return;
         }
+    }
+}
+
+/// Room of [`State::noted`].
+const NOTED: usize = 64;
+
+/// `VICTORY_CARD_OWNS_ALL_TRACE` (round H; the fault handler's): a write
+/// into owned memory that no rule of round H fetches for (a title's with
+/// [`writes_fetch`] off, or one of ours), told at once by the thread that
+/// fetches, not at the frame's end (a frame that may never end: the device
+/// lost). No fetch, no wait. `frames`: the instruction and the return
+/// addresses above it (ours), or the title's call (zeros after).
+pub(crate) fn write_noted(page: usize, who: Who, frames: [usize; 5]) {
+    if !ANY.load(Relaxed) {
+        return;
+    }
+    let page = page as u64;
+    {
+        // (Not waited for: code of ours may fault holding it.)
+        let mut state = match STATE.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return,
+        };
+        let Some(st) = state.as_mut() else {
+            return;
+        };
+        if st.runs.owned_at(page).is_none() || st.noted.len() >= st.noted.capacity() {
+            return;
+        }
+        st.noted.push((page, who as u8, frames));
+    }
+    WANTED.notify_one();
+}
+
+/// [`write_noted`]'s lines, on the thread that fetches (the first so many).
+fn tell_noted(noted: &[(u64, u8, [usize; 5])]) {
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    for &(page, who, frames) in noted {
+        if SAID.fetch_add(1, Relaxed) >= 128 {
+            return;
+        }
+        let owner = {
+            let state = lock();
+            state.as_ref().and_then(|st| st.runs.owned_at(page)).and_then(|(_, run)| match &run.kind {
+                Kind::Owned { copy, id } => copy.upgrade().map(|c| (c.span(), *id)),
+                _ => None,
+            })
+        };
+        tracing::info!(
+            "VICTORY_CARD_OWNS_ALL_TRACE: a write into owned memory no rule fetches for, noted at once: page {page:#x}{} by {} at {}, frame {}",
+            owner.map_or(String::new(), |((start, size), id)| format!(
+                " of the copy {start:#x}+{size:#x} (offset {:#x}, copy {id})",
+                page - start
+            )),
+            Who::from_u8(who).map_or("?", Who::name),
+            frames
+                .iter()
+                .filter(|&&f| f != 0)
+                .map(|&f| crate::landreads::place(f))
+                .collect::<Vec<String>>()
+                .join(" < "),
+            crate::frame::current(),
+        );
     }
 }
 
@@ -2079,12 +2550,20 @@ fn fetcher() {
     crate::cores::keep_on_fast_cores("victory-card-reads");
     loop {
         let mut state = lock();
-        let wanted: Vec<(u64, usize, u8)> = loop {
-            if state.as_ref().is_some_and(|st| !st.wants.is_empty()) {
-                break state.as_mut().map(|st| st.wants.drain(..).collect()).unwrap_or_default();
+        let (wanted, noted): (Vec<(u64, usize, u8)>, Vec<(u64, u8, [usize; 5])>) = loop {
+            if state.as_ref().is_some_and(|st| !st.wants.is_empty() || !st.noted.is_empty()) {
+                break state
+                    .as_mut()
+                    .map(|st| (st.wants.drain(..).collect(), st.noted.drain(..).collect()))
+                    .unwrap_or_default();
             }
             state = WANTED.wait(state).unwrap_or_else(|e| e.into_inner());
         };
+        if !noted.is_empty() {
+            drop(state);
+            tell_noted(&noted);
+            state = lock();
+        }
         let mut units: Vec<Unit> = Vec::new();
         if let Some(st) = state.as_ref() {
             for &(page, site, who) in &wanted {
@@ -2112,6 +2591,23 @@ fn fetcher() {
                 if units.iter().any(|u| u.from == a as usize) {
                     continue;
                 }
+                let (who, wrote) = want_who(who);
+                if wrote {
+                    static SAID: AtomicU64 = AtomicU64::new(0);
+                    if trace() && SAID.fetch_add(1, Relaxed) < 64 {
+                        let (start, size) = copy.span();
+                        tracing::info!(
+                            "VICTORY_CARD_OWNS_ALL_TRACE: a write of the title's into owned memory: page {page:#x} (unit {a:#x}+{:#x}) \
+                             of the copy {start:#x}+{size:#x} (offset {:#x}), by {} at {}, frame {}; the unit is fetched and given \
+                             back first (VICTORY_CARD_OWNS_ALL_WRITES)",
+                            b - a,
+                            page - start,
+                            Who::from_u8(who).map_or("?", Who::name),
+                            crate::landreads::place(site),
+                            crate::frame::current(),
+                        );
+                    }
+                }
                 let (what, why) = match who {
                     REFRESHED_WANT => (
                         format!(
@@ -2128,6 +2624,14 @@ fn fetcher() {
                             site >> 8
                         ),
                         GIVEN_WRITTEN,
+                    ),
+                    _ if wrote => (
+                        format!(
+                            "written by {} at {} (a write fault: fetched first, kept for the run)",
+                            Who::from_u8(who).map_or("?", Who::name),
+                            crate::landreads::place(site)
+                        ),
+                        GIVEN_WRITE_FAULT,
                     ),
                     _ => (read_by(who, site), GIVEN_READ),
                 };
@@ -2183,7 +2687,7 @@ fn given(units: &[Unit], fetched: Option<(u64, u64, u64)>) {
                 // Units that left for being refreshed or written often are
                 // kept for this run only: on the file, every copy of this
                 // length would keep them in every later run.
-                let by_rule = matches!(u.why, GIVEN_REFRESHED | GIVEN_WRITTEN);
+                let by_rule = matches!(u.why, GIVEN_REFRESHED | GIVEN_WRITTEN | GIVEN_WRITE_FAULT | GIVEN_STORM | GIVEN_STEP_WRITE);
                 for (a, b) in parts {
                     st.runs.set(a, b, Some(Kind::Kept(if by_rule { KeptBy::Left } else { KeptBy::Read })));
                     st.moved = true;
@@ -2227,9 +2731,10 @@ fn given(units: &[Unit], fetched: Option<(u64, u64, u64)>) {
     }
 }
 
-/// Of a submission's steps done on the CPU (what, address, bytes read; the
-/// caller holds the submission lock): the owned units they read.
-pub(crate) fn steps_meet(reads: &[(&'static str, usize, usize)]) -> Vec<Unit> {
+/// Of a submission's steps done on the CPU (what, address, bytes, whether
+/// it writes them, [`steps_write`]; else it reads them; the caller holds the
+/// submission lock): the owned units they read or write.
+pub(crate) fn steps_meet(reads: &[(&'static str, usize, usize, bool)]) -> Vec<Unit> {
     if !ANY.load(Relaxed) || reads.is_empty() {
         return Vec::new();
     }
@@ -2237,9 +2742,14 @@ pub(crate) fn steps_meet(reads: &[(&'static str, usize, usize)]) -> Vec<Unit> {
     let Some(st) = state.as_ref() else {
         return Vec::new();
     };
+    meet_units(st, reads)
+}
+
+/// [`steps_meet`]'s look at the state.
+fn meet_units(st: &State, reads: &[(&'static str, usize, usize, bool)]) -> Vec<Unit> {
     let mut units: Vec<Unit> = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    for &(what, at, len) in reads {
+    for &(what, at, len, writes) in reads {
         let (at, end) = (at as u64, at.saturating_add(len) as u64);
         if at >= end {
             continue;
@@ -2270,8 +2780,8 @@ pub(crate) fn steps_meet(reads: &[(&'static str, usize, usize)]) -> Vec<Unit> {
                         copy: copy.clone(),
                         from: ua as usize,
                         to: ub as usize,
-                        what: format!("read by a step of ours on the CPU ({what})"),
-                        why: GIVEN_STEP,
+                        what: format!("{} by a step of ours on the CPU ({what})", if writes { "written" } else { "read" }),
+                        why: if writes { GIVEN_STEP_WRITE } else { GIVEN_STEP },
                         who: Who::Ours as u8,
                         site: 0,
                     });
@@ -2374,6 +2884,24 @@ pub(crate) fn frame(events: &[Event]) {
             match (e.who, e.write) {
                 (Who::Refresh | Who::Landing, _) => COUNTS[MARKED].fetch_add(1, Relaxed),
                 (_, true) => {
+                    static SAID: AtomicU64 = AtomicU64::new(0);
+                    if trace() && SAID.fetch_add(1, Relaxed) < 64 {
+                        tracing::info!(
+                            "VICTORY_CARD_OWNS_ALL_TRACE: a write fault on owned memory (copy {id}): page {:#x} by {} at {}{} on \
+                             thread {} ({}), frame {frame}; VICTORY_CARD_OWNS_ALL_WRITES: {}",
+                            e.page,
+                            e.who.name(),
+                            crate::landreads::place(e.rip),
+                            e.chain
+                                .iter()
+                                .filter(|&&f| f != 0)
+                                .map(|&f| format!(" < {}", crate::landreads::place(f)))
+                                .collect::<String>(),
+                            e.tid,
+                            crate::landreads::thread_name(e.tid),
+                            if writes_fetch() { "on (the unit was fetched first, if in time)" } else { "off" },
+                        );
+                    }
                     // By unit: which the title's CPU writes, how often.
                     let block = e.page as u64 & !(BLOCK - 1);
                     if st.seen.len() < SEEN_MOST || st.seen.contains_key(&block) {
@@ -2390,6 +2918,17 @@ pub(crate) fn frame(events: &[Event]) {
                     COUNTS[WRITES].fetch_add(1, Relaxed)
                 }
                 (Who::Ours, false) => {
+                    static SAID: AtomicU64 = AtomicU64::new(0);
+                    if trace() && SAID.fetch_add(1, Relaxed) < 64 {
+                        tracing::info!(
+                            "VICTORY_CARD_OWNS_ALL_TRACE: code of ours read owned memory (copy {id}; it got the older bytes): page \
+                             {:#x} at {} on thread {} ({}), frame {frame}",
+                            e.page,
+                            crate::landreads::place(e.rip),
+                            e.tid,
+                            crate::landreads::thread_name(e.tid),
+                        );
+                    }
                     if st.sites.len() < st.sites.capacity() {
                         st.sites.push((e.page as u64, e.tid, e.rip, Who::Ours as u8));
                     }
@@ -2424,6 +2963,48 @@ pub(crate) fn frame(events: &[Event]) {
                     st.seen.entry(block).or_default().refreshed.add(frame);
                 }
                 block += BLOCK;
+            }
+        }
+        // Round H's storm rule ([`storm`]): owned units refreshes read a
+        // fault a page, often, are given back and kept for the run.
+        if storm_now() && now {
+            for (block, n) in crate::landreads::take_refresh_hits() {
+                let block = block as u64 & !(BLOCK - 1);
+                let owned: Vec<(u64, u64, Weak<Shadow>)> = st
+                    .runs
+                    .meeting_iter(block, block + BLOCK)
+                    .filter_map(|(a, b, kind)| match kind {
+                        Kind::Owned { copy, .. } => Some((a.max(block), b.min(block + BLOCK), copy.clone())),
+                        _ => None,
+                    })
+                    .collect();
+                if owned.is_empty() {
+                    continue;
+                }
+                COUNTS[STORM_SEEN].fetch_add(u64::from(n), Relaxed);
+                if n < STORM_FAULTS || !(st.seen.len() < SEEN_MOST || st.seen.contains_key(&block)) {
+                    continue;
+                }
+                let s = st.seen.entry(block).or_default();
+                s.stormed.add(frame);
+                if s.stormed.at(frame).count_ones() < STORM_FRAMES {
+                    continue;
+                }
+                st.seen.remove(&block);
+                for (a, b, copy) in owned {
+                    st.give_back(&copy, a, b, false, frame, plain_back());
+                    st.runs.set(a, b, Some(Kind::Kept(KeptBy::Left)));
+                    st.moved = true;
+                    unguard.push((a, b));
+                    COUNTS[GIVEN_STORM].fetch_add(1, Relaxed);
+                    static SAID: AtomicU64 = AtomicU64::new(0);
+                    if trace() && SAID.fetch_add(1, Relaxed) < 64 {
+                        tracing::info!(
+                            "VICTORY_CARD_OWNS_ALL_TRACE: owned {a:#x}+{:#x} given back for refreshes reading it through its guard ({n} faults in frame {frame}; VICTORY_CARD_OWNS_ALL_STORM)",
+                            b - a
+                        );
+                    }
+                }
             }
         }
         // The batches of frames before whose whole fetch is in: kept from
@@ -2742,7 +3323,15 @@ pub(crate) fn log(frames: f64) {
         c[WRITES],
         c[MARKED],
         c[OURS_READS],
-        c[GIVEN_READ] + c[GIVEN_STEP] + c[GIVEN_OTHERS] + c[GIVEN_AB] + c[GIVEN_WRITTEN] + c[GIVEN_REFRESHED],
+        c[GIVEN_READ]
+            + c[GIVEN_STEP]
+            + c[GIVEN_OTHERS]
+            + c[GIVEN_AB]
+            + c[GIVEN_WRITTEN]
+            + c[GIVEN_REFRESHED]
+            + c[GIVEN_WRITE_FAULT]
+            + c[GIVEN_STORM]
+            + c[GIVEN_STEP_WRITE],
         c[GIVEN_READ],
         c[GIVEN_STEP],
         c[GIVEN_OTHERS],
@@ -2842,6 +3431,26 @@ pub(crate) fn log(frames: f64) {
         c[LEFT_IN],
         waiting.2,
         waiting.0,
+    );
+    let fresh_now = FRESH.lock().unwrap_or_else(|e| e.into_inner()).len();
+    tracing::info!(
+        "the general rule's round H (VICTORY_CARD_OWNS_ALL): title writes into owned memory since the last line {} (the card's bytes in time {}, late {}), units given back for them {} (VICTORY_CARD_OWNS_ALL_WRITES: {}); refreshes left out {:.2} MB a frame of owned memory with its guard on, and took {:.2} MB a frame of kept memory by the dwords all the same (fresh, unguarded or not owned now; VICTORY_CARD_OWNS_ALL_QUIET: {}), stretches owned anew {} since the last line, fresh now {fresh_now}; refreshes' faults on owned units {} since the last line, units given back for them {} (VICTORY_CARD_OWNS_ALL_STORM: {}); units given back for a step of ours on the CPU that writes them {} (VICTORY_CARD_OWNS_ALL_STEPS: {}); units left undecided for a submission in the air that may still write them {} (VICTORY_CARD_OWNS_ALL_PENDING: {})",
+        c[W_IN_TIME] + c[W_LATE],
+        c[W_IN_TIME],
+        c[W_LATE],
+        c[GIVEN_WRITE_FAULT],
+        if writes_fetch() { "on" } else { "off" },
+        mb(c[QUIET_BYTES]),
+        mb(c[QUIET_TAKEN]),
+        if quiet() { "on" } else { "off" },
+        c[FRESH_NEW],
+        c[STORM_SEEN],
+        c[GIVEN_STORM],
+        if storm() { "on" } else { "off" },
+        c[GIVEN_STEP_WRITE],
+        if steps_write() { "on" } else { "off" },
+        c[PENDING_LEFT],
+        if pending_wait() { "on" } else { "off" },
     );
     // The refreshes by the dwords that changed, by 64 KiB piece: of memory
     // the copy owns now, or only ever kept; told written by whom.
@@ -3441,5 +4050,126 @@ mod tests {
                 assert_eq!(found.unwrap_or(0), t, "at {at:#x}");
             }
         }
+    }
+
+    /// Round H: intervals taken apart and together.
+    #[test]
+    fn round_h_intervals_subtract_and_intersect() {
+        let base = [(0, 10), (20, 30), (40, 50)];
+        assert_eq!(subtract(&base, &[]), base.to_vec());
+        assert_eq!(subtract(&base, &[(5, 25)]), vec![(0, 5), (25, 30), (40, 50)]);
+        assert_eq!(subtract(&base, &[(0, 10), (42, 44), (48, 60)]), vec![(20, 30), (40, 42), (44, 48)]);
+        assert_eq!(subtract(&base, &[(0, 100)]), Vec::<(usize, usize)>::new());
+        assert_eq!(subtract(&[(0, 10)], &[(2, 3), (4, 5), (9, 12)]), vec![(0, 2), (3, 4), (5, 9)]);
+        assert_eq!(intersect(&base, &[(5, 25), (45, 46)]), vec![(5, 10), (20, 25), (45, 46)]);
+        assert_eq!(intersect(&base, &[]), Vec::<(usize, usize)>::new());
+        assert_eq!(intersect(&[(0, 100)], &base), base.to_vec());
+    }
+
+    /// Round H's quiet refreshes: owned, not fresh and guarded is left out;
+    /// the rest of what is kept is taken by the dwords; together they cover
+    /// the kept parts, in order.
+    #[test]
+    fn round_h_plan_leaves_out_owned_guarded_memory_only() {
+        let parts = [(0x0000, 0x8000), (0x10000, 0x12000)];
+        // Owned: 0x1000..0x7000 and the second part; fresh 0x2000..0x3000;
+        // guarded all but 0x5000..0x6000.
+        let owned = [(0x1000, 0x7000), (0x10000, 0x12000)];
+        let fresh = [(0x2000, 0x3000)];
+        let intact = [(0x0000, 0x5000), (0x6000, 0x12000)];
+        let plan = plan_parts(&parts, &owned, &fresh, &intact);
+        assert_eq!(
+            plan,
+            vec![
+                (0x0000, 0x1000, true),
+                (0x1000, 0x2000, false),
+                (0x2000, 0x3000, true),
+                (0x3000, 0x5000, false),
+                (0x5000, 0x6000, true),
+                (0x6000, 0x7000, false),
+                (0x7000, 0x8000, true),
+                (0x10000, 0x12000, false),
+            ]
+        );
+        // Nothing owned: all by the dwords, as before.
+        assert_eq!(plan_parts(&parts, &[], &[], &intact), vec![(0x0000, 0x8000, true), (0x10000, 0x12000, true)]);
+        // Nothing guarded: all by the dwords.
+        assert_eq!(plan_parts(&parts, &owned, &[], &[]), vec![(0x0000, 0x8000, true), (0x10000, 0x12000, true)]);
+    }
+
+    /// Round H: a write fault's want is told apart from a read's and from
+    /// the leave rule's.
+    #[test]
+    fn round_h_write_wants_are_told_apart() {
+        let title = Who::Title as u8;
+        assert_eq!(want_who(title), (title, false));
+        assert_eq!(want_who(title | WRITE_WANT), (title, true));
+        assert_eq!(want_who(Who::TitleCopy as u8 | WRITE_WANT), (Who::TitleCopy as u8, true));
+        assert_eq!(want_who(WRITTEN_WANT), (WRITTEN_WANT, false));
+        assert_eq!(want_who(REFRESHED_WANT), (REFRESHED_WANT, false));
+        assert!(Who::from_u8(title | WRITE_WANT).is_none());
+    }
+
+    /// Round H's storm rule: a unit whose refreshes' faults pass the count
+    /// in enough frames of the last 64 is caught; a frame's burst alone or
+    /// old frames are not.
+    #[test]
+    fn round_h_storm_frames_counted_in_the_window() {
+        let mut w = Window::default();
+        w.add(100);
+        assert!(w.at(100).count_ones() < STORM_FRAMES);
+        w.add(101);
+        assert!(w.at(101).count_ones() >= STORM_FRAMES);
+        let mut old = Window::default();
+        old.add(10);
+        old.add(100);
+        assert!(old.at(100).count_ones() < STORM_FRAMES);
+    }
+
+    /// Round H's steps rule: a step on the CPU that writes owned memory
+    /// meets its units as one that reads them does, told apart (given back
+    /// for the run only); memory not owned is met by neither.
+    #[test]
+    fn round_h_steps_that_write_owned_memory_meet_its_units() {
+        const B: u64 = BLOCK;
+        let start = 0x7e10_0000_0000u64;
+        let copy = Shadow::unbacked(start, std::ptr::null_mut(), 8 * B, true);
+        let id = copy.id();
+        let mut st = State::new();
+        st.runs.set(start, start + 4 * B, Some(Kind::Owned { copy: Arc::downgrade(&copy), id }));
+        st.runs.set(start + 4 * B, start + 5 * B, Some(Kind::Kept(KeptBy::Read)));
+        let s = start as usize;
+        let b = B as usize;
+        let units = meet_units(
+            &st,
+            &[
+                ("a buffer copy's destination", s + b + 16, 2 * b, true),
+                ("a buffer copy's source", s, 8, false),
+                ("a buffer copy's destination", s + 4 * b, b, true),
+            ],
+        );
+        let got: Vec<(usize, usize, usize)> = units.iter().map(|u| (u.from - s, u.to - s, u.why)).collect();
+        assert_eq!(
+            got,
+            vec![(b, 2 * b, GIVEN_STEP_WRITE), (2 * b, 3 * b, GIVEN_STEP_WRITE), (3 * b, 4 * b, GIVEN_STEP_WRITE), (0, b, GIVEN_STEP)]
+        );
+        assert!(units[0].what.starts_with("written by a step of ours"));
+        assert!(units[3].what.starts_with("read by a step of ours"));
+    }
+
+    /// Round H's pending rule: a unit a submission in the air may still
+    /// write is left out of the decision (on), the others go on; off, all go.
+    #[test]
+    fn round_h_units_written_in_the_air_wait() {
+        const B: u64 = BLOCK;
+        let start = 0x7e20_0000_0000u64;
+        let copy = Shadow::unbacked(start, std::ptr::null_mut(), 4 * B, true);
+        let units = vec![(start, start + B), (start + B, start + 2 * B), (start + 2 * B, start + 3 * B)];
+        assert_eq!(not_pending(&copy, units.clone(), true), units);
+        copy.pending_for_test(Some(((start + B + 64) as usize, (start + B + 128) as usize)));
+        assert_eq!(not_pending(&copy, units.clone(), true), vec![(start, start + B), (start + 2 * B, start + 3 * B)]);
+        assert_eq!(not_pending(&copy, units.clone(), false), units);
+        copy.pending_for_test(None);
+        assert_eq!(not_pending(&copy, units.clone(), true), units);
     }
 }

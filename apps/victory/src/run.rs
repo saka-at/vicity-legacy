@@ -108,6 +108,9 @@ pub fn run(
 
     if execute {
         check_cpu_features()?;
+        // Before the device is made: room below 4 GiB for the title's
+        // 32-bit heap (`VICTORY_LOW4G_CUSHION_MB`), and how much there is.
+        victory_hle::modules::xmem::cushion::at_start();
     }
     // A title that relaunched itself: the old process must be gone first.
     victory_hle::modules::lifecycle::wait_for_previous();
@@ -290,6 +293,21 @@ pub fn run(
             Err(why) => println!("card classes: off, {why}"),
         }
     }
+    // Final ranges of streamed chunks (VICTORY_STREAM_FINALS=audit or 1; off
+    // without it): the pager's placements and releases and the vertex-copy
+    // fills detoured to ours, all or none, every one's bytes compared first.
+    #[cfg(windows)]
+    if execute && victory_hle::finals::asked() {
+        let size = image.info().size_of_image as usize;
+        let ours = victory_hle::finals::ours();
+        // SAFETY: the image stays mapped and nothing of it has run yet; ours
+        // are functions of that signature that live as long as the process.
+        let done = unsafe { victory_loader::stream_events::apply_said(image.base(), size, &ours) };
+        match done.and_then(|h| victory_hle::finals::hooked(&h.trampolines, h.windows)) {
+            Ok(()) => println!("stream finals: the title's pager tells ours which chunks are final (VICTORY_STREAM_FINALS)"),
+            Err(why) => println!("stream finals: off, {why}"),
+        }
+    }
     // Renderer port #2 (VICTORY_PORT_DESCRIPTORS=1): the title's stores of
     // descriptor records tell the layer their slots.
     #[cfg(windows)]
@@ -387,11 +405,11 @@ pub fn run(
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe { victory_loader::stream_limits::apply_asked(image.base(), size) };
     }
-    // Two title hang fixes, each off without its switch: the range
-    // allocator's slot rebuild under its lock and -1 no free node
-    // (VICTORY_RANGE_ALLOC_FIX=1), and the view finish job leaving out an
-    // object its instance map lacks instead of turning for ever, the
-    // Chapter 1 binoculars hang (VICTORY_VIEW_FINISH_FIX=1).
+    // Two title hang fixes: the range allocator's slot rebuild under its lock
+    // and -1 no free node (VICTORY_RANGE_ALLOC_FIX, on unless 0; every byte
+    // compared first), and the view finish job leaving out an object its
+    // instance map lacks instead of turning for ever, the Chapter 1
+    // binoculars hang (VICTORY_VIEW_FINISH_FIX=1, off without it).
     #[cfg(windows)]
     if execute {
         let size = image.info().size_of_image as usize;
@@ -405,6 +423,32 @@ pub fn run(
             }
         }
     }
+    // Pipelines (each off without its switch): dispatches and lasting draws
+    // wait for their pipeline past the frame's budget
+    // (VICTORY_PIPELINE_LASTING_WAIT=1), the title waits for the pipeline
+    // queue where it has built its render phases (VICTORY_PIPELINE_HOLD=1);
+    // for either, the title's hang watchdog is fed while they wait. Every
+    // byte compared first.
+    #[cfg(windows)]
+    if execute && (victory_hle::pipeline_lasting_wait_asked() || victory_hle::pipeline_hold_asked()) {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        match unsafe { victory_loader::pipeline_hold::heartbeat(image.base(), size) } {
+            Ok(at) => victory_hle::pipelines_feed_watchdog_at(at),
+            Err(why) => {
+                tracing::warn!("pipelines: the title's watchdog is not fed while they wait, {why}");
+                println!("pipelines: the title's watchdog is not fed while they wait, {why}");
+            }
+        }
+        if victory_hle::pipeline_hold_asked() {
+            let hook: extern "system" fn() = victory_hle::pipelines_hold_until_made;
+            // SAFETY: the image stays mapped and nothing of it has run yet;
+            // the hook is a function of ours of that signature that does not
+            // unwind.
+            let done = unsafe { victory_loader::pipeline_hold::apply(image.base(), size, hook as usize) };
+            println!("pipeline hold: {done:?} (VICTORY_PIPELINE_HOLD)");
+        }
+    }
     // The title's quality levels settings.xml cannot hold (VICTORY_TITLE_QUALITY;
     // off without it): enum members of its settings put in place when they are
     // read or applied.
@@ -413,6 +457,11 @@ pub fn run(
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe { victory_loader::title_quality::apply_asked(image.base(), size) };
+        // Code patches that make the title draw less (VICTORY_TITLE_PATCH;
+        // each off unless named): fewer sun cascades, shorter shadow and
+        // world distances, ...
+        // SAFETY: as above.
+        unsafe { victory_loader::title_patch::apply_asked(image.base(), size) };
     }
     // The overlay's menu may change those levels the title's own way
     // (VICTORY_TITLE_SETTINGS_EDIT, on unless 0): its settings update
@@ -509,7 +558,7 @@ pub fn run(
         return Ok(());
     }
     victory_loader::report_crashes();
-    victory_loader::set_before_thread_shutdown(victory_hle::known_pipelines::flush);
+    victory_loader::set_before_thread_shutdown(victory_hle::pipelines_at_exit);
     victory_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     // Our own dumps beside it: on an unhandled exception, and when the
     // frames stop (VICTORY_DUMP, VICTORY_HANG_DUMP).
@@ -519,7 +568,9 @@ pub fn run(
     // device-removed data).
     #[cfg(windows)]
     victory_loader::report_hangs_with(victory_hle::hang_report);
-    victory_loader::watch_for_hangs(victory_hle::frames_begun);
+    // (A title held for its pipelines, VICTORY_PIPELINE_HOLD and
+    // VICTORY_PIPELINE_LASTING_WAIT, counts as going on.)
+    victory_loader::watch_for_hangs(|| victory_hle::frames_begun().wrapping_add(victory_hle::pipeline_wait_ticks()));
     // What ends the process when nothing can be allocated (the commit limit
     // reached), a stack overflow, or the console closed: to both logs.
     victory_core::last_words::init(Some(&temp.with_file_name("crashes.log")));
@@ -551,7 +602,7 @@ pub fn run(
     let code = main
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
-    victory_hle::known_pipelines::flush();
+    victory_hle::pipelines_at_exit();
     println!("title exited with {code}");
     Ok(())
 }

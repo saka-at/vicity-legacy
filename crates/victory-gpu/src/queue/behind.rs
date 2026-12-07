@@ -150,6 +150,17 @@ pub(super) trait Work: Send {
     fn stands(&self) -> usize {
         STOOD_OTHER
     }
+    /// Whether the line wants to be told which entry it begins to stand at
+    /// ([`Work::stood_begin`]); if not, nothing is looked for.
+    fn stood_told() -> bool {
+        false
+    }
+    /// The line begins to stand, nothing free to run, with `ask` the first of
+    /// the queues' first entries that are lists not yet translated
+    /// ([`STOOD_LISTS`]); the line's lock is not held.
+    fn stood_begin(_ask: &Self::Ask) {}
+    /// It stood `us` microseconds since [`Work::stood_begin`].
+    fn stood_end(_us: u64) {}
 }
 
 /// Since the last frame-rate line: microseconds our thread stood with
@@ -386,6 +397,31 @@ impl<W: Work> Lane<W> {
                     }
                     (why, Instant::now())
                 });
+                // (`crate::list::thin`'s look at late lists: the first queue's
+                // first entry that is lists not translated, told with the
+                // lock let go of; what comes in meanwhile is looked at below.)
+                let blocker = match standing {
+                    Some((STOOD_LISTS, _)) if W::stood_told() => {
+                        let mut seen: Vec<usize> = Vec::new();
+                        let mut first = None;
+                        for e in &state.items {
+                            if !seen.contains(&e.queue) {
+                                seen.push(e.queue);
+                                if e.what.stands() == STOOD_LISTS {
+                                    first = e.what.ask();
+                                    break;
+                                }
+                            }
+                        }
+                        first
+                    }
+                    _ => None,
+                };
+                if let Some(ask) = &blocker {
+                    drop(state);
+                    W::stood_begin(ask);
+                    state = self.lock();
+                }
                 // (`VICTORY_SUBMIT_STAGES`: standing is a stage of the lane.)
                 let _stood = crate::stages::open(match standing.map(|s| s.0) {
                     Some(STOOD_EMPTY) => "the line: stood with nothing in it",
@@ -410,7 +446,11 @@ impl<W: Work> Lane<W> {
                     }
                 }
                 if let Some((why, since)) = standing {
-                    STOOD[why].fetch_add(since.elapsed().as_micros() as u64, Relaxed);
+                    let us = since.elapsed().as_micros() as u64;
+                    STOOD[why].fetch_add(us, Relaxed);
+                    if blocker.is_some() {
+                        W::stood_end(us);
+                    }
                 }
                 (state.asked, state.next)
             };
@@ -827,6 +867,20 @@ impl Work for Job {
             Job::Value(..) => STOOD_VALUE,
             _ => STOOD_OTHER,
         }
+    }
+
+    fn stood_told() -> bool {
+        crate::list::thin::stood_told()
+    }
+
+    fn stood_begin(ask: &Ask) {
+        if let Ask::Lists(recordings) = ask {
+            crate::list::thin::stood_begin(recordings);
+        }
+    }
+
+    fn stood_end(us: u64) {
+        crate::list::thin::stood_end(us);
     }
 
     fn met(ask: &Ask) -> bool {

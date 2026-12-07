@@ -437,6 +437,59 @@ pub(crate) const UNMADE_NAMES: [&str; 6] = [
 ];
 const R28_COUNT: usize = UNMADE + UNMADE_NAMES.len() - R28;
 
+// Round bindC (`VICTORY_BIND_DIRTY`, `VICTORY_BIND_TABLE_MEMO`,
+// `VICTORY_KEPT_QUICK`): what the shortcuts of `crate::draw` could skip, and
+// what they did.
+const RC: usize = R28 + R28_COUNT;
+/// `tables`' direct loop: groups looked at (a table found), of them the same
+/// as the list's last group at that root slot (the same plan and group,
+/// table, memo stamp, stores, tested depth, frame and heap: what
+/// `VICTORY_BIND_DIRTY` goes by), their entries, and of those the ones that
+/// did not end quick.
+pub(crate) const DG_GROUPS: usize = RC;
+pub(crate) const DG_SAME: usize = RC + 1;
+pub(crate) const DG_SAME_ENTRIES: usize = RC + 2;
+pub(crate) const DG_SAME_NOT_QUICK: usize = RC + 3;
+/// `VICTORY_BIND_DIRTY`: groups skipped (with `1`) or that would have been
+/// (`audit`), their entries; audit: entries of such groups whose record
+/// words, host slot or end differed from what the skip assumed (must be 0).
+pub(crate) const DG_SKIPPED: usize = RC + 4;
+pub(crate) const DG_SKIPPED_ENTRIES: usize = RC + 5;
+pub(crate) const DG_AUDIT_COMPARED: usize = RC + 6;
+pub(crate) const DG_AUDIT_DIFFERS: usize = RC + 7;
+/// Kept constant buffers (`table_entry`, `kept && Cbv`): their slot made from
+/// the record already (the mirror would find it so) or not;
+/// `VICTORY_KEPT_QUICK`: ended without the mirror; audit: compared with the
+/// mirror, different (must be 0).
+pub(crate) const KC_MADE: usize = RC + 8;
+pub(crate) const KC_NOT_MADE: usize = RC + 9;
+pub(crate) const KC_QUICK: usize = RC + 10;
+pub(crate) const KC_AUDIT_COMPARED: usize = RC + 11;
+pub(crate) const KC_AUDIT_DIFFERS: usize = RC + 12;
+/// "Host slot made from another record": the slot's view and the record's
+/// view the same (a record written again for the same view), other, or the
+/// slot's record no longer a view.
+pub(crate) const OR_SAME_VIEW: usize = RC + 13;
+pub(crate) const OR_OTHER_VIEW: usize = RC + 14;
+pub(crate) const OR_OLD_GONE: usize = RC + 15;
+/// Fresh tables made afresh in dynamic slots: the first of their content
+/// (title heap, slot count, records' hash) this frame, the content made
+/// afresh before in this list, in another list this frame (and its slots).
+pub(crate) const FX_FIRST: usize = RC + 16;
+pub(crate) const FX_SAME_LIST: usize = RC + 17;
+pub(crate) const FX_OTHER_LIST: usize = RC + 18;
+pub(crate) const FX_OTHER_LIST_SLOTS: usize = RC + 19;
+/// `VICTORY_BIND_TABLE_MEMO`: fresh tables made afresh whose reader was
+/// noted ready at their making; found ready so later (with `1`), or that
+/// would have been (`audit`: gone through all the same); audit: of those,
+/// whose going through changed the list's epoch or the tested depth's flag
+/// (must be 0).
+pub(crate) const TM_NOTED: usize = RC + 20;
+pub(crate) const TM_READY: usize = RC + 21;
+pub(crate) const TM_AUDIT_COMPARED: usize = RC + 22;
+pub(crate) const TM_AUDIT_DIFFERS: usize = RC + 23;
+const RC_COUNT: usize = 24;
+
 /// The longest a deferred slot waited from its entry to its making, in
 /// ticks, since the last line ([`deferred_waited`]).
 static DEFERRED_LONGEST: AtomicU64 = AtomicU64::new(0);
@@ -485,7 +538,21 @@ pub(crate) const T_GROUP_MEMO: usize = 12;
 /// Against "of it host.mirror alone": the lean make's own time, outside it.
 pub(crate) const T_SLOT_ONCE: usize = 13;
 pub(crate) const T_SLOT_MADE: usize = 14;
-const TIMED: usize = 15;
+/// Round bindC: `bind`'s parts as laps of its timing: up to the textures
+/// picked by index done, then the heaps, root signature and pipeline; per
+/// stage its `tables` call, its user data (with title memory by address),
+/// its root views, its root UAVs. Fresh tables found made (ready or gone
+/// through again) and made afresh, each; `entry_readable`'s `readable`.
+pub(crate) const T_BIND_EARLY: usize = 15;
+pub(crate) const T_BIND_HEAD: usize = 16;
+pub(crate) const T_BIND_TABLES: usize = 17;
+pub(crate) const T_BIND_USER: usize = 18;
+pub(crate) const T_BIND_ROOTS: usize = 19;
+pub(crate) const T_BIND_UAVS: usize = 20;
+pub(crate) const T_FRESH_FOUND: usize = 21;
+pub(crate) const T_FRESH_MADE: usize = 22;
+pub(crate) const T_READABLE: usize = 23;
+const TIMED: usize = 24;
 const TIMED_NAMES: [&str; TIMED] = [
     "translating chunks (unsampled)",
     "State::bind",
@@ -502,8 +569,17 @@ const TIMED_NAMES: [&str; TIMED] = [
     "the group memo's question at a group's head (VICTORY_GROUP_MEMO)",
     "HostHeap::slot_once in table_entry (VICTORY_SLOT_ONCE)",
     "of it the lean makes",
+    "bind's laps: to the textures picked by index done",
+    "then heaps, root signature, pipeline",
+    "a stage's tables",
+    "a stage's user data",
+    "a stage's root views",
+    "a stage's root UAVs",
+    "fresh tables found made, each",
+    "fresh tables made afresh, each",
+    "entry_readable's readable",
 ];
-const TIMES: usize = R28 + R28_COUNT;
+const TIMES: usize = RC + RC_COUNT;
 const COUNT: usize = TIMES + 3 * TIMED;
 
 /// Sampled: 1 call in this many per thread and place.
@@ -642,6 +718,17 @@ pub(crate) fn lap(timed: &mut Option<Timed>, part: usize) {
     });
 }
 
+/// A call of timed `place` from `began` ([`ticks`]) to now, timed every
+/// time (the census is on).
+pub(crate) fn took(place: usize, began: u64) {
+    let took = ticks().saturating_sub(began);
+    HERE.with(|h| {
+        add_here(h, TIMES + 3 * place, 1);
+        add_here(h, TIMES + 3 * place + 1, 1);
+        add_here(h, TIMES + 3 * place + 2, took);
+    });
+}
+
 /// A translating thread translated a chunk from `began` ([`ticks`]) to now:
 /// timed every time, and the thread's counts go into the shared ones.
 pub(crate) fn chunk_done(began: u64) {
@@ -704,6 +791,7 @@ pub(crate) fn line(frames: f64, tables: [u64; 3]) -> String {
          {}; \
          {}; \
          {}; \
+         {}; \
          time (time stamp counter at {:.3} GHz: elapsed on the thread, preemption included; sampled 1 in {EVERY} per thread and scaled): {}",
         f(n[BINDS]),
         f(n[BINDS_GRAPHICS]),
@@ -749,6 +837,7 @@ pub(crate) fn line(frames: f64, tables: [u64; 3]) -> String {
         r26_part(&n, frames),
         r27_part(&n, frames, rate),
         r28_part(&n, frames),
+        rc_part(&n, frames),
         rate / 1e9,
         times.join("; ")
     )
@@ -868,10 +957,50 @@ pub(crate) fn r26_line(frames: f64) -> String {
     flush();
     let n: Vec<u64> = COUNTS.iter().map(|c| c.swap(0, Relaxed)).collect();
     format!(
-        "bind census (round 26, 27 and 28 audits only; VICTORY_BIND_CENSUS=1 for the rest), per title frame: {}; {}; {}",
+        "bind census (round 26, 27 and 28 audits only; VICTORY_BIND_CENSUS=1 for the rest), per title frame: {}; {}; {}; {}",
         r26_part(&n, frames),
         r27_part(&n, frames, rate()),
-        r28_part(&n, frames)
+        r28_part(&n, frames),
+        rc_part(&n, frames)
+    )
+}
+
+/// Round bindC's part of the line (`crate::draw`'s `bind_dirty`,
+/// `bind_table_memo`, `kept_quick`), from the counts `n` taken for it.
+fn rc_part(n: &[u64], frames: f64) -> String {
+    let f = |x: u64| x as f64 / frames;
+    let [dirty, memo, kept] = crate::draw::round_c_modes();
+    format!(
+        "round bindC: direct groups {:.0}, the same as the list's last at their root slot {:.0} ({:.0} entries, {:.0} of them not quick); \
+         VICTORY_BIND_DIRTY={dirty}: groups skipped {:.0} ({:.0} entries); audit: entries compared {:.0}, different {:.0} (must be 0); \
+         kept constant buffers made from the record already {:.0}, not {:.0}; VICTORY_KEPT_QUICK={kept}: ended without the mirror {:.0}; audit: compared {:.0}, different {:.0} (must be 0); \
+         host slots made from another record: the same view {:.0}, another view {:.0}, the old record no view {:.0}; \
+         fresh tables made afresh: first of their content this frame {:.0}, made before in this list {:.0}, in another list {:.0} ({:.0} slots); \
+         VICTORY_BIND_TABLE_MEMO={memo}: readers noted at the making {:.0}, found ready so {:.0}; audit: compared {:.0}, different (epoch or depth flag moved, must be 0) {:.0}",
+        f(n[DG_GROUPS]),
+        f(n[DG_SAME]),
+        f(n[DG_SAME_ENTRIES]),
+        f(n[DG_SAME_NOT_QUICK]),
+        f(n[DG_SKIPPED]),
+        f(n[DG_SKIPPED_ENTRIES]),
+        f(n[DG_AUDIT_COMPARED]),
+        f(n[DG_AUDIT_DIFFERS]),
+        f(n[KC_MADE]),
+        f(n[KC_NOT_MADE]),
+        f(n[KC_QUICK]),
+        f(n[KC_AUDIT_COMPARED]),
+        f(n[KC_AUDIT_DIFFERS]),
+        f(n[OR_SAME_VIEW]),
+        f(n[OR_OTHER_VIEW]),
+        f(n[OR_OLD_GONE]),
+        f(n[FX_FIRST]),
+        f(n[FX_SAME_LIST]),
+        f(n[FX_OTHER_LIST]),
+        f(n[FX_OTHER_LIST_SLOTS]),
+        f(n[TM_NOTED]),
+        f(n[TM_READY]),
+        f(n[TM_AUDIT_COMPARED]),
+        f(n[TM_AUDIT_DIFFERS]),
     )
 }
 
@@ -939,7 +1068,8 @@ mod tests {
         assert_eq!(FR_TEMPLATE, FR_AFRESH + crate::draw::FRESH_WHYS);
         assert_eq!(FR_REUSE_HITS, FR_AGAIN + FR_AGAIN_NAMES.len());
         assert_eq!(MISS_WHERE, MISS_KIND + MISS_KIND_NAMES.len());
-        assert_eq!(UNMADE + UNMADE_NAMES.len(), TIMES);
+        assert_eq!(UNMADE + UNMADE_NAMES.len(), RC);
+        assert_eq!(TM_AUDIT_DIFFERS + 1, TIMES);
         assert_eq!(crate::descriptor::host::Unmade::Stale as usize + 2, UNMADE_NAMES.len());
         assert!(SO_AUDIT_RACED < SO_AUDIT_UNMADE);
         assert!(SO_DRAIN_WAIT_TICKS < SO_AUDIT_COMPARED);

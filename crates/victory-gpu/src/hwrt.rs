@@ -69,6 +69,11 @@ use crate::object::{E_INVALIDARG, HRESULT, S_OK, This};
 mod blocks;
 use blocks::{Blocks, Placed};
 
+/// What a BLAS request's inputs held at the title's call, inactive
+/// geometries by it, structures with a hole, and copies of the inputs of
+/// requests that wait.
+mod asked;
+
 /// Hardware ray tracing: `placed` kept until `list` is reset (after its last
 /// execution): its range is not given to another meanwhile.
 fn keep_placed(list: &HostList, placed: &Arc<Placed>) {
@@ -143,6 +148,7 @@ fn note_switches() {
         blas_keep_frames = blas_keep_frames(),
         rebuild_check = rebuild_check(),
         scratch_tight_mb = lease_spare_tight() >> 20,
+        pool_keep = pool_keep(),
         proceed_limit = victory_shader::emit::hw_rt_proceed_limit(),
         check = check_mode(),
         wave = wave_most(),
@@ -150,6 +156,7 @@ fn note_switches() {
         transforms = if tx_live() { "read live by the card (VICTORY_HW_RT_TX_LIVE=1)" } else { "taken at the title's call" },
         "hardware RT (VICTORY_HW_RT=1): on"
     );
+    asked::note_switches();
     if tx_live() {
         tracing::warn!(
             "VICTORY_HW_RT_TX_LIVE=1 (diagnostic): geometry transforms read by the card from the title memory copy as \
@@ -458,6 +465,14 @@ pub(crate) struct OwnedBuild {
     /// as a recipe ([`BlasLru`]): a rebuild after an eviction is given only
     /// while every mark holds ([`rebuild_verdict`]).
     pub marks: Option<Arc<[InputMark]>>,
+    /// Hardware ray tracing, `VICTORY_HW_RT_MARKS=1` (or
+    /// `VICTORY_HW_RT_DROP_CHANGED=1`): what the start of each geometry's
+    /// inputs held at the title's call ([`asked::Asked`]); `None` otherwise.
+    pub asked: Option<Arc<asked::Asked>>,
+    /// Hardware ray tracing, `VICTORY_HW_RT_COPY_INPUTS=1`: the inputs the
+    /// CPU reads, copied when the request was deferred
+    /// ([`asked::InputCopy`]); its preparation reads them from here.
+    pub copy: Option<Arc<asked::InputCopy>>,
 }
 
 pub(crate) enum HwRtOp {
@@ -630,16 +645,105 @@ const MOST_TITLE_READ: u64 = 64 << 20;
 /// placeholders until something touches them: nearly every quant24 vertex
 /// buffer and meshlet index buffer of the title read as not there, run 1 of
 /// 2026-12-03: 843,310 geometries given inactive against 108,973.)
+///
+/// Hardware ray tracing, `VICTORY_HW_RT_COPY_INPUTS=1`: while a request that
+/// waited is prepared, what its copy taken at the title's call holds is read
+/// from there ([`asked::from_copy`]); the rest as above.
 fn read_title(addr: u64, len: u64) -> Option<Vec<u8>> {
+    // (Tests read copies with the switch off: none is read outside a
+    // [`asked::Reading`].)
+    if (asked::copy_on() || cfg!(test))
+        && let Some(bytes) = asked::from_copy(addr, len)
+    {
+        return Some(bytes);
+    }
+    read_live(addr, len)
+}
+
+/// [`read_title`] of title memory as it is now, never from a copy.
+///
+/// A read that fails while a change of mapping is under way waits for its
+/// end (at most a second, `crate::watch::again_after_change`); in a
+/// [`ReadPass`] only until one read of the pass has waited a whole second.
+fn read_live(addr: u64, len: u64) -> Option<Vec<u8>> {
     if addr == 0 || len == 0 || len > MOST_TITLE_READ {
         return None;
     }
+    let mut pass = PASS.get();
+    pass.reads += 1;
     let mut buf = vec![0u8; len as usize];
     let since = crate::watch::changes();
-    if crate::host::read_into(addr as *const u8, &mut buf) {
-        return Some(buf);
+    let read = crate::host::read_into(addr as *const u8, &mut buf) || {
+        pass.failed += 1;
+        let again = || crate::host::read_into(addr as *const u8, &mut buf);
+        if pass.on && pass.full > 0 {
+            // The change did not end in a whole second of this pass: what
+            // holds it waits for this thread (or for what it holds), and
+            // waiting again would only cost another second.
+            pass.skipped += 1;
+            crate::watch::again_if_changed(since, again)
+        } else {
+            let full = crate::watch::full_waits_here();
+            let read = crate::watch::again_after_change(since, again);
+            pass.full += crate::watch::full_waits_here() - full;
+            read
+        }
+    };
+    if pass.on {
+        PASS.set(pass);
     }
-    crate::watch::again_after_change(since, || crate::host::read_into(addr as *const u8, &mut buf)).then_some(buf)
+    read.then_some(buf)
+}
+
+/// What the reads of title memory of a [`ReadPass`] came to: reads, of them
+/// not there, waits of a full second for a change of mapping to end, and
+/// reads not waited for after one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PassReads {
+    on: bool,
+    reads: u64,
+    failed: u64,
+    full: u64,
+    skipped: u64,
+}
+
+thread_local! {
+    /// This thread's [`ReadPass`], if one is under way.
+    static PASS: std::cell::Cell<PassReads> =
+        const { std::cell::Cell::new(PassReads { on: false, reads: 0, failed: 0, full: 0, skipped: 0 }) };
+}
+
+/// Since the start: 0 waits of a full second for a change of mapping in a
+/// pass, 1 reads of a pass not waited for after one ([`ReadPass`]).
+static PASS_TOTAL: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The reads of title memory on this thread while it lives, as one pass
+/// (one call of `HwRtManager::blas_work`): once a read of it has waited a
+/// whole second for a change of mapping to end, no other read of it waits
+/// ([`read_live`]). The change did not end because what holds it waits for
+/// this thread, or for something it holds; one pass costs about a second
+/// at most then, not a second a read.
+struct ReadPass {
+    before: PassReads,
+}
+
+impl ReadPass {
+    fn new() -> ReadPass {
+        ReadPass { before: PASS.replace(PassReads { on: true, ..PassReads::default() }) }
+    }
+
+    /// The pass's reads so far.
+    fn reads(&self) -> PassReads {
+        PASS.get()
+    }
+}
+
+impl Drop for ReadPass {
+    fn drop(&mut self) {
+        let pass = PASS.replace(self.before);
+        PASS_TOTAL[0].fetch_add(pass.full, Ordering::Relaxed);
+        PASS_TOTAL[1].fetch_add(pass.skipped, Ordering::Relaxed);
+    }
 }
 
 /// The `u32` at byte `at` of `bytes` (little-endian; `at + 4` within).
@@ -953,11 +1057,12 @@ impl InputMark {
 }
 
 /// The hash of title memory at `ranges` (as [`Print`]'s), `None` if a byte
-/// of them is not there (or the first is empty).
+/// of them is not there (or the first is empty). Title memory as it is now,
+/// never a copy ([`read_live`]).
 fn mark_hash(ranges: [(u64, u64); 2]) -> Option<u64> {
     let [(a, an), (b, bn)] = ranges;
-    let head = read_title(a, an)?;
-    let tail = if bn > 0 { read_title(b, bn)? } else { Vec::new() };
+    let head = read_live(a, an)?;
+    let tail = if bn > 0 { read_live(b, bn)? } else { Vec::new() };
     Some(print_hash(&[&head, &tail]))
 }
 
@@ -986,6 +1091,35 @@ fn rebuild_verdict(check: bool, marks: Option<&[InputMark]>, holds: impl Fn(&Inp
     }
 }
 
+/// The rebuild check kept out of the queue's lock ([`HwRtManager::queue`]'s
+/// rule): `take` under `queue`'s lock what is to be checked (`None`: nothing
+/// this time), then, the lock let go, each one's `verdict` (reads of title
+/// memory: a read of an input gone waits for a change of mapping under way
+/// to end, and the thread that holds the change may be waiting for this
+/// lock, [`title_memory_freed`]). The caller takes the lock again to apply
+/// them, as things are then ([`BlasLru::checked`]).
+fn checked_out_of<Q, T>(
+    queue: &Mutex<Q>,
+    take: impl FnOnce(&mut Q) -> Option<Vec<T>>,
+    mut verdict: impl FnMut(&T) -> Rebuild,
+) -> Option<Vec<(T, Rebuild)>> {
+    let taken = take(&mut *queue.lock().unwrap_or_else(|e| e.into_inner()))?;
+    Some(
+        taken
+            .into_iter()
+            .map(|t| {
+                let v = verdict(&t);
+                (t, v)
+            })
+            .collect(),
+    )
+}
+
+/// Rebuilds after eviction let go after their check, out of the queue's
+/// lock, as the title asked for them again, copied over them or freed their
+/// memory meanwhile ([`BlasLru::checked`]).
+static REBUILD_LET_GO: AtomicU64 = AtomicU64::new(0);
+
 /// The marks of a geometry that could not be given (an inactive one in its
 /// place): the start of each of its title inputs, as it is now. A rebuild
 /// sees whether what was not there, or not sane, still is as it was.
@@ -1006,6 +1140,70 @@ fn fallback_marks(g: &OwnedGeometry, out: &mut Vec<InputMark>) {
 /// 0 inputs changed since the request, 1 the request never prepared (no
 /// marks); 2 rebuilds whose marks were looked at and held.
 static REBUILD: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// What [`read_meshlet_ib`] read of a meshlet index buffer: its address
+/// (word-aligned), meshlets, triangles to decode, where its packed
+/// triangles start, its headers and triangles (`body`, from `ib`), and its
+/// vertex indices as far as a triangle reaches (`vis`, from `vi_addr`).
+struct MeshletBytes {
+    ib: u64,
+    num_meshlets: u32,
+    tris: u32,
+    packed_tris_off: u64,
+    body: Vec<u8>,
+    vi_addr: u64,
+    vis: Vec<u8>,
+}
+
+/// Meshlet `m`'s first vertex index (`base_vi`) in a meshlet buffer's `body`.
+fn meshlet_base_of(body: &[u8], m: u32) -> u32 {
+    let at = 12 + m as usize * 16;
+    let (m0, m1) = (word(body, at), word(body, at + 4));
+    ((m0 << 2) & 0x1_0000) | (m1 & 0xFFFF)
+}
+
+/// The title's bytes a decode of the meshlet index buffer at `ib_va` reads
+/// ([`decode_title_meshlet_ib`]), through [`read_title`], with the checks of
+/// its header; or why it cannot be given. (Hardware ray tracing: also what a
+/// copy at the title's call takes, [`asked`].)
+fn read_meshlet_ib(ib_va: u64, icount: u32, vertex_count: u32) -> Result<MeshletBytes, Inactive> {
+    let ib = ib_va & !3;
+    let req_tris = icount / 3;
+    if ib == 0 || req_tris == 0 || vertex_count == 0 {
+        return Err(Inactive::ZeroCounts);
+    }
+    let head = read_title(ib, 12).ok_or(Inactive::NotReadable)?;
+    let num_meshlets = word(&head, 0) & 0x1_FFFF;
+    let num_packed_tris = word(&head, 4);
+    let tris = req_tris.min(num_packed_tris);
+    if num_meshlets == 0 || tris == 0 {
+        return Err(Inactive::BadFormat);
+    }
+    let packed_tris_off = 12 + u64::from(num_meshlets) * 16;
+    let vertex_indices_off = packed_tris_off + u64::from(num_packed_tris) * 4;
+    if vertex_indices_off > MOST_TITLE_READ {
+        return Err(Inactive::BadFormat);
+    }
+    // The headers and the triangles at once.
+    let body = read_title(ib, vertex_indices_off).ok_or(Inactive::NotReadable)?;
+    // The vertex indices as far as a triangle reaches (at most `base_vi`, 17
+    // bits, plus a 7-bit local index): no further is read.
+    let mut reach = 0u32;
+    for t in 0..tris as usize {
+        let p = word(&body, packed_tris_off as usize + t * 4);
+        let m = (p >> 21) & 0x7FF;
+        if m < num_meshlets {
+            let max_loc = (p & 0x7F).max((p >> 7) & 0x7F).max((p >> 14) & 0x7F);
+            reach = reach.max(meshlet_base_of(&body, m) + max_loc + 1);
+        }
+    }
+    if reach == 0 {
+        return Err(Inactive::BadFormat);
+    }
+    let vi_addr = ib + vertex_indices_off;
+    let vis = read_title(vi_addr, u64::from(reach) * 2).ok_or(Inactive::NotReadable)?;
+    Ok(MeshletBytes { ib, num_meshlets, tris, packed_tris_off, body, vi_addr, vis })
+}
 
 /// Decodes the title's meshlet-compressed index buffer (`IndexFormat == 53`,
 /// `DXGI_FORMAT_R16_TYPELESS`) into standard `DXGI_FORMAT_R16_UINT` indices
@@ -1028,47 +1226,10 @@ fn decode_title_meshlet_ib(
     flip_winding: bool,
     stage: &mut Vec<u8>,
 ) -> Result<(u64, u32, Print), Inactive> {
-    let ib = ib_va & !3;
-    let req_tris = icount / 3;
-    if ib == 0 || req_tris == 0 || vertex_count == 0 {
-        return Err(Inactive::ZeroCounts);
-    }
-    let head = read_title(ib, 12).ok_or(Inactive::NotReadable)?;
-    let num_meshlets = word(&head, 0) & 0x1_FFFF;
-    let num_packed_tris = word(&head, 4);
-    let tris = req_tris.min(num_packed_tris);
-    if num_meshlets == 0 || tris == 0 {
-        return Err(Inactive::BadFormat);
-    }
-    let packed_tris_off = 12 + u64::from(num_meshlets) * 16;
-    let vertex_indices_off = packed_tris_off + u64::from(num_packed_tris) * 4;
-    if vertex_indices_off > MOST_TITLE_READ {
-        return Err(Inactive::BadFormat);
-    }
-    // The headers and the triangles at once.
-    let body = read_title(ib, vertex_indices_off).ok_or(Inactive::NotReadable)?;
+    let MeshletBytes { ib, num_meshlets, tris, packed_tris_off, body, vi_addr, vis } =
+        read_meshlet_ib(ib_va, icount, vertex_count)?;
     let packed = |t: usize| word(&body, packed_tris_off as usize + t * 4);
-    let meshlet_base = |m: u32| {
-        let at = 12 + m as usize * 16;
-        let (m0, m1) = (word(&body, at), word(&body, at + 4));
-        ((m0 << 2) & 0x1_0000) | (m1 & 0xFFFF)
-    };
-    // The vertex indices as far as a triangle reaches (at most `base_vi`, 17
-    // bits, plus a 7-bit local index): no further is read.
-    let mut reach = 0u32;
-    for t in 0..tris as usize {
-        let p = packed(t);
-        let m = (p >> 21) & 0x7FF;
-        if m < num_meshlets {
-            let max_loc = (p & 0x7F).max((p >> 7) & 0x7F).max((p >> 14) & 0x7F);
-            reach = reach.max(meshlet_base(m) + max_loc + 1);
-        }
-    }
-    if reach == 0 {
-        return Err(Inactive::BadFormat);
-    }
-    let vi_addr = ib + vertex_indices_off;
-    let vis = read_title(vi_addr, u64::from(reach) * 2).ok_or(Inactive::NotReadable)?;
+    let meshlet_base = |m: u32| meshlet_base_of(&body, m);
     let vi = |i: u32| u16::from_le_bytes([vis[i as usize * 2], vis[i as usize * 2 + 1]]);
 
     let stage_off = align_stage(stage);
@@ -1494,14 +1655,70 @@ const LEASE_SPARE: u64 = 256 << 20;
 /// two lists, or two executions in flight, never share one. Before, one
 /// scratch buffer and one instance buffer served every list. (Idea from
 /// akimfomin/VIctory-NVIDIA-Lab issue #8 (TuxBox #455).)
+///
+/// How the spare pieces are kept ([`pool_keep`]): before, only a piece of
+/// exactly the asked size was handed out and every piece given back past
+/// [`LEASE_SPARE`] was let go. After loading the pool sat near that bound
+/// full of sizes nobody asked for any more, so in play it let go what came
+/// back and made 1 to 4 new buffers a frame on the preparing threads (0.8 to
+/// 3.4 ms a frame, single ones of 5 to 17 ms). Now (`VICTORY_HW_RT_POOL_KEEP=0` the old rules)
+/// a piece given back to a full pool lets go the spare pieces whose size was
+/// asked for longest ago ([`Self::give_keep`]), pieces up to
+/// [`LEASE_SMALL`] are kept outside that bound (to [`LEASE_SMALL_SPARE`]),
+/// and a take is given the smallest spare piece that holds it, up to
+/// [`LEASE_FIT_MOST`] times its size ([`Self::take_fit`]).
 struct LeasePool<T> {
     free: Vec<(u64, T)>,
+    /// The bytes of all spare pieces (those up to [`LEASE_SMALL`] included).
     free_bytes: u64,
+    /// Of [`Self::free_bytes`], those of pieces up to [`LEASE_SMALL`].
+    small_bytes: u64,
+    /// When each size (by its power of two) was last asked for or handed
+    /// out, on [`Self::clock`].
+    asked: [u64; 64],
+    /// Counts the takes.
+    clock: u64,
 }
+
+/// Pieces up to this size are kept outside the spare bound
+/// (`VICTORY_HW_RT_POOL_KEEP=1`): the instance marks and the small instance
+/// and scratch pieces, made and let go most often, and cheap to keep.
+const LEASE_SMALL: u64 = 1 << 20;
+/// The most bytes of spare pieces up to [`LEASE_SMALL`] kept; past it the
+/// piece given back is let go. (Each piece is one that was in use at once
+/// with the others, so they stay few; this only bounds a surprise.)
+const LEASE_SMALL_SPARE: u64 = 32 << 20;
+/// A take is given a spare piece of at most this many times the size asked
+/// (two steps of the powers of two): larger pieces stay for larger asks.
+const LEASE_FIT_MOST: u64 = 4;
+
+/// `VICTORY_HW_RT_POOL_KEEP=0|1`: how [`LeasePool`] keeps its spare pieces;
+/// 0 as before (exact sizes, the piece given back let go past the bound), 1
+/// (the default) by when their size was last asked for (see [`LeasePool`]).
+fn pool_keep() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| pool_keep_of(std::env::var("VICTORY_HW_RT_POOL_KEEP").ok().as_deref()))
+}
+
+/// [`pool_keep`]'s value: "1" on, "0" off, anything else the default.
+fn pool_keep_of(value: Option<&str>) -> bool {
+    match value.map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => POOL_KEEP_DEFAULT,
+    }
+}
+/// [`pool_keep`] without the switch: on since r32c (in steady play no lease
+/// buffer made in 40 s against 131 to 1019 with the old rules).
+const POOL_KEEP_DEFAULT: bool = true;
+
+/// Pieces of [`LeasePool`] (the leases') let go since the start: 0 their
+/// count, 1 their bytes; 2 takes given a piece larger than asked.
+static LEASE_COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 impl<T> LeasePool<T> {
     const fn new() -> Self {
-        Self { free: Vec::new(), free_bytes: 0 }
+        Self { free: Vec::new(), free_bytes: 0, small_bytes: 0, asked: [0; 64], clock: 0 }
     }
 
     /// The size of the piece that holds `bytes`.
@@ -1514,7 +1731,122 @@ impl<T> LeasePool<T> {
         let i = self.free.iter().rposition(|(b, _)| *b == bucket)?;
         let (b, piece) = self.free.swap_remove(i);
         self.free_bytes -= b;
+        if b <= LEASE_SMALL {
+            self.small_bytes -= b;
+        }
         Some(piece)
+    }
+
+    /// The smallest free piece that holds `bucket`, of at most
+    /// [`LEASE_FIT_MOST`] times it: its size (to be given back with it) and
+    /// the piece. Whether one is found or not, `bucket` was asked for now.
+    /// (A larger piece serves every user: each takes its GPU address and
+    /// uses only the bytes it asked for; all pieces are made alike, in
+    /// unordered access, and each user gives its piece back in that state.)
+    fn take_fit(&mut self, bucket: u64) -> Option<(u64, T)> {
+        self.clock += 1;
+        self.asked[bucket.trailing_zeros() as usize & 63] = self.clock;
+        let most = bucket.saturating_mul(LEASE_FIT_MOST);
+        let i = (0..self.free.len())
+            .filter(|&i| (bucket..=most).contains(&self.free[i].0))
+            // The smallest; of those, the one given back last (as `take`).
+            .min_by_key(|&i| (self.free[i].0, std::cmp::Reverse(i)))?;
+        let (b, piece) = self.free.swap_remove(i);
+        self.free_bytes -= b;
+        if b <= LEASE_SMALL {
+            self.small_bytes -= b;
+        }
+        // The piece's own size is in use too: not the first to go.
+        self.asked[b.trailing_zeros() as usize & 63] = self.clock;
+        Some((b, piece))
+    }
+
+    /// When the size `bucket` was last asked for or handed out.
+    fn asked_at(&self, bucket: u64) -> u64 {
+        self.asked[bucket.trailing_zeros() as usize & 63]
+    }
+
+    /// `piece` (of size `bucket`) given back, with at most `most` spare
+    /// bytes of pieces past [`LEASE_SMALL`] (those up to it at most
+    /// [`LEASE_SMALL_SPARE`]): the pieces to be let go. When the spare
+    /// pieces would pass `most`, those whose size was asked for longest ago
+    /// go, if asked for before `piece`'s size and enough of them; else
+    /// `piece` itself goes and the spare pieces stay.
+    fn give_keep(&mut self, bucket: u64, piece: T, most: u64) -> Vec<T> {
+        if bucket <= LEASE_SMALL {
+            if self.small_bytes + bucket > LEASE_SMALL_SPARE {
+                return vec![piece];
+            }
+            self.small_bytes += bucket;
+            self.free_bytes += bucket;
+            self.free.push((bucket, piece));
+            return Vec::new();
+        }
+        let large = self.free_bytes - self.small_bytes;
+        if large + bucket <= most {
+            self.free_bytes += bucket;
+            self.free.push((bucket, piece));
+            return Vec::new();
+        }
+        if bucket > most {
+            return vec![piece];
+        }
+        // The spare pieces asked for before this one's size, longest ago
+        // first (of the same age, the largest first): enough of them to
+        // make room?
+        let own = self.asked_at(bucket);
+        let mut older: Vec<usize> = (0..self.free.len())
+            .filter(|&i| self.free[i].0 > LEASE_SMALL && self.asked_at(self.free[i].0) < own)
+            .collect();
+        older.sort_by_key(|&i| (self.asked_at(self.free[i].0), std::cmp::Reverse(self.free[i].0)));
+        let need = large + bucket - most;
+        let mut freed = 0;
+        let mut go = Vec::new();
+        for i in older {
+            if freed >= need {
+                break;
+            }
+            freed += self.free[i].0;
+            go.push(i);
+        }
+        if freed < need {
+            return vec![piece];
+        }
+        // Out of the list from the back, so the indices stay right.
+        go.sort_unstable_by(|a, b| b.cmp(a));
+        let mut out = Vec::with_capacity(go.len());
+        for i in go {
+            let (b, p) = self.free.swap_remove(i);
+            self.free_bytes -= b;
+            out.push(p);
+        }
+        self.free_bytes += bucket;
+        self.free.push((bucket, piece));
+        out
+    }
+
+    /// [`Self::trim`] for [`Self::give_keep`]'s rules: the spare pieces past
+    /// [`LEASE_SMALL`] past `most` bytes, those whose size was asked for
+    /// longest ago first, to be let go.
+    fn trim_keep(&mut self, most: u64) -> Vec<T> {
+        let mut out = Vec::new();
+        if self.free_bytes - self.small_bytes <= most {
+            return out;
+        }
+        // The most recently asked last, so they are popped last.
+        let asked = self.asked;
+        let at = |b: u64| asked[b.trailing_zeros() as usize & 63];
+        self.free.sort_by_key(|&(b, _)| (b > LEASE_SMALL, std::cmp::Reverse(at(b)), b));
+        while self.free_bytes - self.small_bytes > most {
+            let Some(&(b, _)) = self.free.last() else { break };
+            if b <= LEASE_SMALL {
+                break;
+            }
+            let (b, piece) = self.free.pop().expect("looked at");
+            self.free_bytes -= b;
+            out.push(piece);
+        }
+        out
     }
 
     /// `piece` (of size `bucket`) given back; returned when the spare
@@ -1529,6 +1861,9 @@ impl<T> LeasePool<T> {
             return Some(piece);
         }
         self.free_bytes += bucket;
+        if bucket <= LEASE_SMALL {
+            self.small_bytes += bucket;
+        }
         self.free.push((bucket, piece));
         None
     }
@@ -1543,6 +1878,9 @@ impl<T> LeasePool<T> {
         while self.free_bytes > most {
             let Some((b, piece)) = self.free.pop() else { break };
             self.free_bytes -= b;
+            if b <= LEASE_SMALL {
+                self.small_bytes -= b;
+            }
             out.push(piece);
         }
         out
@@ -1599,6 +1937,18 @@ fn no_card_memory(what: usize, bytes: u64, why: &dyn std::fmt::Display) {
     }
 }
 
+/// Pieces of [`LeasePool`] (the leases') let go: counted
+/// ([`LEASE_COUNTS`]) and retired past the fences.
+fn lease_let_go(pieces: Vec<ID3D12Resource>) {
+    for buffer in pieces {
+        // SAFETY: a live buffer.
+        let bytes = unsafe { buffer.GetDesc() }.Width;
+        LEASE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+        LEASE_COUNTS[1].fetch_add(bytes, Ordering::Relaxed);
+        retire_resource(buffer);
+    }
+}
+
 /// A piece of [`LeasePool`] that a list holds until it is reset.
 struct Lease {
     buffer: Option<ID3D12Resource>,
@@ -1611,17 +1961,19 @@ unsafe impl Send for Lease {}
 impl Drop for Lease {
     fn drop(&mut self) {
         let Some(buffer) = self.buffer.take() else { return };
+        let most = LEASE_SPARE_NOW.load(Ordering::Relaxed);
         let over = match manager() {
-            Some(mgr) => mgr.leases.lock().unwrap_or_else(|e| e.into_inner()).give_within(
-                self.bucket,
-                buffer,
-                LEASE_SPARE_NOW.load(Ordering::Relaxed),
-            ),
-            None => Some(buffer),
+            Some(mgr) => {
+                let mut pool = mgr.leases.lock().unwrap_or_else(|e| e.into_inner());
+                if pool_keep() {
+                    pool.give_keep(self.bucket, buffer, most)
+                } else {
+                    pool.give_within(self.bucket, buffer, most).into_iter().collect()
+                }
+            }
+            None => vec![buffer],
         };
-        if let Some(buffer) = over {
-            retire_resource(buffer);
-        }
+        lease_let_go(over);
     }
 }
 
@@ -1846,10 +2198,19 @@ struct BlasLru {
     wanted: Vec<u64>,
     /// Queued to be built again; counted when given.
     rebuilding: std::collections::HashSet<u64>,
+    /// Of `rebuilding`, those taken by [`BlasLru::take_wanted`] whose
+    /// rebuild check runs out of the queue's lock (`blas_work`): anything
+    /// done with one meanwhile (asked for again, copied over, freed) takes it
+    /// out, and its verdict is let go ([`BlasLru::checked`]).
+    checking: std::collections::HashSet<u64>,
     /// `VICTORY_HW_RT_REBUILD_CHECK`: evicted BLASes whose rebuild was
     /// refused ([`rebuild_verdict`]): they stay evicted, their instances
     /// masked, and are not wanted again until the title asks for them anew.
     refused: std::collections::HashSet<u64>,
+    /// `VICTORY_HW_RT_HOLES=1` (or `VICTORY_HW_RT_MARKS=1`): the structures
+    /// holding a geometry given inactive, and whether a TLAS still names
+    /// them ([`asked::Holes`]); empty with the switch off.
+    holes: asked::Holes,
 }
 
 impl BlasLru {
@@ -1863,7 +2224,9 @@ impl BlasLru {
             stamp: 0,
             wanted: Vec::new(),
             rebuilding: std::collections::HashSet::new(),
+            checking: std::collections::HashSet::new(),
             refused: std::collections::HashSet::new(),
+            holes: asked::Holes::default(),
         }
     }
 
@@ -1874,13 +2237,25 @@ impl BlasLru {
         self.last.insert(key, frame);
         self.evicted.remove(&key);
         self.refused.remove(&key);
+        self.checking.remove(&key);
         let mut recipe = b.clone();
         recipe.flags &= !(D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE.0 as u32);
         recipe.source_va = 0;
         recipe.postbuild = Vec::new();
         // (Marked when it is prepared: [`BlasLru::prepared`].)
         recipe.marks = None;
+        // (A rebuild reads the inputs as they are then: neither the marks
+        // of the title's call nor a copy are kept with the recipe.)
+        recipe.asked = None;
+        recipe.copy = None;
         self.recipes.insert(key, recipe);
+    }
+
+    /// Hardware ray tracing, `VICTORY_HW_RT_HOLES=1`: the structure at `dest`
+    /// was prepared with `inactive` geometries given inactive in their
+    /// place ([`asked::Holes`]).
+    fn hole(&mut self, dest: u64, inactive: u32) {
+        self.holes.prepared(dest, inactive);
     }
 
     /// Request `b` was prepared and its inputs read as `marks`: kept with
@@ -1899,6 +2274,7 @@ impl BlasLru {
     /// wanted again until the title asks for it ([`BlasLru::asked`]).
     fn refuse(&mut self, key: u64, recipe: OwnedBuild) {
         self.rebuilding.remove(&key);
+        self.checking.remove(&key);
         self.recipes.remove(&key);
         self.evicted.insert(key, recipe);
         self.refused.insert(key);
@@ -1909,6 +2285,9 @@ impl BlasLru {
         let recipe = self.recipes.get(&src).or_else(|| self.evicted.get(&src)).cloned();
         self.evicted.remove(&dest);
         self.refused.remove(&dest);
+        self.checking.remove(&dest);
+        // (A copy, a compaction, has the holes of its source.)
+        self.holes.copied(dest, src);
         match recipe {
             Some(mut r) => {
                 r.dest_va = dest;
@@ -1930,6 +2309,8 @@ impl BlasLru {
         r.dest_va = dest;
         self.recipes.remove(&dest);
         self.refused.remove(&dest);
+        self.checking.remove(&dest);
+        self.holes.copied(dest, src);
         self.evicted.insert(dest, r);
         self.last.insert(dest, frame);
         if !self.rebuilding.contains(&dest) && !self.wanted.contains(&dest) {
@@ -1944,8 +2325,10 @@ impl BlasLru {
         self.recipes.retain(|&k, _| !gone(k));
         self.evicted.retain(|&k, _| !gone(k));
         self.rebuilding.retain(|&k| !gone(k));
+        self.checking.retain(|&k| !gone(k));
         self.wanted.retain(|&k| !gone(k));
         self.refused.retain(|&k| !gone(k));
+        self.holes.forget(&gone);
     }
 
     /// A TLAS built at `frame` whose marks will come back: its stamp
@@ -1964,9 +2347,13 @@ impl BlasLru {
     /// The marks of TLAS `stamp` came back: the instances named `used`.
     fn complete(&mut self, stamp: u32, used: impl IntoIterator<Item = u64>) {
         let Some(frame) = self.in_flight.remove(&stamp) else { return };
+        let holes = !self.holes.is_empty();
         for key in used {
             if key == 0 {
                 continue;
+            }
+            if holes {
+                self.holes.named(key, frame);
             }
             let last = self.last.entry(key).or_insert(frame);
             *last = (*last).max(frame);
@@ -1978,6 +2365,7 @@ impl BlasLru {
                 self.wanted.push(key);
             }
         }
+        self.holes.back(frame);
     }
 
     /// The newest frame up to which every TLAS's marks are known: nothing
@@ -2039,23 +2427,42 @@ impl BlasLru {
 
     /// `key` was evicted: kept to be built again when named.
     fn evict(&mut self, key: u64) {
+        self.checking.remove(&key);
         if let Some(recipe) = self.recipes.remove(&key) {
             self.evicted.insert(key, recipe);
         }
     }
 
-    /// The evicted BLASes named since, with what to build them from.
+    /// The evicted BLASes named since, with what to build them from; their
+    /// verdicts to come ([`BlasLru::checked`]).
     fn take_wanted(&mut self) -> Vec<(u64, OwnedBuild)> {
         let wanted = std::mem::take(&mut self.wanted);
         let mut out = Vec::with_capacity(wanted.len());
         for key in wanted {
             if let Some(recipe) = self.evicted.remove(&key) {
                 self.rebuilding.insert(key);
+                self.checking.insert(key);
                 self.recipes.insert(key, recipe.clone());
                 out.push((key, recipe));
             }
         }
         out
+    }
+
+    /// Whether the verdict on `key` (taken by [`BlasLru::take_wanted`],
+    /// checked out of the queue's lock) still applies: nothing was done with
+    /// it meanwhile. Else its rebuild is let go, the state as it is now: the
+    /// title's new request, a copy, nothing (freed); wanted again if it is
+    /// evicted again.
+    fn checked(&mut self, key: u64) -> bool {
+        if self.checking.remove(&key) {
+            return true;
+        }
+        self.rebuilding.remove(&key);
+        if self.evicted.contains_key(&key) && !self.refused.contains(&key) && !self.wanted.contains(&key) {
+            self.wanted.push(key);
+        }
+        false
     }
 }
 
@@ -2353,6 +2760,11 @@ impl<T> Backlog<T> {
             self.order.push_front(key);
             self.items.insert(key, Waiting { item, job, bytes });
         }
+    }
+
+    /// What waits for `key`, to change in its place.
+    fn get_mut(&mut self, key: u64) -> Option<&mut T> {
+        self.items.get_mut(&key).map(|w| &mut w.item)
     }
 
     fn remove(&mut self, key: u64) -> Option<(T, BlasJob, u64)> {
@@ -3270,9 +3682,21 @@ struct HwRtManager {
     pool: Mutex<ScratchPool>,
     /// BLAS requests past the frame's budget (#3706). Lock order:
     /// `blas_table`, this, `as_map`.
+    ///
+    /// The rule: never held while waiting for a change of mapping (no read
+    /// of title memory under it, nor anything else that waits for
+    /// `crate::watch`'s change to end: the rebuild check reads out of it,
+    /// [`checked_out_of`]). The thread that holds a change does take it, in
+    /// [`title_memory_freed`] (with `lru` inside, the order above), and by
+    /// the rule waits there only for short work. (Held across the rebuild
+    /// check's reads, it stalled the flight of 2026-12-06, ab123, for
+    /// minutes: the title's thread that held the change waited here, and
+    /// every read of an input gone waited its full second for that change
+    /// to end.)
     queue: Mutex<BlasQueue>,
     /// The BLAS budget's LRU (#3706). Lock order: `blas_table`, `queue`,
-    /// this, `as_map`.
+    /// this, `as_map`. Under the same rule as `queue` (taken in
+    /// [`title_memory_freed`] too).
     lru: Mutex<BlasLru>,
     /// Readback buffers for the TLASes' marks ([`Feedback`]).
     readbacks: Mutex<LeasePool<ID3D12Resource>>,
@@ -3579,14 +4003,19 @@ fn report_lines(frames: f64) {
         pool.stats_rb.as_ref().map_or(0, |&(_, ptr)| u64::from(unsafe { ptr.add(i).read_volatile() }))
     };
     let z = |i: usize| SANITY[i].load(Ordering::Relaxed);
-    let spare = mgr.leases.lock().unwrap_or_else(|e| e.into_inner()).free_bytes;
+    let (spare, spare_small, spare_pieces) = {
+        let pool = mgr.leases.lock().unwrap_or_else(|e| e.into_inner());
+        (pool.free_bytes, pool.small_bytes, pool.free.len())
+    };
+    let lc = |i: usize| LEASE_COUNTS[i].load(Ordering::Relaxed);
     tracing::info!(
         "hardware RT inputs: index buffers clamped on the card {}, vertex buffers sanitised {} (of them half floats {}), \
          box geometries sanitised {}; vertices not sane moved onto their geometry's first: on the CPU {}, on the \
          card {}; boxes not sane or inverted made inactive or points {}; geometries \
          given inactive in their place {} ({}), with indices past their vertex count {}; decoded inputs \
          from the cache: meshlet IB {}, quant24 VB {}, changed and decoded again {}, no longer there {}, \
-         cache emptied past {} MB {} times, {} MB cached; build memory pieces made {} ({} MB), spare {} MB",
+         cache emptied past {} MB {} times, {} MB cached; build memory pieces made {} ({} MB), spare {} MB ({} \
+         pieces, {} MB of them up to 1 MB), let go {} ({} MB), given larger than asked {} (VICTORY_HW_RT_POOL_KEEP={})",
         z(0),
         z(1),
         z(7),
@@ -3607,7 +4036,16 @@ fn report_lines(frames: f64) {
         z(4),
         z(5) >> 20,
         spare >> 20,
+        spare_pieces,
+        spare_small >> 20,
+        lc(0),
+        lc(1) >> 20,
+        lc(2),
+        u8::from(pool_keep()),
     );
+    // (Hardware ray tracing: `VICTORY_HW_RT_MARKS`, `_HOLES`, `_COPY_INPUTS`,
+    // `_DROP_CHANGED`: a line each, only with its switch.)
+    asked::report_lines(frames, || mgr.lru.lock().unwrap_or_else(|e| e.into_inner()).holes.counts());
     let t = |i: usize| TX[i].load(Ordering::Relaxed);
     tracing::info!(
         "hardware RT transforms{}: taken at the title's call {}, not readable there {}, not finite {}, past the bound \
@@ -4047,8 +4485,23 @@ impl HwRtManager {
     /// `list` uses until it is reset after its last execution
     /// ([`LeasePool`]): its buffer and its GPU address.
     fn lease(&self, list: &HostList, bytes: u64) -> Option<(ID3D12Resource, u64)> {
-        let bucket = LeasePool::<ID3D12Resource>::bucket(bytes);
-        let spare = self.leases.lock().unwrap_or_else(|e| e.into_inner()).take(bucket);
+        let mut bucket = LeasePool::<ID3D12Resource>::bucket(bytes);
+        let spare = {
+            let mut pool = self.leases.lock().unwrap_or_else(|e| e.into_inner());
+            if pool_keep() {
+                // (The piece may be larger than asked: given back as its
+                // own size.)
+                pool.take_fit(bucket).map(|(size, buffer)| {
+                    if size != bucket {
+                        LEASE_COUNTS[2].fetch_add(1, Ordering::Relaxed);
+                    }
+                    bucket = size;
+                    buffer
+                })
+            } else {
+                pool.take(bucket)
+            }
+        };
         let buffer = match spare {
             Some(buffer) => buffer,
             None => {
@@ -4138,8 +4591,10 @@ impl HwRtManager {
                 let full = used > local / 100 * CARD_FULL_PERCENT;
                 let spare = if full { lease_spare_tight() } else { LEASE_SPARE };
                 if LEASE_SPARE_NOW.swap(spare, Ordering::Relaxed) != spare && full {
-                    let over = self.leases.lock().unwrap_or_else(|e| e.into_inner()).trim(spare);
-                    over.into_iter().for_each(retire_resource);
+                    let mut pool = self.leases.lock().unwrap_or_else(|e| e.into_inner());
+                    let over = if pool_keep() { pool.trim_keep(spare) } else { pool.trim(spare) };
+                    drop(pool);
+                    lease_let_go(over);
                 }
                 if b.0 < share {
                     static SAID: AtomicU64 = AtomicU64::new(0);
@@ -5197,7 +5652,37 @@ impl HwRtManager {
     /// rest waits ([`Backlog`]), its instances masked in the TLAS meanwhile.
     /// A request with postbuild info is never deferred (the title reads it).
     /// Given in chunks, each behind a DRED marker naming its counts.
-    fn blas_work(&self, list: &HostList, bound: &mut bool, mut new: Vec<OwnedBuild>) {
+    ///
+    /// Its reads of title memory are one [`ReadPass`]: at most about a
+    /// second waited for a change of mapping in all. A pass past 250 ms is
+    /// said, with what it did.
+    fn blas_work(&self, list: &HostList, bound: &mut bool, new: Vec<OwnedBuild>) {
+        let started = std::time::Instant::now();
+        let pass = ReadPass::new();
+        let requests = new.len();
+        let (checked, given) = self.blas_work_pass(list, bound, new);
+        let ms = started.elapsed().as_secs_f64() * 1000.0;
+        if ms > 250.0 {
+            let r = pass.reads();
+            tracing::warn!(
+                "hardware RT: a pass of BLAS work took {ms:.0} ms: {requests} requests, {checked} evicted BLASes checked for a \
+                 rebuild, {given} builds given; {} reads of title memory, {} not there, {} waits of a full second for a change \
+                 of mapping, {} reads not waited for after one (since the start: {} such waits, {} reads not waited for, {} \
+                 rebuilds let go as their BLAS changed during the check)",
+                r.reads,
+                r.failed,
+                r.full,
+                r.skipped,
+                PASS_TOTAL[0].load(Ordering::Relaxed) + r.full,
+                PASS_TOTAL[1].load(Ordering::Relaxed) + r.skipped,
+                REBUILD_LET_GO.load(Ordering::Relaxed),
+            );
+        }
+    }
+
+    /// [`HwRtManager::blas_work`]: the evicted BLASes checked for a rebuild
+    /// this time, and the builds given.
+    fn blas_work_pass(&self, list: &HostList, bound: &mut bool, mut new: Vec<OwnedBuild>) -> (usize, usize) {
         // The postbuild sizes (compacted and current size) are the size told
         // at prebuild ([`postbuild_answer`]): answered now, in this list, so
         // the build itself waits in the frame's budget like any other (its
@@ -5235,53 +5720,83 @@ impl HwRtManager {
         // The destinations of requests that waited ([`PreparedBlas::fresh`]).
         let mut fresh: std::collections::HashSet<u64> = std::collections::HashSet::new();
         let frame = crate::frame::current();
+        // (Hardware ray tracing, `VICTORY_HW_RT_COPY_INPUTS=1`: the requests
+        // deferred at their call, whose inputs are copied once the queue's
+        // lock is let go, [`asked::copy_now`].)
+        let copying = asked::copy_on();
+        let mut to_copy: Vec<(u64, Vec<OwnedGeometry>)> = Vec::new();
+        // Once a frame (#3706): the evicted BLASes an instance named wait
+        // for their build again, behind those waiting; then, past the BLAS
+        // budget, the least recently named go. `VICTORY_HW_RT_REBUILD_CHECK`:
+        // only from inputs as they were when the request was last prepared;
+        // else it stays evicted, its instances masked. Taken under the
+        // queue's lock, checked out of it ([`checked_out_of`]).
+        let check = rebuild_check();
+        let wanted = checked_out_of(
+            &self.queue,
+            |q: &mut BlasQueue| {
+                let (given, deferred) = q.budget.roll(frame)?;
+                PREP_AT_FRAME.store(STATS[12].load(Ordering::Relaxed), Ordering::Relaxed);
+                BUDGET[6].fetch_max(u64::from(given), Ordering::Relaxed);
+                BUDGET[7].fetch_max(u64::from(deferred), Ordering::Relaxed);
+                if !q.waiting.is_empty() {
+                    BUDGET[3].fetch_add(1, Ordering::Relaxed);
+                }
+                let wanted = self.lru.lock().unwrap_or_else(|e| e.into_inner()).take_wanted();
+                // The card tight and the budget full: they stay evicted, their
+                // instances masked (named again later, asked for again then).
+                if BLAS_FULL.load(Ordering::Relaxed) {
+                    LRU_TIGHT[1].fetch_add(wanted.len() as u64, Ordering::Relaxed);
+                    // (No verdict to come for them.)
+                    let mut lru = self.lru.lock().unwrap_or_else(|e| e.into_inner());
+                    for (key, _) in &wanted {
+                        lru.checking.remove(key);
+                    }
+                    return Some(Vec::new());
+                }
+                Some(wanted)
+            },
+            |(_, recipe): &(u64, OwnedBuild)| rebuild_verdict(check, recipe.marks.as_deref(), InputMark::holds),
+        );
+        let checked = wanted.as_ref().map_or(0, Vec::len);
         let moved = {
             let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
             let BlasQueue { budget, waiting } = &mut *q;
             let mut moved = false;
-            if let Some((given, deferred)) = budget.roll(frame) {
-                PREP_AT_FRAME.store(STATS[12].load(Ordering::Relaxed), Ordering::Relaxed);
-                BUDGET[6].fetch_max(u64::from(given), Ordering::Relaxed);
-                BUDGET[7].fetch_max(u64::from(deferred), Ordering::Relaxed);
-                if !waiting.is_empty() {
-                    BUDGET[3].fetch_add(1, Ordering::Relaxed);
-                }
-                // Once a frame (#3706): the evicted BLASes an instance named
-                // wait for their build again, behind those waiting; then,
-                // past the BLAS budget, the least recently named go.
-                let wanted = self.lru.lock().unwrap_or_else(|e| e.into_inner()).take_wanted();
-                // The card tight and the budget full: they stay evicted, their
-                // instances masked (named again later, asked for again then).
-                let wanted = if BLAS_FULL.load(Ordering::Relaxed) {
-                    LRU_TIGHT[1].fetch_add(wanted.len() as u64, Ordering::Relaxed);
-                    Vec::new()
-                } else {
-                    wanted
-                };
-                for (key, recipe) in wanted {
-                    LRU[3].fetch_add(1, Ordering::Relaxed);
-                    // `VICTORY_HW_RT_REBUILD_CHECK`: only from inputs as they
-                    // were when the request was last prepared; else it stays
-                    // evicted, its instances masked.
-                    match rebuild_verdict(rebuild_check(), recipe.marks.as_deref(), InputMark::holds) {
-                        Rebuild::Given => {
-                            if rebuild_check() {
-                                REBUILD[2].fetch_add(1, Ordering::Relaxed);
-                            }
-                        }
-                        why => {
-                            let n = REBUILD[usize::from(why == Rebuild::NoMarks)].fetch_add(1, Ordering::Relaxed);
-                            if n < 4 {
-                                tracing::info!(
-                                    "hardware RT: rebuild after eviction of BLAS {key:#x} refused: {} (VICTORY_HW_RT_REBUILD_CHECK=0: \
-                                     built as before); its instances stay masked until the title asks for it again",
-                                    if why == Rebuild::NoMarks { "its request was never prepared" } else { "inputs changed since the request" }
-                                );
-                            }
-                            self.lru.lock().unwrap_or_else(|e| e.into_inner()).refuse(key, recipe);
+            if let Some(wanted) = wanted {
+                // Out of the lock the title may have asked for one again,
+                // copied over it or freed its memory: those are let go.
+                let mut given = Vec::with_capacity(wanted.len());
+                {
+                    let mut lru = self.lru.lock().unwrap_or_else(|e| e.into_inner());
+                    for ((key, recipe), why) in wanted {
+                        LRU[3].fetch_add(1, Ordering::Relaxed);
+                        if !lru.checked(key) {
+                            REBUILD_LET_GO.fetch_add(1, Ordering::Relaxed);
                             continue;
                         }
+                        match why {
+                            Rebuild::Given => {
+                                if check {
+                                    REBUILD[2].fetch_add(1, Ordering::Relaxed);
+                                }
+                                given.push((key, recipe));
+                            }
+                            why => {
+                                let n = REBUILD[usize::from(why == Rebuild::NoMarks)].fetch_add(1, Ordering::Relaxed);
+                                if n < 4 {
+                                    tracing::info!(
+                                        "hardware RT: rebuild after eviction of BLAS {key:#x} refused: {} (VICTORY_HW_RT_REBUILD_CHECK=0: \
+                                         built as before); its instances stay masked until the title asks for it again",
+                                        if why == Rebuild::NoMarks { "its request was never prepared" } else { "inputs changed since the request" }
+                                    );
+                                }
+                                lru.refuse(key, recipe);
+                            }
+                        }
                     }
+                }
+                for (key, recipe) in given {
                     let (job, bytes) = (self.job_of(&recipe), input_bytes(&recipe));
                     moved |= waiting.push(key, recipe, job, bytes);
                 }
@@ -5322,6 +5837,9 @@ impl HwRtManager {
                 }
                 if waiting.contains(key) {
                     if b.postbuild.is_empty() {
+                        if copying && b.copy.is_none() {
+                            to_copy.push((key, b.geometries.clone()));
+                        }
                         waiting.push(key, b, job, bytes);
                         continue;
                     }
@@ -5345,6 +5863,9 @@ impl HwRtManager {
                     };
                     BUDGET[i].fetch_add(1, Ordering::Relaxed);
                     budget.deferred += 1;
+                    if copying && b.copy.is_none() {
+                        to_copy.push((key, b.geometries.clone()));
+                    }
                     moved |= waiting.push(key, b, job, bytes);
                 }
             }
@@ -5365,9 +5886,30 @@ impl HwRtManager {
             // The remap table masks those waiting, names those built.
             self.as_map_version.fetch_add(1, Ordering::Release);
         }
-        if go.is_empty() {
-            return;
+        // Hardware ray tracing, `VICTORY_HW_RT_COPY_INPUTS=1`: the inputs of
+        // the requests deferred at their call, copied now (out of the
+        // queue's lock: the title's thread takes it when it frees memory)
+        // and given to what waits there if it is still that request.
+        if !to_copy.is_empty() {
+            let copies: Vec<(u64, Vec<OwnedGeometry>, Arc<asked::InputCopy>)> = to_copy
+                .into_iter()
+                .filter_map(|(key, geometries)| asked::copy_now(&geometries).map(|c| (key, geometries, c)))
+                .collect();
+            if !copies.is_empty() {
+                let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+                for (key, geometries, copy) in copies {
+                    match q.waiting.get_mut(key) {
+                        Some(w) if w.copy.is_none() && w.geometries == geometries => w.copy = Some(copy),
+                        // (Taken, replaced or dropped meanwhile: let go.)
+                        _ => asked::copy_unused(),
+                    }
+                }
+            }
         }
+        if go.is_empty() {
+            return (checked, 0);
+        }
+        let given = go.len();
         let bytes: Vec<u64> = go.iter().map(|g| g.2).collect();
         let parts = chunks(&bytes, CHUNK_BUILDS, CHUNK_BYTES);
         let count = parts.len();
@@ -5405,7 +5947,14 @@ impl HwRtManager {
             let n = put_back.len() as u64;
             let back: Vec<(u64, OwnedBuild, BlasJob, u64)> = put_back
                 .into_iter()
-                .map(|b| {
+                .map(|mut b| {
+                    // (`VICTORY_HW_RT_COPY_INPUTS=1`: one of this frame's
+                    // calls deferred by the time box: copied now, as at its
+                    // deferral. One that waited already reads late as it
+                    // did: its call is past.)
+                    if copying && b.copy.is_none() && !fresh.contains(&b.dest_va) {
+                        b.copy = asked::copy_now(&b.geometries);
+                    }
                     let (job, bytes) = (self.job_of(&b), input_bytes(&b));
                     (b.dest_va, b, job, bytes)
                 })
@@ -5418,6 +5967,7 @@ impl HwRtManager {
             TIME_BOXED[1].fetch_add(n, Ordering::Relaxed);
             self.as_map_version.fetch_add(1, Ordering::Release);
         }
+        (checked, given)
     }
 
     /// A copy (or compaction) from `src` to `dest`: a build of `src` that
@@ -5477,6 +6027,9 @@ impl HwRtManager {
         // (`VICTORY_HW_RT_REBUILD_CHECK`: each build prepared, with what its
         // inputs read held; given to the recipes at the end, one lock.)
         let mut marked_builds: Vec<(&OwnedBuild, Arc<[InputMark]>)> = Vec::new();
+        // (Hardware ray tracing, `VICTORY_HW_RT_HOLES=1`: each structure
+        // prepared, with its geometries given inactive; to [`BlasLru::hole`].)
+        let mut holed: Vec<(u64, u32)> = Vec::new();
 
         for b in builds {
             if b.dest_va == 0 || b.is_tlas {
@@ -5516,6 +6069,14 @@ impl HwRtManager {
             // kept with the request's recipe below.)
             let check = rebuild_check();
             let mut marks: Vec<InputMark> = Vec::new();
+            // (Hardware ray tracing, `VICTORY_HW_RT_MARKS=1`: each geometry's
+            // inputs now against what they held at the title's call;
+            // `VICTORY_HW_RT_COPY_INPUTS=1`: what the request's copy holds is
+            // read from there while it is prepared.)
+            let since = b.asked.as_deref().map(|a| a.since_now(b.copy.as_deref()));
+            let reading = b.copy.as_ref().map(asked::Reading::new);
+            // (`VICTORY_HW_RT_HOLES=1`: its geometries given inactive.)
+            let mut inactive = 0u32;
             for g in &b.geometries {
                 let gi = host_geoms.len();
                 if check_mode() && gi < 8 {
@@ -5529,11 +6090,32 @@ impl HwRtManager {
                         fallback_marks(g, marks);
                     }
                 };
+                let at_call = since.as_ref().and_then(|s| s.get(gi)).copied();
+                // `VICTORY_HW_RT_DROP_CHANGED=1`: a request that waited is not
+                // built from inputs changed since the title's call (another
+                // object's bytes): the geometry is given inactive.
+                if let Some(s) = at_call
+                    && s.dropped()
+                {
+                    asked::note_dropped(s, || geometry_line(b, g));
+                    inactive += 1;
+                    fallback(&mut marks);
+                    let (triangles, gflags) = match *g {
+                        OwnedGeometry::Triangles { flags, .. } => (true, flags),
+                        OwnedGeometry::Aabbs { flags, .. } => (false, flags),
+                    };
+                    host_geoms.push(self.inactive_geometry(triangles, gflags));
+                    topology.push(0);
+                    continue;
+                }
                 match *g {
                     OwnedGeometry::Triangles { flags: gflags, index_buffer, .. } => {
                         let marks_here = check.then_some(&mut marks);
                         match self.prepare_triangles(list, &list4, bound, b, g, &mut stage, &mut work, was_update_req, marks_here) {
                             Ok((desc, staged)) => {
+                                if let Some(s) = at_call {
+                                    s.note_built();
+                                }
                                 for (bit, kind) in [(1u8, 1u8), (2, 2), (4, 3)] {
                                     if staged & bit != 0 {
                                         patches.push((gi, kind));
@@ -5545,7 +6127,9 @@ impl HwRtManager {
                                 topology.push(if indexed { index_buffer } else { 0 });
                             }
                             Err(why) => {
-                                note_inactive(why, || geometry_line(b, g));
+                                asked::note_inactive(at_call, why);
+                                note_inactive(why, || format!("{}{}", geometry_line(b, g), asked::since_text(at_call, why)));
+                                inactive += 1;
                                 fallback(&mut marks);
                                 host_geoms.push(self.inactive_geometry(true, gflags));
                                 topology.push(0);
@@ -5563,13 +6147,18 @@ impl HwRtManager {
                             (gflags, count, start_address, stride),
                         ) {
                             Ok(desc) => {
+                                if let Some(s) = at_call {
+                                    s.note_built();
+                                }
                                 if check {
                                     marks.push(InputMark::of_range(start_address, aabb_span(count, stride).unwrap_or(0)));
                                 }
                                 desc
                             }
                             Err(why) => {
-                                note_inactive(why, || geometry_line(b, g));
+                                asked::note_inactive(at_call, why);
+                                note_inactive(why, || format!("{}{}", geometry_line(b, g), asked::since_text(at_call, why)));
+                                inactive += 1;
                                 fallback(&mut marks);
                                 self.inactive_geometry(false, gflags)
                             }
@@ -5579,9 +6168,13 @@ impl HwRtManager {
                     }
                 }
             }
+            drop(reading);
             CPU[0].fetch_add(geometries.elapsed().as_micros() as u64, Ordering::Relaxed);
             if check {
                 marked_builds.push((b, Arc::from(marks)));
+            }
+            if asked::holes_on() && !b.geometries.is_empty() {
+                holed.push((b.dest_va, inactive));
             }
 
             if !host_geoms.is_empty() {
@@ -5605,10 +6198,13 @@ impl HwRtManager {
             }
         }
         self.flush_blas_batch(list, &list4, &mut stage, &mut prepared, &mut work);
-        if !marked_builds.is_empty() {
+        if !marked_builds.is_empty() || !holed.is_empty() {
             let mut lru = self.lru.lock().unwrap_or_else(|e| e.into_inner());
             for (b, marks) in marked_builds {
                 lru.prepared(b, marks);
+            }
+            for (dest, n) in holed {
+                lru.hole(dest, n);
             }
         }
         STATS[12].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -6566,8 +7162,17 @@ impl HwRtManager {
     }
 }
 
+/// The manager ([`manager`]), once made.
+static MGR: OnceLock<Option<HwRtManager>> = OnceLock::new();
+
+/// For the hang report: whether the BLAS queue's lock ([`HwRtManager::queue`])
+/// is held now; `None` with no manager (none is made here).
+pub(crate) fn queue_held() -> Option<bool> {
+    let mgr = MGR.get()?.as_ref()?;
+    Some(matches!(mgr.queue.try_lock(), Err(std::sync::TryLockError::WouldBlock)))
+}
+
 fn manager() -> Option<&'static HwRtManager> {
-    static MGR: OnceLock<Option<HwRtManager>> = OnceLock::new();
     MGR.get_or_init(|| {
         let host = host()?;
         if !supported(&host.device) {
@@ -6857,6 +7462,9 @@ pub fn build_batched2(list: This, num_descs: u32, descs: *const XboxBatchedBuild
                 postbuild.push((p.dest_buffer, p.info_type));
             }
         }
+        // (Hardware ray tracing, `VICTORY_HW_RT_MARKS=1`: what the inputs
+        // hold now, at the title's call.)
+        let asked = (!is_tlas && asked::take_marks()).then(|| asked::Asked::now(&geometries));
         builds.push(OwnedBuild {
             dest_va: d.desc.dest_va,
             source_va: d.desc.source_va,
@@ -6868,6 +7476,8 @@ pub fn build_batched2(list: This, num_descs: u32, descs: *const XboxBatchedBuild
             geometries,
             postbuild,
             marks: None,
+            asked,
+            copy: None,
         });
     }
     crate::list::record_hwrt(list, HwRtOp::Build(builds));
@@ -6914,6 +7524,7 @@ pub fn rehydrate_batched2(
         let d = unsafe { descs.add(i).read_unaligned() };
         // SAFETY: rehydration descriptors contain full `D3D12_RAYTRACING_GEOMETRY_DESC` buffers!
         let geometries = unsafe { read_geometries(&d.inputs) };
+        let asked = asked::take_marks().then(|| asked::Asked::now(&geometries));
         builds.push(OwnedBuild {
             dest_va: d.dest_va,
             source_va: 0,
@@ -6925,6 +7536,8 @@ pub fn rehydrate_batched2(
             geometries,
             postbuild: Vec::new(),
             marks: None,
+            asked,
+            copy: None,
         });
     }
     STATS[3].fetch_add(u64::from(num_descs), Ordering::Relaxed);
@@ -7171,10 +7784,17 @@ pub(crate) fn title_memory_freed(at: usize, len: usize) {
     map.retain(|&va, _| !(lo <= va && va < hi));
     let mut removed = before - map.len();
     drop(map);
-    // Requests waiting for a structure there go with it.
-    removed += mgr.queue.lock().unwrap_or_else(|e| e.into_inner()).waiting.retain(|va| !(lo <= va && va < hi));
-    // Nor are those evicted built again.
-    mgr.lru.lock().unwrap_or_else(|e| e.into_inner()).forget(|va| lo <= va && va < hi);
+    // Requests waiting for a structure there go with it, nor are those
+    // evicted built again: both under the queue's lock, so a rebuild checked
+    // out of it (`blas_work`) is let go either here, waiting, or there, when
+    // its verdict is applied ([`BlasLru::checked`]). (This thread may hold a
+    // change of mapping: by [`HwRtManager::queue`]'s rule nothing under these
+    // locks waits for it.)
+    {
+        let mut q = mgr.queue.lock().unwrap_or_else(|e| e.into_inner());
+        removed += q.waiting.retain(|va| !(lo <= va && va < hi));
+        mgr.lru.lock().unwrap_or_else(|e| e.into_inner()).forget(|va| lo <= va && va < hi);
+    }
     {
         let mut ibs = mgr.decoded_ibs.write().unwrap_or_else(|e| e.into_inner());
         ibs.retain(|&(ib_va, ..), _| !(lo <= ib_va && ib_va < hi));
@@ -7542,6 +8162,8 @@ mod tests {
             geometries: vec![OwnedGeometry::Aabbs { flags: 0, count: 1, start_address: 0x1000, stride: 24 }],
             postbuild: vec![(0x2000, 0)],
             marks: None,
+            asked: None,
+            copy: None,
         }
     }
 
@@ -7575,6 +8197,41 @@ mod tests {
         lru.asked(&blas(0xA, 0), 4);
         assert!(!lru.refused.contains(&0xA) && !lru.evicted.contains_key(&0xA), "asked anew: a fresh recipe");
         assert!(lru.recipes[&0xA].marks.is_none(), "not prepared yet");
+    }
+
+    /// The rebuild check runs out of the queue's lock: what was done with a
+    /// BLAS meanwhile wins over its verdict.
+    #[test]
+    fn a_verdict_checked_out_of_the_lock_applies_only_to_what_is_unchanged() {
+        let evicted_and_wanted = |lru: &mut BlasLru, keys: &[u64], frame: u64| {
+            for &k in keys {
+                lru.asked(&blas(k, 0), frame);
+                lru.evict(k);
+            }
+            let stamp = lru.submit(frame + 1);
+            lru.complete(stamp, keys.iter().copied());
+            let wanted = lru.take_wanted();
+            assert_eq!(wanted.len(), keys.len());
+            assert!(keys.iter().all(|k| lru.checking.contains(k) && lru.rebuilding.contains(k)));
+        };
+        let mut lru = BlasLru::new(0);
+        evicted_and_wanted(&mut lru, &[0xA, 0xB, 0xC, 0xD], 1);
+        // Meanwhile: 0xB asked for anew, 0xC's memory freed, 0xD copied
+        // over with an evicted source (evicted again, wanted again).
+        lru.asked(&blas(0xB, 0), 5);
+        lru.forget(|k| k == 0xC);
+        lru.asked(&blas(0xE, 0), 5);
+        lru.evict(0xE);
+        assert!(lru.copied_evicted(0xD, 0xE, 5));
+        assert!(lru.checked(0xA), "nothing done with it: its verdict applies");
+        assert!(!lru.checking.contains(&0xA) && lru.rebuilding.contains(&0xA));
+        assert!(!lru.checked(0xB), "the title's new request rules");
+        assert!(lru.recipes[&0xB].marks.is_none() && !lru.rebuilding.contains(&0xB) && !lru.evicted.contains_key(&0xB));
+        assert!(!lru.checked(0xC), "freed: let go");
+        assert!(!lru.recipes.contains_key(&0xC) && !lru.evicted.contains_key(&0xC) && !lru.wanted.contains(&0xC));
+        assert!(!lru.checked(0xD), "a copy of an evicted one now");
+        assert!(lru.evicted.contains_key(&0xD) && !lru.rebuilding.contains(&0xD));
+        assert_eq!(lru.take_wanted().into_iter().map(|w| w.0).collect::<Vec<_>>(), vec![0xD], "wanted again, as evicted");
     }
 
     fn live(keys: &[u64]) -> Vec<LiveBlas> {
@@ -7956,6 +8613,106 @@ mod safe_reads_tests {
         std::hint::black_box(&bytes);
     }
 
+    /// The stall of 2026-12-06 (ab123) with stand-ins: a thread that holds a
+    /// change of mapping tells of memory freed, which takes the queue's lock
+    /// ([`title_memory_freed`]); each verdict of the rebuild check waits, a
+    /// second at most, for that change to end (a read of an input gone).
+    /// Checked out of the lock, the teller gets the lock, the change ends and
+    /// the verdicts come at once. Checked under it (the shape before), each
+    /// would wait its full second and find the change still open.
+    #[test]
+    fn the_rebuild_check_waits_for_no_change_of_mapping_under_the_queue_lock() {
+        use std::sync::atomic::AtomicBool;
+        use std::time::{Duration, Instant};
+        let queue: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(vec![1, 2, 3, 4, 5]));
+        // The stand-in change of mapping, open.
+        let open = Arc::new(AtomicBool::new(true));
+        let (took, taken) = std::sync::mpsc::channel::<()>();
+        let mapper = {
+            let (queue, open) = (queue.clone(), open.clone());
+            std::thread::spawn(move || {
+                taken.recv().unwrap();
+                // `title_memory_freed`: the queue's lock, the change held.
+                queue.lock().unwrap().retain(|&k| k != 3);
+                open.store(false, Ordering::SeqCst);
+            })
+        };
+        // As `watch::change_done`: until the change is over, a second at most.
+        let change_over = || {
+            let t = Instant::now();
+            while open.load(Ordering::SeqCst) && t.elapsed() < Duration::from_secs(1) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            !open.load(Ordering::SeqCst)
+        };
+        let started = Instant::now();
+        let verdicts = checked_out_of(
+            &*queue,
+            |q: &mut Vec<u64>| {
+                took.send(()).unwrap();
+                Some(q.clone())
+            },
+            |_| if change_over() { Rebuild::Given } else { Rebuild::Changed },
+        )
+        .unwrap();
+        mapper.join().unwrap();
+        assert!(verdicts.iter().all(|v| v.1 == Rebuild::Given), "the change ended while the check waited: {verdicts:?}");
+        assert!(started.elapsed() < Duration::from_millis(2500), "took {:?}", started.elapsed());
+        assert_eq!(*queue.lock().unwrap(), vec![1, 2, 4, 5], "the freed one went");
+        assert!(checked_out_of(&*queue, |_: &mut Vec<u64>| None::<Vec<u64>>, |_| Rebuild::Given).is_none(), "nothing taken");
+    }
+
+    /// The thread that holds the change of mapping never waits for it: it
+    /// cannot end while that thread waits.
+    #[test]
+    fn a_read_on_the_thread_that_holds_the_change_does_not_wait_for_it() {
+        let _one = crate::watch::one_test_at_a_time();
+        let changing = crate::watch::title_memory_remapping();
+        let full = crate::watch::full_waits_here();
+        let t = std::time::Instant::now();
+        assert_eq!(read_live(0x10, 16), None);
+        assert!(t.elapsed() < std::time::Duration::from_millis(500), "took {:?}", t.elapsed());
+        assert_eq!(crate::watch::full_waits_here(), full);
+        drop(changing);
+    }
+
+    /// A change of mapping held by another thread that does not end: one
+    /// read of a pass waits its full second, the others of the pass not.
+    #[test]
+    fn a_pass_waits_about_a_second_at_most_for_a_change_that_does_not_end() {
+        use std::time::{Duration, Instant};
+        let _one = crate::watch::one_test_at_a_time();
+        let (held, holding) = std::sync::mpsc::channel::<()>();
+        let (end, ended) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let changing = crate::watch::title_memory_remapping();
+            held.send(()).unwrap();
+            // Until told, or 10 s at most.
+            let _ = ended.recv_timeout(Duration::from_secs(10));
+            drop(changing);
+        });
+        holding.recv().unwrap();
+        let full = crate::watch::full_waits_here();
+        let t = Instant::now();
+        let pass = ReadPass::new();
+        for k in 0..5u64 {
+            assert_eq!(read_live(0x10 + k * 0x1000, 16), None, "not there");
+        }
+        let r = pass.reads();
+        drop(pass);
+        let took = t.elapsed();
+        end.send(()).unwrap();
+        holder.join().unwrap();
+        assert_eq!((r.reads, r.failed, r.full, r.skipped), (5, 5, 1, 4), "{r:?}");
+        assert_eq!(crate::watch::full_waits_here(), full + 1);
+        assert!(took >= Duration::from_millis(900) && took < Duration::from_millis(2500), "took {took:?}");
+        assert!(!PASS.get().on, "the pass is over");
+        // A read once the change is over, out of a pass: at once.
+        let t = Instant::now();
+        assert_eq!(read_live(0x10, 16), None);
+        assert!(t.elapsed() < Duration::from_millis(500));
+    }
+
     #[test]
     fn spare_build_memory_is_cut_down_largest_first() {
         let mut pool: LeasePool<u32> = LeasePool::new();
@@ -7968,6 +8725,181 @@ mod safe_reads_tests {
         assert_eq!(pool.trim(b), vec![2]);
         assert_eq!(pool.free_bytes, b);
         assert_eq!(pool.take(b), Some(1));
+    }
+
+    const MB: u64 = 1 << 20;
+
+    #[test]
+    fn lease_pool_keep_takes_the_smallest_piece_that_holds_the_ask() {
+        let mut pool: LeasePool<u32> = LeasePool::new();
+        assert!(pool.give_keep(4 * MB, 1, LEASE_SPARE).is_empty());
+        assert!(pool.give_keep(16 * MB, 2, LEASE_SPARE).is_empty());
+        assert!(pool.give_keep(64 * MB, 3, LEASE_SPARE).is_empty());
+        assert!(pool.give_keep(8 * MB, 4, LEASE_SPARE).is_empty());
+        assert_eq!(pool.take_fit(8 * MB), Some((8 * MB, 4)), "its own size first");
+        assert_eq!(pool.take_fit(2 * MB), Some((4 * MB, 1)), "the next size up");
+        assert_eq!(pool.take_fit(2 * MB), None, "16 MB is past four times 2 MB: kept for larger asks");
+        assert_eq!(pool.take_fit(32 * MB), Some((64 * MB, 3)));
+        assert_eq!(pool.take_fit(128 * MB), None, "nothing smaller than asked");
+        assert_eq!(pool.take_fit(16 * MB), Some((16 * MB, 2)));
+        assert_eq!(pool.free_bytes, 0);
+        assert!(pool.free.is_empty());
+    }
+
+    #[test]
+    fn lease_pool_keep_lets_go_the_size_asked_for_longest_ago() {
+        // After loading: the pool full of a size play no longer asks for.
+        let most = 64 * MB;
+        let mut pool: LeasePool<u32> = LeasePool::new();
+        assert_eq!(pool.take_fit(32 * MB), None);
+        assert_eq!(pool.take_fit(32 * MB), None);
+        assert!(pool.give_keep(32 * MB, 1, most).is_empty());
+        assert!(pool.give_keep(32 * MB, 2, most).is_empty());
+        // In play a 2 MB piece is asked for, made, and given back to the
+        // full pool: one of the loading pieces goes, not it.
+        assert_eq!(pool.take_fit(2 * MB), None, "none of that size: made");
+        let gone = pool.give_keep(2 * MB, 3, most);
+        assert_eq!(gone.len(), 1, "one 32 MB piece let go");
+        assert!(gone[0] == 1 || gone[0] == 2);
+        assert_eq!(pool.free_bytes, 34 * MB);
+        // The next frame finds it: nothing made, nothing let go.
+        for _ in 0..10 {
+            assert_eq!(pool.take_fit(2 * MB), Some((2 * MB, 3)));
+            assert!(pool.give_keep(2 * MB, 3, most).is_empty());
+        }
+        // As before: the piece given back to the full pool went, every time.
+        let mut old: LeasePool<u32> = LeasePool::new();
+        assert_eq!(old.give_within(32 * MB, 1, most), None);
+        assert_eq!(old.give_within(32 * MB, 2, most), None);
+        assert_eq!(old.take(2 * MB), None);
+        assert_eq!(old.give_within(2 * MB, 3, most), Some(3));
+        assert_eq!(old.take(2 * MB), None, "made again");
+
+        // A piece of a size asked for before every spare one goes itself.
+        let most = 6 * MB;
+        let mut pool: LeasePool<u32> = LeasePool::new();
+        assert_eq!(pool.take_fit(4 * MB), None);
+        for _ in 0..3 {
+            assert_eq!(pool.take_fit(2 * MB), None);
+        }
+        for p in 10..13 {
+            assert!(pool.give_keep(2 * MB, p, most).is_empty());
+        }
+        assert_eq!(pool.give_keep(4 * MB, 1, most), vec![1]);
+        assert_eq!(pool.free_bytes, 6 * MB);
+        // And one larger than the bound never stays.
+        assert_eq!(pool.take_fit(8 * MB), None);
+        assert_eq!(pool.give_keep(8 * MB, 2, most), vec![2]);
+        assert_eq!(pool.free_bytes, 6 * MB);
+    }
+
+    #[test]
+    fn lease_pool_keep_cuts_down_the_size_asked_for_longest_ago_first() {
+        let mut pool: LeasePool<u32> = LeasePool::new();
+        for size in [64 * MB, 8 * MB, 32 * MB] {
+            assert_eq!(pool.take_fit(size), None);
+        }
+        assert!(pool.give_keep(64 * MB, 1, LEASE_SPARE).is_empty());
+        assert!(pool.give_keep(8 * MB, 2, LEASE_SPARE).is_empty());
+        assert!(pool.give_keep(32 * MB, 3, LEASE_SPARE).is_empty());
+        assert!(pool.give_keep(MB, 4, LEASE_SPARE).is_empty());
+        assert!(pool.trim_keep(LEASE_SPARE).is_empty());
+        // 64 MB was asked for first, 8 MB next.
+        assert_eq!(pool.trim_keep(40 * MB), vec![1]);
+        assert_eq!(pool.trim_keep(32 * MB), vec![2]);
+        assert_eq!(pool.trim_keep(0), vec![3]);
+        assert_eq!(pool.free_bytes, MB, "the small piece stays");
+        assert_eq!(pool.take_fit(MB), Some((MB, 4)));
+    }
+
+    #[test]
+    fn lease_pool_keep_keeps_small_pieces_outside_the_bound() {
+        let most = 4 * MB;
+        let mut pool: LeasePool<u32> = LeasePool::new();
+        assert!(pool.give_keep(4 * MB, 1, most).is_empty());
+        // Pieces up to 1 MB stay though the bound is reached...
+        assert!(pool.give_keep(MB, 2, most).is_empty());
+        assert!(pool.give_keep(LEASE_MIN, 3, most).is_empty());
+        assert_eq!(pool.free_bytes, 5 * MB + LEASE_MIN);
+        assert_eq!(pool.small_bytes, MB + LEASE_MIN);
+        // ...and do not push out the large ones...
+        assert!(pool.give_keep(MB, 4, most).is_empty());
+        assert_eq!(pool.take_fit(4 * MB), Some((4 * MB, 1)));
+        // ...up to their own bound.
+        let mut pool: LeasePool<u32> = LeasePool::new();
+        let n = (LEASE_SMALL_SPARE / MB) as u32;
+        for p in 0..n {
+            assert!(pool.give_keep(MB, p, 0).is_empty());
+        }
+        assert_eq!(pool.give_keep(MB, n, 0), vec![n], "past the small pieces' bound: let go");
+        assert_eq!(pool.small_bytes, LEASE_SMALL_SPARE);
+        assert_eq!(LEASE_SMALL, MB);
+        // The old rules count them in the one bound.
+        let mut old: LeasePool<u32> = LeasePool::new();
+        assert_eq!(old.give_within(4 * MB, 1, most), None);
+        assert_eq!(old.give_within(MB, 2, most), Some(2));
+    }
+
+    #[test]
+    fn lease_pool_keep_stays_within_its_bounds_under_changing_sizes() {
+        // Changing sizes, as in the opening's camera cuts: pieces taken
+        // (made when none is spare) and given back in bursts; the spare
+        // pieces never pass the bounds and none is lost or handed out twice.
+        let most = 256 * MB;
+        let mut pool: LeasePool<u32> = LeasePool::new();
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let (mut made, mut gone) = (0u32, 0usize);
+        let mut held: Vec<(u64, u32)> = Vec::new();
+        for round in 0..2000u64 {
+            // The sizes asked for drift: a window of five powers of two
+            // moving over 64 KB to 256 MB.
+            let low = 16 + (round / 200) % 8;
+            for _ in 0..(next() % 6) {
+                let size = LeasePool::<u32>::bucket(1 << (low + next() % 5));
+                match pool.take_fit(size) {
+                    Some((b, p)) => {
+                        assert!(b >= size && b <= size * LEASE_FIT_MOST, "{b} for {size}");
+                        assert!(!held.iter().any(|&(_, q)| q == p), "handed out twice");
+                        held.push((b, p));
+                    }
+                    None => {
+                        made += 1;
+                        held.push((size, made));
+                    }
+                }
+            }
+            for _ in 0..(next() % 6) {
+                if held.is_empty() {
+                    break;
+                }
+                let (b, p) = held.swap_remove((next() % held.len() as u64) as usize);
+                gone += pool.give_keep(b, p, most).len();
+                let sum: u64 = pool.free.iter().map(|&(b, _)| b).sum();
+                let small: u64 = pool.free.iter().filter(|&&(b, _)| b <= LEASE_SMALL).map(|&(b, _)| b).sum();
+                assert_eq!(pool.free_bytes, sum);
+                assert_eq!(pool.small_bytes, small);
+                assert!(sum - small <= most, "past the bound: {}", (sum - small) >> 20);
+                assert!(small <= LEASE_SMALL_SPARE);
+            }
+        }
+        assert_eq!(made as usize, held.len() + pool.free.len() + gone, "every piece accounted for");
+    }
+
+    #[test]
+    fn lease_pool_keep_switch() {
+        assert!(pool_keep_of(Some("1")));
+        assert!(pool_keep_of(Some(" 1 ")));
+        assert!(!pool_keep_of(Some("0")));
+        assert!(POOL_KEEP_DEFAULT, "on by default");
+        assert!(pool_keep_of(None));
+        assert_eq!(pool_keep_of(None), POOL_KEEP_DEFAULT);
+        assert_eq!(pool_keep_of(Some("yes")), POOL_KEEP_DEFAULT);
     }
 
     #[test]

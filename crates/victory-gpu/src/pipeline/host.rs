@@ -655,6 +655,9 @@ impl HostPipeline {
             .map_or(1, |u| u.dword.max(1));
         #[cfg(feature = "diagnostics")]
         let any_watched = bound.iter().any(|s| s.shader.watched);
+        // `VICTORY_SAMPLER_ORDER=1`: the places of its static samplers go
+        // into the pipeline's name in the library (`super::samplers`).
+        let places = super::samplers::places(&samplers);
         let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
             Ok(root) => root,
             Err(e) => {
@@ -662,6 +665,7 @@ impl HostPipeline {
                 return None;
             }
         };
+        let root_blob = if places.is_empty() { root_blob } else { [root_blob, places].concat() };
         let code = |i: usize| {
             stages.get(i).and_then(|(s, _)| s.translated()).map_or(
                 D3D12_SHADER_BYTECODE::default(),

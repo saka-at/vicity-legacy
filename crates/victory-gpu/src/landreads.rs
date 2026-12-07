@@ -590,7 +590,15 @@ struct Book {
     sites: HashMap<(Who, usize, [usize; CHAIN]), u64>,
     /// The chain of the touch being counted ([`counted`] for [`Book::touched`]).
     chain: [usize; CHAIN],
+    /// `crate::cardall`'s storm rule (`VICTORY_CARD_OWNS_ALL_STORM`, round
+    /// H): refreshes' faults on guarded ranges since the last frame, by 64
+    /// KiB block: block, faults. Within its room (the fault handler does
+    /// not allocate); [`take_refresh_hits`].
+    refresh_hits: Vec<(usize, u32)>,
 }
+
+/// Room of [`Book::refresh_hits`].
+const REFRESH_HITS: usize = 256;
 
 impl Book {
     fn new() -> Book {
@@ -606,6 +614,7 @@ impl Book {
             range_faults: 0,
             sites: HashMap::new(),
             chain: [0; CHAIN],
+            refresh_hits: Vec::with_capacity(REFRESH_HITS),
         }
     }
 
@@ -734,6 +743,14 @@ impl Book {
         self.range_faults += 1;
         if who == Who::Refresh {
             OURS[OURS_REFRESH].fetch_add(1, Relaxed);
+            if crate::cardall::storm_now() {
+                let block = page & !(STORM_BLOCK - 1);
+                if let Some(hit) = self.refresh_hits.iter_mut().find(|h| h.0 == block) {
+                    hit.1 = hit.1.saturating_add(1);
+                } else if self.refresh_hits.len() < self.refresh_hits.capacity() {
+                    self.refresh_hits.push((block, 1));
+                }
+            }
             return Touch::Again;
         }
         if g.fired.len() < g.fired.capacity() {
@@ -854,8 +871,26 @@ fn fault_ours(at: usize, write: bool, rip: usize, rsp: usize) -> bool {
     // by the title's code (or a library's): the card's bytes come into title
     // memory before the read is made again (waited for here, a while at
     // most). Not for code of ours, which may hold what the fetch needs.
-    if ours && !write && !holding && who.titles() {
-        crate::cardall::read_fault(page, who, tid, site);
+    // A write of the title's there waits so as well
+    // (`VICTORY_CARD_OWNS_ALL_WRITES`, round H): it is made over the card's
+    // bytes, and the unit is the title's memory again.
+    if ours && (!write || crate::cardall::writes_fetch_now()) && !holding && who.titles() {
+        crate::cardall::read_fault(page, who, tid, site, write);
+    }
+    // `VICTORY_CARD_OWNS_ALL_TRACE`: a write there that nothing fetches for
+    // (ours, or the title's with the write rule off) is told at once.
+    if ours
+        && write
+        && !holding
+        && crate::cardall::trace_now()
+        && (who == Who::Ours || who.titles() && !crate::cardall::writes_fetch_now())
+    {
+        let mut frames = [0usize; 5];
+        frames[0] = site;
+        if who == Who::Ours {
+            frames[1..].copy_from_slice(&chain(rip));
+        }
+        crate::cardall::write_noted(page, who, frames);
     }
     ours
 }
@@ -866,7 +901,9 @@ fn counted(page: usize, who: Who, write: bool, tid: u32, site: usize, rip: usize
     let book = book.as_mut()?;
     // Who called the routine of ours that touched a sample (a sample's only:
     // the walk costs some microseconds).
-    if who == Who::Ours && book.samples.get(&page).is_some_and(|s| s.armed) {
+    // (And with `VICTORY_CARD_OWNS_ALL_TRACE`, every one of ours: round H's
+    // lines name who wrote owned memory.)
+    if who == Who::Ours && (crate::cardall::trace_now() || book.samples.get(&page).is_some_and(|s| s.armed)) {
         book.chain = chain(rip);
     }
     Some(match book.touched(page, who, write, tid, site) {
@@ -1180,10 +1217,79 @@ pub(crate) fn kernel_open(at: usize, len: usize) {
     let (from, to) = (at & !(PAGE - 1), at.saturating_add(len).next_multiple_of(PAGE));
     // (Asked of the book first: most of the kernel's accesses meet no guard
     // of ours, and then cost no query of the protections.)
-    let meets = with_book(|b| b.guarded.iter().any(|g| g.from < to && from < g.to) || b.samples.range(from..to).next().is_some());
+    let meets = with_book(|b| {
+        let meets = b.guarded.iter().any(|g| g.from < to && from < g.to) || b.samples.range(from..to).next().is_some();
+        // `crate::cardall`'s quiet refreshes (round H) leave out only pages
+        // whose guard is on: these are not so until guarded again.
+        if meets && crate::cardall::quiet() {
+            for g in b.guarded.iter_mut().filter(|g| g.from < to && from < g.to) {
+                let mut p = from.max(g.from);
+                while p < to.min(g.to) {
+                    g.set(p, false);
+                    p += PAGE;
+                }
+            }
+        }
+        meets
+    });
     if meets {
         unguard(from, to - from);
     }
+}
+
+/// The 64 KiB blocks of [`Book::refresh_hits`].
+const STORM_BLOCK: usize = 64 << 10;
+
+/// `crate::cardall`'s storm rule: the refreshes' faults on guarded ranges
+/// since the last call, by 64 KiB block (block, faults).
+pub(crate) fn take_refresh_hits() -> Vec<(usize, u32)> {
+    if !ACTIVE.load(Relaxed) {
+        return Vec::new();
+    }
+    with_book(|b| {
+        if b.refresh_hits.is_empty() {
+            Vec::new()
+        } else {
+            std::mem::replace(&mut b.refresh_hits, Vec::with_capacity(REFRESH_HITS))
+        }
+    })
+}
+
+/// `crate::cardall`'s quiet refreshes (round H): the runs of whole pages of
+/// `[from, to)` (in order) that lie in guarded ranges with their guard on
+/// by the record: not taken off by a touch, an opening, the kernel's access
+/// or a forgetting since they were last guarded.
+pub(crate) fn intact_runs(from: usize, to: usize) -> Vec<(usize, usize)> {
+    let (from, to) = (from.next_multiple_of(PAGE), to & !(PAGE - 1));
+    if !ACTIVE.load(Relaxed) || from >= to {
+        return Vec::new();
+    }
+    let mut runs: Vec<(usize, usize)> = with_book(|b| {
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        for g in b.guarded.iter().filter(|g| g.from < to && from < g.to) {
+            let (mut p, end) = (from.max(g.from), to.min(g.to));
+            while p < end {
+                // (A touched page's bit went with the touch, [`Book::touched`].)
+                if g.bit(p) {
+                    match runs.last_mut() {
+                        Some(r) if r.1 == p => r.1 = p + PAGE,
+                        _ => runs.push((p, p + PAGE)),
+                    }
+                }
+                p += PAGE;
+            }
+        }
+        runs
+    });
+    runs.sort_unstable();
+    let mut joined: Vec<(usize, usize)> = Vec::with_capacity(runs.len());
+    for (a, z) in runs {
+        match joined.last_mut() {
+            Some(r) if r.1 == a => r.1 = z,
+            _ => joined.push((a, z)),
+        }
+    }
+    joined
 }
 
 /// Takes the guard off the pages of `[from, to)` (every page it touches) that
