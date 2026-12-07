@@ -962,6 +962,32 @@ mod tests {
         }
     }
 
+    /// A subobject of a kind with no known size (depth stencil 2) after a
+    /// whole shader record still ends the walk and makes a pipeline of what
+    /// came before, as before the bounds checks; the same shader record cut
+    /// anywhere inside is refused.
+    #[test]
+    fn an_unknown_kind_still_hands_off_the_prefix() {
+        let ps = [4u8; 5];
+        let mut stream = vec![0u8; 40];
+        for (at, v) in [(0, 2), (8, ps.as_ptr() as u64), (16, ps.len() as u64), (24, 100)] {
+            stream[at..at + 8].copy_from_slice(&v.to_le_bytes());
+        }
+        let desc = StreamDesc {
+            size: stream.len(),
+            stream: stream.as_ptr(),
+        };
+        let mut p = std::ptr::null();
+        assert_eq!(create_stream(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut p), S_OK);
+        assert_eq!(shaders(p), [("pixel", ps.to_vec())]);
+        for size in 1..24 {
+            assert_stream_rejected(&StreamDesc {
+                size,
+                stream: stream.as_ptr(),
+            });
+        }
+    }
+
     /// The console's own subobjects (type then 4-byte aligned data, padded
     /// to 8) are stepped over instead of ending the stream.
     #[test]
