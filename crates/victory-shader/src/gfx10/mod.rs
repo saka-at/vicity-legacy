@@ -218,7 +218,17 @@ fn instruction(code: &[u8], offset: usize) -> Result<Instruction, ShaderError> {
         // Literal constant, SDWA, DPP16, DPP8, DPP8 with fetch-inactive.
         let extra = usize::from(matches!(src0, 0xFF | 0xF9 | 0xFA | 0xE9 | 0xEA));
         match w >> 25 {
-            0x3F => (Encoding::Vop1, (w >> 9) & 0xFF, 1 + extra),
+            0x3F => {
+                let opcode = (w >> 9) & 0xFF;
+                // v_pipeflush and v_clrexcp have no extension forms.
+                // GFX10 v_nop supports DPP8, so its selector still matters.
+                let len = if matches!(opcode, 0x1b | 0x41) {
+                    1
+                } else {
+                    1 + extra
+                };
+                (Encoding::Vop1, opcode, len)
+            }
             0x3E => (Encoding::Vopc, (w >> 17) & 0xFF, 1 + extra),
             op => {
                 let mk_ak = name(Encoding::Vop2, op as u16).is_some_and(|n| {
@@ -397,6 +407,40 @@ mod tests {
                 assert_eq!(v.dst, Some(Operand::Scalar { code: dst, dwords }));
             }
         }
+    }
+
+    #[test]
+    fn pipeflush_and_clrexcp_ignore_src0() {
+        for opcode in [0x1b, 0x41] {
+            for src in 0..512 {
+                let decoded = summary(&[0x7e00_0000 | opcode << 9 | src, S_ENDPGM]);
+                assert_eq!(decoded[0].1, 1);
+                assert_eq!(decoded[1], (4, 1, "s_endpgm"));
+            }
+        }
+    }
+
+    #[test]
+    fn dpp8_nop_requires_an_extension_word() {
+        for first in [0x7e00_00e9, 0x7e00_00ea] {
+            assert_eq!(
+                summary(&[first, 0, S_ENDPGM]),
+                [(0, 2, "v_nop"), (8, 1, "s_endpgm")]
+            );
+            assert!(matches!(
+                decode(&bytes(&[first])),
+                Err(ShaderError::Isa {
+                    offset: 0,
+                    reason: "instruction runs past the end of the code"
+                })
+            ));
+        }
+    }
+
+    #[test]
+    fn v_mov_b32_consumes_its_literal() {
+        let mov = summary(&[0x7e00_02ff, 42, S_ENDPGM]);
+        assert_eq!(mov, [(0, 2, "v_mov_b32"), (8, 1, "s_endpgm")]);
     }
 
     #[test]
