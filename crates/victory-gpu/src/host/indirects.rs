@@ -28,6 +28,8 @@ pub(crate) struct Ran {
     count: u32,
     words: [u32; WORDS],
     used: u8,
+    /// Where the title's arguments and count lie (0: none, not told).
+    at: [u64; 2],
 }
 
 #[derive(Default)]
@@ -36,6 +38,8 @@ pub(crate) struct Indirects {
     ran: Vec<Ran>,
     /// The direct mesh dispatches, likewise.
     meshes: Vec<Ran>,
+    /// The frame the first of them was noted in (since the last clear).
+    frame: u64,
 }
 
 /// A list's, shared with the report's table of lists.
@@ -47,15 +51,32 @@ impl Indirects {
     /// A direct mesh dispatch of `count` groups is of kind [`DIRECT`].
     pub(crate) fn note(&mut self, pipeline: usize, name: &str, kind: u32, count: u32, user: &[u32]) {
         self.names.entry(pipeline).or_insert_with(|| name.to_owned());
+        if self.ran.is_empty() && self.meshes.is_empty() {
+            self.frame = crate::frame::current();
+        }
         let used = user.len().min(WORDS);
         let mut words = [0; WORDS];
         words[..used].copy_from_slice(&user[..used]);
-        let ran = Ran { pipeline, kind, count, words, used: used as u8 };
+        let ran = Ran { pipeline, kind, count, words, used: used as u8, at: [0; 2] };
         if kind == DIRECT {
             self.meshes.push(ran);
         } else {
             self.ran.push(ran);
         }
+    }
+
+    /// Where the title's arguments (and count, or 0) of the last indirect
+    /// execution noted lie.
+    pub(crate) fn note_at(&mut self, at: [u64; 2]) {
+        if let Some(last) = self.ran.last_mut() {
+            last.at = at;
+        }
+    }
+
+    /// Where the `nth` indirect execution's arguments and count lie (0: not
+    /// told).
+    pub(crate) fn at(&self, nth: usize) -> [u64; 2] {
+        self.ran.get(nth).map_or([0; 2], |r| r.at)
     }
 
     pub(crate) fn clear(&mut self) {
@@ -64,6 +85,11 @@ impl Indirects {
         if self.names.len() > 512 {
             self.names.clear();
         }
+    }
+
+    /// The frame the list's first indirect execution was recorded in, if any.
+    pub(crate) fn frame(&self) -> Option<u64> {
+        (!self.ran.is_empty() || !self.meshes.is_empty()).then_some(self.frame)
     }
 
     /// The `nth` execution (from 0), or direct mesh dispatch: its text and

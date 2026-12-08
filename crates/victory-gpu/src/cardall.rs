@@ -1490,6 +1490,7 @@ impl State {
         self.moved = true;
         let refuse = |runs: &mut Runs, units: &[(u64, u64)], count: usize| {
             for &(a, b) in units {
+                happened(frame, a, b, "refused", 0);
                 runs.set(a, b, Some(Kind::Refused { until: frame + RECHECK_FRAMES }));
             }
             COUNTS[count].fetch_add(units.len() as u64, Relaxed);
@@ -1762,6 +1763,7 @@ fn owned_new(copy: &Arc<Shadow>, from: u64, to: u64, id: u64, frame: u64) {
     // The newest, for the report of a lost device ([`loss_text`]).
     {
         let (start, size) = copy.span();
+        happened(frame, from, to, "owned", start);
         let mut newest = NEWEST.lock().unwrap_or_else(|e| e.into_inner());
         if newest.len() == NEWEST_KEPT {
             newest.pop_front();
@@ -1791,6 +1793,102 @@ fn owned_new(copy: &Arc<Shadow>, from: u64, to: u64, id: u64, frame: u64) {
 static NEWEST: Mutex<std::collections::VecDeque<(u64, u64, u64, u64, u64, bool)>> =
     Mutex::new(std::collections::VecDeque::new());
 const NEWEST_KEPT: usize = 8;
+
+/// What happened to stretches lately (frame, first address, end, what, the
+/// copy's first address or 0), for the report of a lost device ([`about`]):
+/// the newest [`HISTORY_KEPT`]. Only with `VICTORY_DRED=1`.
+#[allow(clippy::type_complexity)]
+static HISTORY: Mutex<std::collections::VecDeque<(u64, u64, u64, &'static str, u64)>> =
+    Mutex::new(std::collections::VecDeque::new());
+const HISTORY_KEPT: usize = 1024;
+
+/// Notes in [`HISTORY`] that `[from, to)` was `what` at `frame`.
+fn happened(frame: u64, from: u64, to: u64, what: &'static str, copy: u64) {
+    if !crate::host::dred::on() {
+        return;
+    }
+    let mut all = HISTORY.lock().unwrap_or_else(|e| e.into_inner());
+    if all.len() == HISTORY_KEPT {
+        all.pop_front();
+    }
+    all.push_back((frame, from, to, what, copy));
+}
+
+/// What a give-back's count says of it.
+fn why_text(why: usize) -> &'static str {
+    match why {
+        GIVEN_READ => "given back: read by the title",
+        GIVEN_STEP => "given back: read by a step of ours",
+        GIVEN_STEP_WRITE => "given back: written by a step of ours",
+        GIVEN_WRITE_FAULT => "given back: written by the title",
+        GIVEN_WRITTEN => "given back: written often",
+        GIVEN_REFRESHED => "given back: refreshed often",
+        GIVEN_STORM => "given back: a refresh storm",
+        GIVEN_OTHERS => "given back: another copy over it",
+        GIVEN_AB => "given back: the rule off",
+        _ => "given back",
+    }
+}
+
+/// For the report of a lost device (`VICTORY_DRED=1`): of title memory at
+/// `va` (an indirect execution's arguments), what the rule holds of it now,
+/// the copy a lookup finds there, and what happened to it lately. The
+/// state's lock only if free.
+pub(crate) fn about(va: u64) -> String {
+    use std::fmt::Write;
+    let mut text = String::new();
+    if !on() {
+        return text;
+    }
+    let found = crate::shadow::peek(va, 4);
+    match &found {
+        Some(c) => {
+            let (start, size) = c.span();
+            let _ = write!(text, " (in the copy {start:#x}+{size:#x}, copy {}", c.id());
+        }
+        None => text.push_str(" (no title buffer's copy"),
+    }
+    match STATE.try_lock() {
+        Ok(state) => {
+            let kind = state.as_ref().and_then(|st| st.runs.meeting(va, va + 1).into_iter().next());
+            match kind {
+                Some((a, b, Kind::Owned { copy, id })) => {
+                    let alive = copy.upgrade();
+                    let span = alive.as_ref().map(|c| c.span());
+                    let _ = write!(
+                        text,
+                        "; owned now {a:#x}..{b:#x} by copy {id}{}{}",
+                        span.map_or_else(|| " (gone)".to_owned(), |(s, n)| format!(" {s:#x}+{n:#x}")),
+                        if alive.is_some_and(|c| crate::shadow::others_over(&c, a, b)) { ", another copy over it" } else { "" }
+                    );
+                }
+                Some((a, b, Kind::Kept(by))) => {
+                    let _ = write!(text, "; kept {a:#x}..{b:#x} ({by:?})");
+                }
+                Some((a, b, Kind::Refused { until })) => {
+                    let _ = write!(text, "; refused {a:#x}..{b:#x} until frame {until}");
+                }
+                None => text.push_str("; nothing decided"),
+            }
+        }
+        Err(_) => text.push_str("; (the rule's state is locked)"),
+    }
+    let all = HISTORY.lock().unwrap_or_else(|e| e.into_inner());
+    let near: Vec<String> = all
+        .iter()
+        .rev()
+        .filter(|h| h.1 <= va && va < h.2)
+        .take(6)
+        .map(|&(frame, from, to, what, copy)| {
+            format!("frame {frame} {what} {from:#x}..{to:#x}{}", if copy != 0 { format!(" of the copy at {copy:#x}") } else { String::new() })
+        })
+        .collect();
+    if !near.is_empty() {
+        let _ = write!(text, "; lately, newest first: {}", near.join(", "));
+    }
+    text.push(')');
+    text
+}
 
 /// For the report of a lost device (`VICTORY_DRED=1`): what the rule owns
 /// now, the owned stretches whose copy is gone or that another copy lies
@@ -2352,6 +2450,7 @@ pub(crate) fn cut_declared(copy: &Arc<Shadow>, at: u64, len: u64) -> Option<(Vec
             COUNTS[REFUSED_AGAIN].fetch_add(again, Relaxed);
         }
         for (from, to) in stale {
+            happened(frame, from, to, "undecided again: its copy gone or its refusal over", 0);
             st.runs.set(from, to, None);
             st.moved = true;
             crate::landreads::unguard_part(from as usize, to as usize);
@@ -2360,6 +2459,7 @@ pub(crate) fn cut_declared(copy: &Arc<Shadow>, at: u64, len: u64) -> Option<(Vec
         // memory after it was owned (or this one over its). What it holds
         // comes back, whole, and neither keeps the memory for a while.
         for (from, to, other) in others {
+            happened(frame, from, to, "given back: another copy declares writes over it", copy.span().0);
             st.give_back(&other, from, to, false, frame, plain_back());
             st.runs.set(from, to, Some(Kind::Refused { until: frame + RECHECK_FRAMES }));
             st.moved = true;
@@ -2758,6 +2858,7 @@ fn given(units: &[Unit], fetched: Option<(u64, u64, u64)>) {
                 // length would keep them in every later run.
                 let by_rule = matches!(u.why, GIVEN_REFRESHED | GIVEN_WRITTEN | GIVEN_WRITE_FAULT | GIVEN_STORM | GIVEN_STEP_WRITE);
                 for (a, b) in parts {
+                    happened(frame, a, b, why_text(u.why), start);
                     st.runs.set(a, b, Some(Kind::Kept(if by_rule { KeptBy::Left } else { KeptBy::Read })));
                     st.moved = true;
                     st.give_back(&Arc::downgrade(&u.copy), a, b, fetched.is_some(), frame, plain_back());
@@ -3061,6 +3162,7 @@ pub(crate) fn frame(events: &[Event]) {
                 }
                 st.seen.remove(&block);
                 for (a, b, copy) in owned {
+                    happened(frame, a, b, why_text(GIVEN_STORM), 0);
                     st.give_back(&copy, a, b, false, frame, plain_back());
                     st.runs.set(a, b, Some(Kind::Kept(KeptBy::Left)));
                     st.moved = true;
@@ -3161,6 +3263,7 @@ pub(crate) fn frame(events: &[Event]) {
             for (from, to, copy, id) in owned {
                 match copy.upgrade() {
                     None => {
+                        happened(frame, from, to, "forgotten: its copy gone", 0);
                         st.runs.set(from, to, None);
                         st.moved = true;
                         ever_forget(id);
@@ -3168,6 +3271,7 @@ pub(crate) fn frame(events: &[Event]) {
                         COUNTS[GONE].fetch_add(1, Relaxed);
                     }
                     Some(c) if crate::shadow::others_over(&c, from, to) => {
+                        happened(frame, from, to, "given back: another copy over it (the look every 300 frames)", c.span().0);
                         st.give_back(&copy, from, to, false, frame, plain_back());
                         st.runs.set(from, to, Some(Kind::Refused { until: frame + RECHECK_FRAMES }));
                         st.moved = true;

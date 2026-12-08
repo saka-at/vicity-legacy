@@ -2971,9 +2971,21 @@ static LIST_NOTES: Mutex<
     >,
 > = Mutex::new(std::collections::BTreeMap::new());
 
+/// The lists alive while breadcrumbs are on ([`crumbs`], any build), by the
+/// number their name ends in, with the pipelines they bind and what their
+/// indirect executions ran: the report of a loss found by another thread
+/// than the one that submits (the compare of host copies, the relay) has no
+/// lists of its own (run coa-d30-4: "no host list for the compare").
+#[allow(clippy::type_complexity)]
+static LIST_CRUMBS: Mutex<
+    std::collections::BTreeMap<
+        u32,
+        (std::sync::Weak<Mutex<std::collections::BTreeSet<String>>>, std::sync::Weak<Mutex<indirects::Indirects>>),
+    >,
+> = Mutex::new(std::collections::BTreeMap::new());
+
 /// The number in the name of a list of ours ("victory host list 7", which the
 /// debug layer ends with a note of its own in brackets).
-#[cfg(feature = "diagnostics")]
 fn list_number(name: &str) -> Option<u32> {
     let rest = name.strip_prefix("victory host list ")?;
     let digits = rest.split(' ').next()?;
@@ -6902,6 +6914,13 @@ impl Host {
                 static NUMBER: AtomicU32 = AtomicU32::new(0);
                 let number = NUMBER.fetch_add(1, Ordering::Relaxed);
                 name(&list, || format!("victory host list {number}{}", if pooled { " (pooled)" } else { "" }));
+                {
+                    let mut all = LIST_CRUMBS.lock().unwrap_or_else(|e| e.into_inner());
+                    if number.is_multiple_of(256) {
+                        all.retain(|_, l| l.1.strong_count() > 0);
+                    }
+                    all.insert(number, (std::sync::Arc::downgrade(&pipelines), std::sync::Arc::downgrade(&indirects)));
+                }
                 #[cfg(feature = "diagnostics")]
                 {
                     let mut all = LIST_NOTES.lock().unwrap_or_else(|e| e.into_inner());
@@ -9703,21 +9722,16 @@ impl Host {
                     #[cfg(feature = "diagnostics")]
                     let by_name = list_number(&named).and_then(|n| {
                         let all = LIST_NOTES.lock().unwrap_or_else(|e| e.into_inner());
-                        all.get(&n).map(|(notes, pipelines, _)| (notes.upgrade(), pipelines.upgrade()))
+                        all.get(&n).map(|(notes, _, _)| notes.upgrade())
                     });
-                    #[cfg(not(feature = "diagnostics"))]
-                    let indirects = run.map(|r| r.indirects.clone());
-                    #[cfg(feature = "diagnostics")]
-                    let indirects = run.map(|r| r.indirects.clone()).or_else(|| {
-                        let n = list_number(&named)?;
-                        LIST_NOTES.lock().unwrap_or_else(|e| e.into_inner()).get(&n)?.2.upgrade()
+                    let crumbed = list_number(&named).and_then(|n| {
+                        let all = LIST_CRUMBS.lock().unwrap_or_else(|e| e.into_inner());
+                        all.get(&n).map(|(pipelines, indirects)| (pipelines.upgrade(), indirects.upgrade()))
                     });
-                    #[cfg(not(feature = "diagnostics"))]
-                    #[allow(clippy::type_complexity)]
-                    let by_name: Option<(Option<()>, Option<std::sync::Arc<Mutex<std::collections::BTreeSet<String>>>>)> = None;
+                    let indirects = run.map(|r| r.indirects.clone()).or_else(|| crumbed.as_ref().and_then(|c| c.1.clone()));
                     #[cfg(feature = "diagnostics")]
-                    let noted = run.map(|r| r.notes.clone()).or_else(|| by_name.as_ref().and_then(|b| b.0.clone()));
-                    let bound = run.map(|r| r.pipelines.clone()).or_else(|| by_name.as_ref().and_then(|b| b.1.clone()));
+                    let noted = run.map(|r| r.notes.clone()).or_else(|| by_name.flatten());
+                    let bound = run.map(|r| r.pipelines.clone()).or_else(|| crumbed.as_ref().and_then(|c| c.0.clone()));
                     // The k-th marker command is the k-th note.
                     #[cfg(feature = "diagnostics")]
                     let markers: Vec<(u32, String)> = noted.map_or_else(Vec::new, |notes| {
@@ -10832,9 +10846,15 @@ impl HostList {
 
     /// Notes an indirect execution, while device-removed data is kept
     /// ([`indirects`]).
-    pub(crate) fn ran_indirect(&self, pipeline: usize, name: &str, kind: u32, count: u32, user: &[u32]) {
+    /// `at`: where the title's arguments and count lie (0: none), for an
+    /// indirect execution.
+    pub(crate) fn ran_indirect(&self, pipeline: usize, name: &str, kind: u32, count: u32, user: &[u32], at: [u64; 2]) {
         if crumbs() {
-            self.indirects.lock().unwrap_or_else(|e| e.into_inner()).note(pipeline, name, kind, count, user);
+            let mut all = self.indirects.lock().unwrap_or_else(|e| e.into_inner());
+            all.note(pipeline, name, kind, count, user);
+            if kind != indirects::DIRECT {
+                all.note_at(at);
+            }
         }
     }
 
@@ -15562,7 +15582,7 @@ fn fault_in(va: u64, (start, bytes): (u64, u64)) -> String {
 fn indirects_around(history: &[D3D12_AUTO_BREADCRUMB_OP], done: usize, all: &indirects::Shared) -> String {
     let indirect = |op: &D3D12_AUTO_BREADCRUMB_OP| *op == D3D12_AUTO_BREADCRUMB_OP_EXECUTEINDIRECT;
     let all = all.lock().unwrap_or_else(|e| e.into_inner());
-    let mut text = String::new();
+    let mut text = all.frame().map_or_else(String::new, |f| format!("; its first indirect execution recorded in frame {f}"));
     let mut shown = 0;
     let mesh = |op: &D3D12_AUTO_BREADCRUMB_OP| *op == D3D12_AUTO_BREADCRUMB_OP_DISPATCHMESH;
     for (at, op) in history.iter().enumerate().skip(done.saturating_sub(1)) {
@@ -15579,6 +15599,15 @@ fn indirects_around(history: &[D3D12_AUTO_BREADCRUMB_OP], done: usize, all: &ind
             continue;
         };
         text.push_str(&format!("; command {at} ran {what}"));
+        // Where its arguments (and count) lie, and what card-owns-all made
+        // of that memory.
+        if !direct {
+            for (whose, va) in ["arguments", "count"].into_iter().zip(all.at(nth)) {
+                if va != 0 {
+                    text.push_str(&format!(", its {whose} at {va:#x}{}", crate::cardall::about(va)));
+                }
+            }
+        }
         #[cfg(feature = "diagnostics")]
         for (word, slot, what) in crate::descriptor::host::describe_slots(words) {
             text.push_str(&format!(", word {word} slot {slot}: {what}"));
