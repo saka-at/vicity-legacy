@@ -352,7 +352,7 @@ fn lost(slot: usize) {
         let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
         done.notify_all();
     }
-    FINISHED.fetch_add(1, Ordering::Relaxed);
+    FINISHED.fetch_add(1, Ordering::Release);
     if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
         drained();
     }
@@ -415,6 +415,7 @@ fn screens_first() -> bool {
 }
 
 /// Pipelines queued and not made yet.
+static DISCOVERED: AtomicU64 = AtomicU64::new(0);
 static WAITING: AtomicU64 = AtomicU64::new(0);
 
 /// Pipelines queued and not made yet (for the frame line).
@@ -948,13 +949,16 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
     if !workers() {
         if p.queue_state.swap(MAKING, Ordering::Relaxed) == NOT_QUEUED {
+            DISCOVERED.fetch_add(1, Ordering::Release);
             p.make();
+            FINISHED.fetch_add(1, Ordering::Release);
         }
         return;
     }
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(new) = queue.push(p, priority) {
         if new {
+            DISCOVERED.fetch_add(1, Ordering::Release);
             PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
         }
         // (One woken could be a worker that takes passes over the screen
@@ -1044,7 +1048,7 @@ fn spawn_worker(screens_only: bool) -> bool {
                     queue.slow_now -= 1;
                     AVAILABLE.notify_all();
                 }
-                FINISHED.fetch_add(1, Ordering::Relaxed);
+                FINISHED.fetch_add(1, Ordering::Release);
                 if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
                     drained();
                 } else {
@@ -1082,6 +1086,10 @@ fn drained() {
 /// Pipelines the workers took off the queue, made or not (the hold's
 /// progress).
 static FINISHED: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn progress() -> (u64, u64) {
+    (FINISHED.load(Ordering::Acquire), DISCOVERED.load(Ordering::Acquire))
+}
 
 /// `VICTORY_PIPELINE_HOLD=1` (`on`, `true`; off by default): the title is
 /// held where it has built its render phases until the queue is empty

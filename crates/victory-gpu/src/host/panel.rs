@@ -413,6 +413,7 @@ pub(super) struct Panel {
     primitives: Vec<ClippedPrimitive>,
     /// What they were drawn for: the scale, the size, the menu, the startup
     /// card and the HUD's state.
+    progress: Option<(u64, u64)>,
     drawn_for: (f32, (u32, u32), bool, bool, overlay::Hud, Option<overlay::prompts::Style>),
     menu: MenuState,
     actions: Vec<Action>,
@@ -452,6 +453,7 @@ impl Panel {
             || overlay::hud() != overlay::Hud::Off
             || (self.startup.is_some() && crate::live::STARTUP_CARD.get())
             || overlay::prompts::style().is_some()
+            || crate::pipeline::shader_progress().is_some()
             || rec_mark().is_some();
         if !shown {
             self.primitives.clear();
@@ -479,6 +481,7 @@ impl Panel {
             painter: None,
             failed: false,
             primitives: Vec::new(),
+            progress: None,
             drawn_for: (0.0, (0, 0), false, false, overlay::Hud::Off, None),
             menu: MenuState::default(),
             actions: Vec::new(),
@@ -732,6 +735,7 @@ impl Panel {
         let state = &mut self.menu;
         let actions = &mut self.actions;
         let mark = self.mark.as_deref();
+        let progress = self.progress;
         let ambient_on = crate::ambient::on();
         let mut closed = false;
         let output = ctx.run(raw, |ctx| {
@@ -746,6 +750,9 @@ impl Panel {
                 if layout_changed {
                     ctx.request_repaint();
                 }
+            }
+            if let Some((done, total)) = progress {
+                ui::shader_progress(ctx, done, total);
             }
             match hud {
                 overlay::Hud::Panel => ui::hud(ctx, stats),
@@ -845,7 +852,10 @@ impl Panel {
             .is_some_and(|s| s.last_run.is_none_or(|t| t.elapsed() >= Duration::from_millis(66)));
         let mark = rec_mark();
         let marked = self.mark != mark;
-        if menu || animate || self.fresh || self.primitives.is_empty() || self.drawn_for != drawn_for || marked {
+        let progress = crate::pipeline::shader_progress();
+        let changed = self.progress != progress;
+        if changed || menu || animate || self.fresh || self.primitives.is_empty() || self.drawn_for != drawn_for || marked {
+            self.progress = progress;
             self.mark = mark;
             let card = self.startup.as_mut().map(|s| {
                 s.last_run = Some(Instant::now());

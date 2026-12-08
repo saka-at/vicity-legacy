@@ -523,6 +523,19 @@ pub(crate) fn making() -> u64 {
     make::waiting()
 }
 
+/// Finished work and all work discovered so far. Cache hits add no translation jobs.
+#[cfg(windows)]
+pub(crate) fn shader_progress() -> Option<(u64, u64)> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_SHADER_PROGRESS").is_none_or(|v| v != "0")) {
+        return None;
+    }
+    let (translated, shaders) = crate::shader_cache::translation_progress();
+    let (built, pipelines) = make::progress();
+    let (done, total) = (translated + built, shaders + pipelines);
+    (done < total).then_some((done, total))
+}
+
 /// Draws and dispatches dropped since the last [`take_drops`], by reason
 /// (diagnostics).
 #[cfg(all(windows, feature = "diagnostics"))]
