@@ -77,14 +77,26 @@ pub fn log_crash(text: &str) {
 }
 
 fn append_to_log(text: &str) {
-    use std::io::Write;
-    let Some(file) = LOG.get() else { return };
+    append_record(text, true);
+}
+
+/// Appends a record (its time and process, then `text`); `end` closes it
+/// with an empty line, else [`append_raw`] adds more to it first.
+fn append_record(text: &str, end: bool) {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
+    let end = if end { "\n" } else { "" };
+    append_raw(&format!("unix time {now}, process {}\n{text}{end}", std::process::id()));
+}
+
+/// Appends `text` to the crash log as it is.
+fn append_raw(text: &str) {
+    use std::io::Write;
+    let Some(file) = LOG.get() else { return };
     let opened = std::fs::OpenOptions::new().create(true).append(true).open(file);
     if let Ok(mut f) = opened {
-        let _ = write!(f, "unix time {now}, process {}\n{text}\n", std::process::id());
+        let _ = f.write_all(text.as_bytes());
     }
 }
 
@@ -634,16 +646,27 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         let said = title_output();
         eprint!("{said}");
         text.push_str(&said);
+        // The record first: whatever becomes of the dump, it is on file.
+        append_record(&text, false);
         // Every thread's stack, for what the faulting one waited on (the
         // title's watchdog crashes on purpose when another thread hangs).
+        // Written by a helper process within a time limit
+        // (VICTORY_MINIDUMP_WAIT_MS), so it cannot freeze this one.
         // SAFETY: forwarded from the caller: an exception being dispatched
         // on this thread.
-        if let Some(path) = unsafe { crate::minidump::write("crash", info) } {
-            let l = format!("  dump: {}\n", path.display());
-            eprint!("{l}");
-            text.push_str(&l);
-        }
-        append_to_log(&text);
+        let l = match unsafe { crate::minidump::write("crash", info) } {
+            Ok(dumped) => match dumped.helper_not_started {
+                None => format!("  dump: {}\n", dumped.path.display()),
+                Some(e) => format!(
+                    "  dump: {} (written in-process: the dump helper could not be started, error {e})\n",
+                    dumped.path.display()
+                ),
+            },
+            Err(crate::minidump::Failure::Off | crate::minidump::Failure::NoFolder) => String::new(),
+            Err(failure) => format!("  dump: none ({failure})\n"),
+        };
+        eprint!("{l}");
+        append_raw(&format!("{l}\n"));
     }
     #[cfg(feature = "diagnostics")]
     for (address, len, file) in SAVE.get().into_iter().flatten() {

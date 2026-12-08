@@ -114,7 +114,10 @@ pub use crash::{
     locate, log_crash, log_crashes_to, note_title_output, report_crashes, report_unhandled,
 };
 #[cfg(windows)]
-pub use minidump::{report_hangs_with, watch_for_hangs, write_dumps_to};
+pub use minidump::{
+    HELPER_COMMAND as MINIDUMP_HELPER_COMMAND, helper_main as minidump_helper, report_hangs_with,
+    watch_for_hangs, write_dumps_to,
+};
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use crash::save_on_crash;
 pub use prepare::{PrepareError, PreparedImage, prepare};
