@@ -197,6 +197,7 @@ fn make_slot(device: &ID3D12Device) -> Option<Slot> {
             let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)?;
             let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)?;
             list.Close()?;
+            super::name(&list, || "copies in the card's memory: up queue's list".into());
             Ok(Slot { allocator, list, bounce: None, used: 0 })
         })()
         .ok()

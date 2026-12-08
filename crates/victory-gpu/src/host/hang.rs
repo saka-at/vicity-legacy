@@ -15,8 +15,8 @@
 //! and the last things done to the host's objects (the trail).
 //!
 //! `VICTORY_HANG_REMOVE=1` (off by default): then the host device is
-//! removed, so that the device-removed data (`VICTORY_D3D12_DRED=light` or
-//! `=1`, diagnostics builds) names the list and the command the card stood
+//! removed, so that the device-removed data (`VICTORY_DRED=1`, or
+//! `VICTORY_D3D12_DRED=light` or `=1` in diagnostics builds) names the list and the command the card stood
 //! in, and the run ends there.
 //!
 //! Nothing here waits for a lock the stuck threads may hold: each is tried,
@@ -242,10 +242,10 @@ pub(crate) fn report() {
     };
     tracing::warn!(
         "hang report: the host device is removed now (VICTORY_HANG_REMOVE=1){}",
-        if super::dred_on() || super::dred_light() {
+        if super::crumbs() {
             ""
         } else {
-            "; without breadcrumbs (VICTORY_D3D12_DRED=light or =1, diagnostics builds) the list and command are not named"
+            "; without breadcrumbs (VICTORY_DRED=1, or VICTORY_D3D12_DRED=light or =1 in diagnostics builds) the list and command are not named"
         }
     );
     // SAFETY: a plain call; every later use of the device fails, as at a

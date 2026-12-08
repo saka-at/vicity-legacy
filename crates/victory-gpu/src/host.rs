@@ -374,8 +374,10 @@ pub(crate) fn mapped_at(device: &ID3D12Device, caller: &'static std::panic::Loca
                 Type: D3D12_COMMAND_LIST_TYPE_COPY,
                 ..Default::default()
             })?;
+            name(&queue, || "victory: the copy queue aside".into());
             let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)?;
             let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)?;
+            name(&list, || "victory: the copy list aside".into());
             list.CopyBufferRegion(&to, 0, &from, 0, 16);
             list.Close()?;
             *aside = Some(Aside {
@@ -1088,11 +1090,11 @@ pub(crate) fn removal_context() -> String {
 /// host device removed.
 pub(crate) fn log_removal_context() {
     static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if !(trail_on() || dred_any()) || SAID.swap(true, Ordering::Relaxed) {
+    if !(trail_on() || dred_any() || dred::on()) || SAID.swap(true, Ordering::Relaxed) {
         return;
     }
     tracing::error!("when the host device went: {}", removal_context());
-    if dred_any() {
+    if dred_any() || dred::on() {
         let data = host().map(|h| h.removal_data(&[])).unwrap_or_default();
         tracing::error!("device-removed data{}", if data.is_empty() { "; none" } else { &data });
     }
@@ -1549,10 +1551,32 @@ pub fn on_failure(report: fn(&str) -> !) {
 /// the debug layer's first error, if any (`VICTORY_D3D12_DEBUG=1` in a
 /// diagnostics build names the command).
 pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
+    // With `VICTORY_DRED=1` one thread reports: a loss is found by several
+    // at once (the relay's landing, a prelude, an upload), and the first to
+    // end the process cut the others' reports, the one with the
+    // breadcrumbs among them. The others wait here for the end.
+    if dred::on() {
+        static FAILING: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        // SAFETY: a plain query.
+        let me = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
+        if let Err(other) = FAILING.compare_exchange(0, me, Ordering::SeqCst, Ordering::SeqCst)
+            && other != me
+        {
+            tracing::error!("host GPU failure on another thread too (it reports): {what}");
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+        }
+    }
     let mut text = what.to_string();
     if let Some(host) = host() {
         // SAFETY: a plain query.
         if let Err(e) = unsafe { host.device.GetDeviceRemovedReason() } {
+            // (`VICTORY_DRED=1`: the breadcrumbs, if the caller did not
+            // give them.)
+            if dred::on() && !text.contains("breadcrumbs") {
+                text.push_str(&host.removal_data(&[]));
+            }
             text.push_str(&format!("; device removed: {e}"));
             log_removal_context();
         }
@@ -1733,21 +1757,25 @@ fn create() -> windows::core::Result<Host> {
                 tracing::info!("GPU-based validation on");
             }
         }
-        // Diagnostics: device-removed data (the command that faulted, the
-        // faulting address), read when the device is removed.
-        if dred_any() {
+        // Device-removed data (the command that faulted, the faulting
+        // address), read when the device is removed: diagnostics builds
+        // (`VICTORY_D3D12_DRED`) or any build (`VICTORY_DRED=1`). It must be
+        // asked for before the device is made; a device made without it
+        // answers "unsupported" (0x887A0004) when asked after a loss.
+        if dred_any() || dred::on() {
             let mut dred: Option<ID3D12DeviceRemovedExtendedDataSettings> = None;
             if D3D12GetDebugInterface(&mut dred).is_ok()
                 && let Some(dred) = dred
             {
-                if dred_on() || dred_light() {
+                if crumbs() {
                     dred.SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
                 }
                 dred.SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
                 tracing::info!(
-                    breadcrumbs = dred_on() || dred_light(),
+                    breadcrumbs = crumbs(),
                     markers = dred_on(),
-                    "crash tracing on (device-removed data)"
+                    names = names_on(),
+                    "crash tracing on (device-removed data; VICTORY_DRED, VICTORY_D3D12_DRED)"
                 );
             } else {
                 tracing::warn!("crash tracing asked for and not there: no device-removed data settings");
@@ -1829,6 +1857,7 @@ fn create() -> windows::core::Result<Host> {
             Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
             ..Default::default()
         })?;
+        name(&queue, || "victory: the drawing queue".into());
         let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let event = CreateEventW(None, false, false, None)?;
         let rtvs: ID3D12DescriptorHeap =
@@ -2905,6 +2934,18 @@ pub(crate) fn dred_any() -> bool {
     dred_on() || dred_light() || dred_faults()
 }
 
+/// Whether the runtime keeps breadcrumbs: `VICTORY_D3D12_DRED=1` or
+/// `=light` (diagnostics builds), or `VICTORY_DRED=1` (any build, [`dred`]).
+pub(crate) fn crumbs() -> bool {
+    dred_on() || dred_light() || dred::on()
+}
+
+/// Whether host objects get debug names (for the device-removed report):
+/// with any device-removed data on.
+fn names_on() -> bool {
+    dred_any() || dred::on()
+}
+
 /// Whether only the faulting address of a removed device is kept
 /// (`VICTORY_D3D12_DRED=faults`): no breadcrumbs, no markers and no texts, so
 /// it costs next to nothing and can stay on while the title is played.
@@ -2988,7 +3029,7 @@ fn name_it(object: &impl Interface, text: impl FnOnce() -> String) {
     if crate::replay::record::on() {
         let text = text();
         crate::replay::record::name(object, &text);
-        if dred_any()
+        if names_on()
             && let Ok(object) = object.cast::<ID3D12Object>()
         {
             // SAFETY: a plain call on a live object.
@@ -2996,7 +3037,7 @@ fn name_it(object: &impl Interface, text: impl FnOnce() -> String) {
         }
         return;
     }
-    if dred_any()
+    if names_on()
         && let Ok(object) = object.cast::<ID3D12Object>()
     {
         // SAFETY: a plain call on a live object.
@@ -6280,6 +6321,7 @@ pub(crate) mod awake;
 mod card_steps;
 pub(crate) mod copy_wait;
 mod early;
+pub(crate) mod dred;
 pub(crate) mod hang;
 mod joints;
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
@@ -6804,6 +6846,7 @@ impl Host {
                     self.device
                         .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
                 list.Close()?;
+                name(&list, || "victory: a host list's prelude".into());
                 Ok((allocator, list))
             })()
         };
@@ -6855,23 +6898,27 @@ impl Host {
             let pipelines = std::sync::Arc::<Mutex<std::collections::BTreeSet<String>>>::default();
             #[cfg(feature = "diagnostics")]
             let indirects = indirects::Shared::default();
-            #[cfg(feature = "diagnostics")]
-            if dred_on() || dred_light() {
+            // Named for the device-removed report (any build with
+            // `VICTORY_DRED=1`); its notes by the number (diagnostics).
+            if crumbs() {
                 static NUMBER: AtomicU32 = AtomicU32::new(0);
                 let number = NUMBER.fetch_add(1, Ordering::Relaxed);
-                name(&list, || format!("victory host list {number}"));
-                let mut all = LIST_NOTES.lock().unwrap_or_else(|e| e.into_inner());
-                if number.is_multiple_of(256) {
-                    all.retain(|_, l| l.0.strong_count() > 0);
+                name(&list, || format!("victory host list {number}{}", if pooled { " (pooled)" } else { "" }));
+                #[cfg(feature = "diagnostics")]
+                {
+                    let mut all = LIST_NOTES.lock().unwrap_or_else(|e| e.into_inner());
+                    if number.is_multiple_of(256) {
+                        all.retain(|_, l| l.0.strong_count() > 0);
+                    }
+                    all.insert(
+                        number,
+                        (
+                            std::sync::Arc::downgrade(&notes),
+                            std::sync::Arc::downgrade(&pipelines),
+                            std::sync::Arc::downgrade(&indirects),
+                        ),
+                    );
                 }
-                all.insert(
-                    number,
-                    (
-                        std::sync::Arc::downgrade(&notes),
-                        std::sync::Arc::downgrade(&pipelines),
-                        std::sync::Arc::downgrade(&indirects),
-                    ),
-                );
             }
             let made = HostList {
                 title_state_lost: std::sync::atomic::AtomicBool::new(false),
@@ -7474,6 +7521,8 @@ impl Host {
                     Priority: D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0,
                     ..Default::default()
                 })?;
+                name(&list, || "victory: the relay's copy list".into());
+                name(&queue, || "victory: the relay's copy queue".into());
                 Ok(((allocator, list), queue))
             })()
         });
@@ -9540,15 +9589,22 @@ impl Host {
                 ] {
                     let mut names = Vec::new();
                     let mut node = head;
+                    let most = if dred::on() { 16 } else { 8 };
                     while let Some(n) = node.as_ref()
-                        && names.len() < 8
+                        && names.len() < most
                     {
                         let name = if n.ObjectNameW.is_null() {
                             "unnamed".to_owned()
                         } else {
                             n.ObjectNameW.to_string().unwrap_or_default()
                         };
-                        names.push(format!("{name} (type {})", n.AllocationType.0));
+                        // A buffer still alive: where the fault lies in it.
+                        let place = (what == "inside")
+                            .then(|| n.pObject.as_ref().and_then(|o| o.cast::<ID3D12Resource>().ok()))
+                            .flatten()
+                            .map(|r| dred::place_in(&r, va))
+                            .unwrap_or_default();
+                        names.push(format!("{name} ({}{place})", dred::allocation_type(n.AllocationType.0)));
                         node = n.pNext;
                     }
                     if !names.is_empty() {
@@ -9559,6 +9615,14 @@ impl Host {
                 text.push_str(&crate::descriptor::host::near_heaps(va));
                 #[cfg(feature = "diagnostics")]
                 text.push_str(&crate::book::at_loss(va));
+            }
+            // (`VICTORY_DRED=1`: what card-owns-all holds on the card now.)
+            if dred::on() && crate::cardall::on() {
+                let (bytes, stretches) = crate::cardall::owned_now();
+                text.push_str(&format!(
+                    "; card-owns-all (VICTORY_CARD_OWNS_ALL) owns {stretches} stretches now, {:.1} MB",
+                    bytes as f64 / 1048576.0
+                ));
             }
             // The plain output: the extended one (with marker texts) came
             // back without stopped lists on this host.
@@ -9607,6 +9671,23 @@ impl Host {
                     .next()
                     .unwrap_or_default();
                     text.push_str(&format!(" of \"{named}\""));
+                    // Its queue, and the last ops up to the one it stood at
+                    // (`VICTORY_DRED`, every build).
+                    let queue = [
+                        (!p.pCommandQueueDebugNameW.is_null()).then(|| p.pCommandQueueDebugNameW.to_string().unwrap_or_default()),
+                        (!p.pCommandQueueDebugNameA.is_null()).then(|| {
+                            std::ffi::CStr::from_ptr(p.pCommandQueueDebugNameA.cast()).to_string_lossy().into_owned()
+                        }),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .next()
+                    .unwrap_or_default();
+                    text.push_str(&format!(" on queue \"{queue}\""));
+                    if let Some(i) = runs.iter().position(|r| Some(r.list.as_raw()) == list) {
+                        text.push_str(&format!(" (list {i} of the {} in the air)", runs.len()));
+                    }
+                    text.push_str(&dred::tail(history, done as usize));
                     // Not one of the caller's: by the name.
                     #[cfg(feature = "diagnostics")]
                     let by_name = list_number(&named).and_then(|n| {
@@ -15361,6 +15442,7 @@ impl Host {
                             Type: D3D12_COMMAND_LIST_TYPE_COPY,
                             ..Default::default()
                         })?;
+                        name(&q, || "victory: the tile mapping queue".into());
                         let f: ID3D12Fence = self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
                         Ok((q, f, 0))
                     })()
