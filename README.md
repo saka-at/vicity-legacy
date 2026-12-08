@@ -82,10 +82,10 @@ state of the code.
 
 The first milestone, 30 fps or more in every test scene with even frames, is reached
 in the night club, Chapter 3 and the opening. The city drive, at 28–30 fps, is the
-scene still missing; with balanced detail (`VICTORY_TITLE_PATCH=streamHold=on,cascades=3,grassShadows=0`,
+scene still missing; with balanced detail (`VICTORY_TITLE_PATCH=cascades=3,grassShadows=0`,
 `VICTORY_TITLE_QUALITY=lodScale=0.85`, `VICTORY_TITLE_TEX_POOL_MB=4400`: three instead
 of four sun shadow cascades, no grass shadows, slightly nearer detail steps) it ran at
-30.6–31.1 fps in three drives. 40 fps and more is reached in Chapter 3 walking and in the
+30.6–31.1 fps in five drives. 40 fps and more is reached in Chapter 3 walking and in the
 opening at FSR 4 Quality.
 
 Every scene is limited by the processor, not the graphics card: FSR Balanced and
@@ -142,8 +142,8 @@ traced indirect light), no popping objects, the intro movie playing as it should
   pictures a second from 30 made.
 - On the drawbridge in the city the steel grating road can turn black for one to
   seven seconds just after it comes into view: the traced light does not reach it.
-  Seen in 3 of 11 test drives at the standard title texture pool (3,977 MB), in 3 of
-  3 at 3,600 MB, in 0 of 6 with `VICTORY_TITLE_TEX_POOL_MB=4400`, and in 4 of 7 with
+  Seen in 4 of 13 test drives at the standard title texture pool (3,977 MB), in 3 of
+  3 at 3,600 MB, in 1 of 8 with `VICTORY_TITLE_TEX_POOL_MB=4400`, and in 4 of 7 with
   that pool and the `streamHold` title patch, which is why the patch is off by
   default. The cause is being looked for.
 - Committed memory grows to about 30 GB in long sessions; with 32 GB of RAM a large
