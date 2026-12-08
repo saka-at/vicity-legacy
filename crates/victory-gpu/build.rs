@@ -11,8 +11,7 @@ fn field(hash: &mut blake3::Hasher, bytes: &[u8]) {
 
 fn manifest(path: &str) -> toml::Value {
     println!("cargo:rerun-if-changed={path}");
-    // A whole document: toml 1 parses a lone value with `Value::from_str`.
-    toml::Value::Table(std::fs::read_to_string(path).unwrap().parse::<toml::Table>().unwrap())
+    std::fs::read_to_string(path).unwrap().parse().unwrap()
 }
 
 fn dependencies(hash: &mut blake3::Hasher) {

@@ -122,8 +122,6 @@ fn classify_new_translator_settings() {
         "VICTORY_ISA_ONLY",
         "VICTORY_KNOWN_SHADERS",
         "VICTORY_LEGACY_MUL",
-        // Keyed in `build()` only when on (PR #2), like VICTORY_PORT_CBV.
-        "VICTORY_NATIVE_F16_RNE",
         "VICTORY_PC_DXC",
         "VICTORY_PORT_CBV",
         "VICTORY_PROBE",
