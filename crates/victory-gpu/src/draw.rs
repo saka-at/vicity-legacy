@@ -559,8 +559,8 @@ pub(crate) struct State {
     /// them ([`batches`]).
     batch: Option<Batch>,
     /// The user data bound last, of the last stage that has some (for the
-    /// report of a removed device, `crate::host::indirects`).
-    #[cfg(feature = "diagnostics")]
+    /// report of a removed device, `crate::host::indirects`; kept in a
+    /// release build with `VICTORY_DRED=1`).
     user: Vec<u32>,
     /// The tables the last bind made afresh for a program the stand-in for
     /// the indirect light follows (`crate::ambient`): root parameter, bytes
@@ -2959,8 +2959,7 @@ impl State {
                         None => self.user_value(compute, u.slot, u.root, u.dword),
                     };
                 }
-                #[cfg(feature = "diagnostics")]
-                {
+                if cfg!(feature = "diagnostics") || crate::host::crumbs() {
                     self.user.clear();
                     self.user.extend_from_slice(values);
                 }
@@ -5331,7 +5330,6 @@ impl State {
                         #[cfg(feature = "diagnostics")]
                         list.note_op(|| self.op_text(format!("mesh {x}"), false));
                         self.mesh_scissor(list, true);
-                        #[cfg(feature = "diagnostics")]
                         list.ran_indirect(p.pso.as_raw() as usize, &p.name, crate::host::indirects::DIRECT, x, &self.user);
                         // (The host takes 65,535 groups in a dimension: more is
                         // undefined there.)
@@ -8007,8 +8005,13 @@ impl State {
         list.note_op(|| {
             self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x}"), kind == DISPATCH)
         });
-        #[cfg(feature = "diagnostics")]
-        list.ran_indirect(p.pso.as_raw() as usize, &p.name, kind, max, &self.user);
+        // (The report of a lost device: with `VICTORY_DRED=1` too, and
+        // whether the program traces rays.)
+        if crate::host::crumbs() {
+            let rays = p.stages.first().is_some_and(|s| s.translated().host.ray_queries.lifted() > 0);
+            let name = if rays { std::borrow::Cow::Owned(format!("{} (ray queries)", p.name)) } else { std::borrow::Cow::Borrowed(p.name.as_str()) };
+            list.ran_indirect(p.pso.as_raw() as usize, &name, kind, max, &self.user);
+        }
         #[cfg(feature = "diagnostics")]
         crate::flashrec::executed(
             list.list.as_raw() as usize,

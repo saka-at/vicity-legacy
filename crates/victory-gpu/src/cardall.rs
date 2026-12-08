@@ -1759,6 +1759,15 @@ fn ever_forget(id: u64) {
 /// guard on: fresh until a refresh takes it by the dwords ([`quiet`]); told
 /// with [`trace`].
 fn owned_new(copy: &Arc<Shadow>, from: u64, to: u64, id: u64, frame: u64) {
+    // The newest, for the report of a lost device ([`loss_text`]).
+    {
+        let (start, size) = copy.span();
+        let mut newest = NEWEST.lock().unwrap_or_else(|e| e.into_inner());
+        if newest.len() == NEWEST_KEPT {
+            newest.pop_front();
+        }
+        newest.push_back((frame, from, to, start, size, copy.writes_pending_in(from as usize, to as usize)));
+    }
     if quiet() {
         FRESH.lock().unwrap_or_else(|e| e.into_inner()).push((from, to, id));
         COUNTS[FRESH_NEW].fetch_add(1, Relaxed);
@@ -1773,6 +1782,65 @@ fn owned_new(copy: &Arc<Shadow>, from: u64, to: u64, id: u64, frame: u64) {
             if copy.writes_pending_in(from as usize, to as usize) { "yes" } else { "no" },
         );
     }
+}
+
+/// The newest stretches owned: frame, first address, end, their copy's
+/// first address and bytes, whether a submission in the air could still
+/// write them then.
+#[allow(clippy::type_complexity)]
+static NEWEST: Mutex<std::collections::VecDeque<(u64, u64, u64, u64, u64, bool)>> =
+    Mutex::new(std::collections::VecDeque::new());
+const NEWEST_KEPT: usize = 8;
+
+/// For the report of a lost device (`VICTORY_DRED=1`): what the rule owns
+/// now, the owned stretches whose copy is gone or that another copy lies
+/// over now (that copy reads title memory, which lacks the card's bytes),
+/// and the newest stretches owned. The state's lock only if free.
+pub(crate) fn loss_text() -> String {
+    use std::fmt::Write;
+    let frame = crate::frame::current();
+    let (bytes, stretches) = owned_now();
+    let mut text = format!(
+        "; card-owns-all (VICTORY_CARD_OWNS_ALL) at frame {frame}: {stretches} stretches owned, {:.1} MB",
+        bytes as f64 / 1048576.0
+    );
+    match STATE.try_lock() {
+        Ok(state) => {
+            if let Some(st) = state.as_ref() {
+                let (mut gone, mut over) = (0, Vec::new());
+                for (&from, run) in &st.runs.0 {
+                    if let Kind::Owned { copy, .. } = &run.kind {
+                        match copy.upgrade() {
+                            None => gone += 1,
+                            Some(c) if crate::shadow::others_over(&c, from, run.to) => {
+                                let (start, size) = c.span();
+                                over.push(format!("{from:#x}..{:#x} of the copy {start:#x}+{size:#x}", run.to));
+                            }
+                            Some(_) => {}
+                        }
+                    }
+                }
+                let _ = write!(text, "; owned with their copy gone {gone}; owned with another copy over them now {}", over.len());
+                if !over.is_empty() {
+                    let _ = write!(text, " ({})", over[..over.len().min(8)].join(", "));
+                }
+            }
+        }
+        Err(_) => text.push_str("; (the rule's state is locked)"),
+    }
+    let newest = NEWEST.lock().unwrap_or_else(|e| e.into_inner());
+    if !newest.is_empty() {
+        let _ = write!(text, "; the newest owned:");
+        for (at, from, to, start, size, pending) in newest.iter() {
+            let _ = write!(
+                text,
+                " frame {at} {from:#x}+{:#x} of the copy {start:#x}+{size:#x}{};",
+                to - from,
+                if *pending { " (a submission in the air could still write it)" } else { "" }
+            );
+        }
+    }
+    text
 }
 
 /// `[from, to)` of copy `id` left the rule and its fetch is in: its

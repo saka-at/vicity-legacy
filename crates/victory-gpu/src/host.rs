@@ -2231,7 +2231,6 @@ pub(crate) struct HostList {
     /// The pipelines the list binds, for reports of slow submissions.
     pipelines: std::sync::Arc<Mutex<std::collections::BTreeSet<String>>>,
     /// What its indirect executions ran, for the report of a removed device.
-    #[cfg(feature = "diagnostics")]
     indirects: indirects::Shared,
     /// The work its indirect executions may still do (`indirect`): a
     /// shader-writable word, zeroed when the list is submitted, and after
@@ -6896,7 +6895,6 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             let notes = std::sync::Arc::<Mutex<Vec<Note>>>::default();
             let pipelines = std::sync::Arc::<Mutex<std::collections::BTreeSet<String>>>::default();
-            #[cfg(feature = "diagnostics")]
             let indirects = indirects::Shared::default();
             // Named for the device-removed report (any build with
             // `VICTORY_DRED=1`); its notes by the number (diagnostics).
@@ -6933,7 +6931,6 @@ impl Host {
                 twins: Mutex::default(),
                 prelude,
                 pipelines,
-                #[cfg(feature = "diagnostics")]
                 indirects,
                 budget: OnceLock::new(),
                 #[cfg(feature = "diagnostics")]
@@ -9618,11 +9615,7 @@ impl Host {
             }
             // (`VICTORY_DRED=1`: what card-owns-all holds on the card now.)
             if dred::on() && crate::cardall::on() {
-                let (bytes, stretches) = crate::cardall::owned_now();
-                text.push_str(&format!(
-                    "; card-owns-all (VICTORY_CARD_OWNS_ALL) owns {stretches} stretches now, {:.1} MB",
-                    bytes as f64 / 1048576.0
-                ));
+                text.push_str(&crate::cardall::loss_text());
             }
             // The plain output: the extended one (with marker texts) came
             // back without stopped lists on this host.
@@ -9646,10 +9639,28 @@ impl Host {
                 progress.push(format!("{done}/{} {index:?}", p.BreadcrumbCount));
                 node = p.pNext;
             }
-            text.push_str(&format!("; breadcrumbs (done/count, list) {progress:?}"));
+            // (`VICTORY_DRED=1` alone: the lists counted, those not started
+            // named together after the ones stopped midway.)
+            let compact = dred::on() && !(dred_on() || dred_light());
+            if compact {
+                text.push_str(&dred::progress(&progress));
+            } else {
+                text.push_str(&format!("; breadcrumbs (done/count, list) {progress:?}"));
+            }
+            let mut waiting: Vec<String> = Vec::new();
             let mut plain = crumbs.pHeadAutoBreadcrumbNode;
             while let Some(p) = plain.as_ref() {
                 let done = p.pLastBreadcrumbValue.as_ref().copied().unwrap_or(0);
+                if compact && done == 0 && p.BreadcrumbCount > 0 {
+                    let named = if p.pCommandListDebugNameW.is_null() {
+                        "unnamed".to_owned()
+                    } else {
+                        p.pCommandListDebugNameW.to_string().unwrap_or_default()
+                    };
+                    waiting.push(format!("{named} ({} ops)", p.BreadcrumbCount));
+                    plain = p.pNext;
+                    continue;
+                }
                 if done < p.BreadcrumbCount && !p.pCommandHistory.is_null() {
                     let history =
                         std::slice::from_raw_parts(p.pCommandHistory, p.BreadcrumbCount as usize);
@@ -9694,6 +9705,8 @@ impl Host {
                         let all = LIST_NOTES.lock().unwrap_or_else(|e| e.into_inner());
                         all.get(&n).map(|(notes, pipelines, _)| (notes.upgrade(), pipelines.upgrade()))
                     });
+                    #[cfg(not(feature = "diagnostics"))]
+                    let indirects = run.map(|r| r.indirects.clone());
                     #[cfg(feature = "diagnostics")]
                     let indirects = run.map(|r| r.indirects.clone()).or_else(|| {
                         let n = list_number(&named)?;
@@ -9727,7 +9740,6 @@ impl Host {
                     if done > 0 {
                         text.push_str(&in_flight(history, &markers, done as usize));
                     }
-                    #[cfg(feature = "diagnostics")]
                     if let Some(indirects) = indirects {
                         text.push_str(&indirects_around(history, done as usize, &indirects));
                     }
@@ -9741,6 +9753,14 @@ impl Host {
                     }
                 }
                 plain = p.pNext;
+            }
+            if !waiting.is_empty() {
+                text.push_str(&format!(
+                    "; {} lists not started, the first {}: {}",
+                    waiting.len(),
+                    waiting.len().min(12),
+                    waiting[..waiting.len().min(12)].join(", ")
+                ));
             }
         }
         text
@@ -10171,7 +10191,6 @@ impl HostList {
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        #[cfg(feature = "diagnostics")]
         self.indirects.lock().unwrap_or_else(|e| e.into_inner()).clear();
         #[cfg(feature = "diagnostics")]
         self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -10813,9 +10832,8 @@ impl HostList {
 
     /// Notes an indirect execution, while device-removed data is kept
     /// ([`indirects`]).
-    #[cfg(feature = "diagnostics")]
     pub(crate) fn ran_indirect(&self, pipeline: usize, name: &str, kind: u32, count: u32, user: &[u32]) {
-        if dred_on() || dred_light() {
+        if crumbs() {
             self.indirects.lock().unwrap_or_else(|e| e.into_inner()).note(pipeline, name, kind, count, user);
         }
     }
@@ -15541,7 +15559,6 @@ fn fault_in(va: u64, (start, bytes): (u64, u64)) -> String {
 /// For a list that stopped at command `done`: what the indirect executions
 /// there ran, from the one before it to the next barrier (four at most), and
 /// what the heap slots their user data names hold now.
-#[cfg(feature = "diagnostics")]
 fn indirects_around(history: &[D3D12_AUTO_BREADCRUMB_OP], done: usize, all: &indirects::Shared) -> String {
     let indirect = |op: &D3D12_AUTO_BREADCRUMB_OP| *op == D3D12_AUTO_BREADCRUMB_OP_EXECUTEINDIRECT;
     let all = all.lock().unwrap_or_else(|e| e.into_inner());
@@ -15562,9 +15579,12 @@ fn indirects_around(history: &[D3D12_AUTO_BREADCRUMB_OP], done: usize, all: &ind
             continue;
         };
         text.push_str(&format!("; command {at} ran {what}"));
+        #[cfg(feature = "diagnostics")]
         for (word, slot, what) in crate::descriptor::host::describe_slots(words) {
             text.push_str(&format!(", word {word} slot {slot}: {what}"));
         }
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = words;
     }
     text
 }

@@ -67,6 +67,7 @@ pub(crate) fn op_name(op: D3D12_AUTO_BREADCRUMB_OP) -> std::borrow::Cow<'static,
         39 => "set pipeline 1",
         42 => "dispatch mesh",
         45 => "enhanced barrier",
+        46 => "list begins",
         48 => "set program",
         n => return format!("op {n}").into(),
     };
@@ -113,6 +114,25 @@ pub(crate) fn place_in(resource: &ID3D12Resource, va: u64) -> String {
     }
 }
 
+/// The lists' progress (`done/count index` each, in the runtime's order)
+/// counted: finished, not started, stopped midway.
+pub(crate) fn progress(lists: &[String]) -> String {
+    let (mut finished, mut waiting, mut midway) = (0, 0, 0);
+    for p in lists {
+        let mut parts = p.split(|c| c == '/' || c == ' ');
+        let done: u64 = parts.next().and_then(|d| d.parse().ok()).unwrap_or(0);
+        let count: u64 = parts.next().and_then(|c| c.parse().ok()).unwrap_or(0);
+        if done >= count {
+            finished += 1;
+        } else if done == 0 {
+            waiting += 1;
+        } else {
+            midway += 1;
+        }
+    }
+    format!("; breadcrumbs of {} lists: {finished} finished, {midway} stopped midway, {waiting} not started", lists.len())
+}
+
 /// The last [`TAIL`] operations of `history` up to and with the first one
 /// not completed (index `done`; `pLastBreadcrumbValue` counts completed
 /// ones), oldest first, that one marked, with how many came before them
@@ -156,5 +176,7 @@ mod tests {
         assert_eq!(text, "; the last 2 ops: [0] barrier, [1] dispatch <- not completed; 1 more after");
         assert_eq!(op_name(op(99)), "op 99");
         assert_eq!(op_name(op(31)), "build AS");
+        let lists = ["4/4 None", "0/4 None", "108/239 Some(5)", "0/2 Some(6)"].map(String::from);
+        assert_eq!(progress(&lists), "; breadcrumbs of 4 lists: 1 finished, 1 stopped midway, 2 not started");
     }
 }
