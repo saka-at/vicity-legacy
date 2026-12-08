@@ -14,8 +14,6 @@ mod launcher;
 mod replay;
 mod rpf_scan;
 mod run;
-#[cfg(all(windows, target_arch = "x86_64"))]
-mod camera;
 mod shader;
 mod translate;
 #[cfg(windows)]

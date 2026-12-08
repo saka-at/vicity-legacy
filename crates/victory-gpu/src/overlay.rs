@@ -102,12 +102,8 @@ fn settings_file() -> Option<std::path::PathBuf> {
     Some(victory_core::config::user_root().ok()?.join("overlay.txt"))
 }
 
-// Keep overlay.txt read/modify/write transactions together across settings owners.
-static SETTINGS_IO: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 /// The value saved for `key`, if any.
 pub(crate) fn saved(key: &str) -> Option<String> {
-    let _guard = SETTINGS_IO.lock().unwrap_or_else(|e| e.into_inner());
     let text = std::fs::read_to_string(settings_file()?).ok()?;
     text.lines().find_map(|line| {
         let (k, v) = line.split_once('=')?;
@@ -123,11 +119,6 @@ pub fn saved_setting(key: &str) -> Option<String> {
 
 /// Saves `key=value`, keeping the other keys.
 pub(crate) fn save(key: &str, value: &str) {
-    let _guard = SETTINGS_IO.lock().unwrap_or_else(|e| e.into_inner());
-    save_locked(key, value);
-}
-
-fn save_locked(key: &str, value: &str) {
     let Some(path) = settings_file() else { return };
     let old = std::fs::read_to_string(&path).unwrap_or_default();
     let mut lines: Vec<String> =
@@ -139,58 +130,6 @@ fn save_locked(key: &str, value: &str) {
     if let Err(e) = std::fs::write(&path, lines.join("\n") + "\n") {
         tracing::warn!(error = %e, path = %path.display(), "overlay: the settings could not be saved");
     }
-}
-
-const CAMERA_ON: u8 = 1;
-const CAMERA_DIRTY: u8 = 2;
-const CAMERA_INSTALLED: u8 = 4;
-static CAMERA: AtomicU8 = AtomicU8::new(0);
-
-/// Called before title execution and before publishing the installed selector.
-pub fn preload_camera() {
-    let choice = std::env::var("VICTORY_FIRST_PERSON").ok().or_else(|| saved("first_person"));
-    CAMERA.store(u8::from(choice.as_deref() == Some("1")), Relaxed);
-}
-
-pub fn camera_installed() {
-    CAMERA.fetch_or(CAMERA_INSTALLED, Relaxed);
-}
-
-fn reserve_camera_key(overlay: bool, state: u8) -> bool {
-    overlay && state & CAMERA_INSTALLED != 0
-}
-
-pub fn camera_key_reserved() -> bool {
-    reserve_camera_key(enabled(), CAMERA.load(Relaxed))
-}
-
-pub fn first_person() -> bool {
-    CAMERA.load(Relaxed) & CAMERA_ON != 0
-}
-
-fn toggle_camera() {
-    let _ = CAMERA.fetch_update(Relaxed, Relaxed, |state| {
-        (state & CAMERA_INSTALLED != 0).then_some((state ^ CAMERA_ON) | CAMERA_DIRTY)
-    });
-}
-
-/// Presenter owns overlay.txt. An input arriving during the write marks the next frame dirty.
-pub(crate) fn flush_camera() {
-    if CAMERA.load(Relaxed) & CAMERA_DIRTY != 0 {
-        let _guard = SETTINGS_IO.lock().unwrap_or_else(|e| e.into_inner());
-        let state = CAMERA.fetch_and(!CAMERA_DIRTY, Relaxed);
-        if state & CAMERA_DIRTY != 0 {
-            save_locked("first_person", if state & CAMERA_ON != 0 { "1" } else { "0" });
-        }
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn reserves_f2_only_for_a_working_overlay_camera() {
-    assert!(!reserve_camera_key(true, CAMERA_ON));
-    assert!(!reserve_camera_key(false, CAMERA_INSTALLED));
-    assert!(reserve_camera_key(true, CAMERA_INSTALLED));
 }
 
 /// What the HUD in the upper left corner shows; F3 goes through them in

@@ -198,7 +198,6 @@ enum What {
     // Game & Tools tab
     Browse,
     Prepare,
-    FirstPerson,
     SkipIntro,
     Record,
     Shaders,
@@ -418,7 +417,7 @@ const fn basic(what: What, kind: Kind, label: &'static str, help: &'static str, 
     Widget { what, scope: Scope::Tab(Tab::Basic), kind, label, help, at: [x, y, 520, 40] }
 }
 
-const WIDGETS: [Widget; 110] = [
+const WIDGETS: [Widget; 109] = [
     Widget { what: What::TabBasic, scope: Scope::Global, kind: Kind::Tab, label: "Basic", help: "Everyday settings", at: [176, 12, 72, 28] },
     basic(What::Preset, Kind::Preset, "Preset", "Choose a saved setup or your own settings.", 42, 106),
     basic(What::BasicOutput, Kind::Step, "Output resolution", "Choosing a size enables FSR on the Series X profile.", 42, 224),
@@ -514,7 +513,6 @@ const WIDGETS: [Widget; 110] = [
     button(What::OpenRec, Scope::Tab(Tab::Tools), "Open recordings", [260, 422, 204, 36], "Opens the folder input recordings go to."),
     button(What::OpenPresets, Scope::Tab(Tab::Tools), "Open presets", [478, 422, 204, 36], "Opens the presets folder (%LOCALAPPDATA%\\vicity\\presets): one key=value text file a preset."),
     button(What::OpenData, Scope::Tab(Tab::Tools), "Open data folder", [42, 474, 204, 36], "Opens the launcher data folder."),
-    row(What::FirstPerson, Tab::Tools, Kind::Switch, "First-person camera", 556, "Use the native first-person camera on build 1.0.2.1. F2 toggles it during play."),
     // --- Advanced tab ---
     adv_row(What::Fast, Kind::Switch, "Fast renderer", 96, "The renderer settings measured to save time. Recommended."),
     adv_row(What::Stream, Kind::Switch, "Larger streaming limits", 136, "The game's streaming limits raised from the console's. Recommended."),
@@ -923,7 +921,6 @@ fn switch_of(what: What, c: &mut Choices) -> Option<&mut bool> {
         What::Soft => &mut c.soft,
         What::Log => &mut c.log,
         What::GpuOpt => &mut c.gpu_opt,
-        What::FirstPerson => &mut c.first_person,
         What::SkipIntro => &mut c.skip_intro,
         What::Record => &mut c.record,
         What::DisplayCheck => &mut c.display_check,
@@ -2074,7 +2071,6 @@ fn draw_settings_stage(c: &Canvas, s: &State) {
             heading(c, "SHADERS & PIPELINE CACHE", 42, 310, 260);
             let (summary, scol) = cache_summary(s.cache);
             c.text(&summary, [306, 310, 376, 22], 12, 600, scol, LINE | DT_RIGHT);
-            heading(c, "CAMERA", 42, 528, 640);
             heading(c, "FOLDERS", 42, 396, 640);
         }
         Tab::Advanced => {
@@ -4406,19 +4402,6 @@ mod tests {
         c.cap = "20.000".into();
         assert_eq!(values(What::Cap, &c).0.last().unwrap(), "50 fps");
         assert_eq!(values(What::Cap, &Choices { cap: "25".into(), ..Choices::default() }).1, 1);
-    }
-
-    #[test]
-    fn preset_camera_is_passed_to_the_child() {
-        for (own_camera, preset, expected) in [(true, "", "0"), (false, "first_person=1", "1")] {
-            let own = Choices { first_person: own_camera, ..Choices::default() };
-            let mut s = State::new(own.clone(), Tab::Play);
-            s.presets.push(presets::parse(preset, Path::new("camera.txt")));
-            s.preset = Some(0);
-            s.choices = s.preset_choices().unwrap();
-            assert_eq!(s.choices.settings(false)["VICTORY_FIRST_PERSON"], expected);
-            assert_eq!(s.own_now(), own);
-        }
     }
 
     #[test]
