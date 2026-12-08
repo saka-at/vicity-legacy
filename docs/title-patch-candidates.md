@@ -207,9 +207,17 @@ run-to-run spread (club +0.7 and +1.2 fps in two pairs, drive -0.8 and +0.5), so
 Keeping the priority boost was no better in the club (34.8 and 34.7 against 35.7 and 34.8 fps)
 nor in the drive (29.0 fps and 354 frames over 50 ms against 29.6 / 257 and 30.0 / 230, the two
 runs without it moving less than 90 % of the time), so it stays off.
-The long joins are pool 0 full while pool 1 idles; letting pool 1's idle workers take from pool 0
-(its +0x30) is the next experiment, after checking which per-worker arrays the worker index
-(TLS +0x530) indexes.
+The long joins are pool 0 full while pool 1 idles. The title has the means compiled in and off:
+the worker loop takes from `[pool+0x30]` when its own queue is empty, and the signal hands the
+weight its workers cannot take to `[pool+0x28]`, but pool init stores 0 into both and nothing writes
+them later. Switching them on (pool 1 helping pool 0) is not safe. Worker indices are per pool
+(record +0x20, from 0 in each pool, stored at TLS +0x530 with the pool's index at +0x534), so
+pool 1's 0-4 are pool 0's 0-4. The index selects an 8-entry per-worker mode array (+0x87668a0) and
+per-worker scope slots (`obj+0x188`), and a pool 0 job on pool 1's worker k would share both
+with pool 0's worker k. The pool index selects a per-pool context (+0x51f7160). The main thread
+cannot help while it waits either: the join only waits on its event, and only the worker loop
+pops a job. A job on the main thread would see index -1 and pool 4 (the TLS template), which no
+job sees today: other contexts, and a null from +0x51f7160 for callers that do not test it.
 
 ## Already done elsewhere (for reference)
 
