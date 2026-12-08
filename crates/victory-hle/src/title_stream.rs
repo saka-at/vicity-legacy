@@ -376,6 +376,8 @@ fn run(base: usize) {
     loop {
         std::thread::sleep(Duration::from_millis(50));
         let Some(now) = look(base) else { continue };
+        // For the memory census (`VICTORY_MEM_CENSUS`): two stores.
+        victory_gpu::title_texture_pool(now.used, now.limit);
         window.add(&now, before.as_ref());
         before = Some(now);
         let seconds = began.elapsed().as_secs_f64();

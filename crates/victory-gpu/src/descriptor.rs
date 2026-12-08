@@ -49,6 +49,8 @@ struct Placement {
 pub(crate) struct Heap {
     object: Object,
     desc: HeapDesc,
+    #[cfg(windows)]
+    generation: u64,
     /// The first descriptor: in `memory`, or in the title's own memory.
     pub(crate) start: u64,
     memory: Option<Memory>,
@@ -71,6 +73,11 @@ pub(crate) fn heap<'a>(this: This) -> &'a Heap {
 }
 
 impl Heap {
+    #[cfg(windows)]
+    pub(crate) fn identity(&self) -> HeapIdentity {
+        HeapIdentity { address: std::ptr::from_ref(self) as usize, generation: self.generation }
+    }
+
     /// Whether this is a sampler heap.
     pub(crate) fn samplers(&self) -> bool {
         self.desc.kind == SAMPLERS
@@ -415,6 +422,7 @@ pub(crate) fn sync_heaps() {
     let mut kinds = [0u64; 5];
     let mut job_ns = [0u64; 3];
     let mut short = 0u64;
+    let mut skipped = 0u64;
     let mut wait: Vec<u32> = Vec::new();
     let frame = crate::frame::current();
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
@@ -498,12 +506,19 @@ pub(crate) fn sync_heaps() {
         let samplers = heap.samplers();
         let in_place = sync_in_place() && step == 32 && crate::safecopy::on();
         let found: Vec<std::sync::Mutex<SyncPart>> = parts.chunks(pages_a_job).map(|_| Default::default()).collect();
+        // `VICTORY_HEAP_SYNC_SKIP_TABLED`: slots of draws' tables not read
+        // (not of samplers; only where draws' tables are left to the draws).
+        let skip_tabled = sync_skip_tabled() && !samplers && host.copied_waits();
+        // (With it the jobs are timed whole, not each run.)
+        let fine = !sync_skip_tabled();
         let phase = crate::timeline::span("the heaps' records: pages read and compared");
         crate::land::each_view(true, found.len(), &|n| {
             let mut out = SyncPart::default();
+            let job_began = (!fine).then(std::time::Instant::now);
             let mut page_bytes: Vec<u8> = Vec::new();
             let mut changed: Vec<u32> = Vec::new();
             let mut bits: Vec<u64> = Vec::new();
+            let mut runs: Vec<(usize, usize)> = Vec::new();
             for &(from, to, check) in parts.chunks(pages_a_job).nth(n).unwrap_or_default() {
                 let checking = check.then(std::time::Instant::now);
                 let slots = changed_slots(from, to, start as usize, step, mirrored_count);
@@ -511,16 +526,36 @@ pub(crate) fn sync_heaps() {
                 // to the range that holds its first byte.
                 let first = ((from - start as usize) as u64).div_ceil(step).max(slots.start);
                 let lead = (start + first * step) as usize;
+                // (Renderer port 2's fallback pages are looked at whole.)
+                let skipping = skip_tabled && !check;
                 let records: &[u8] = if in_place {
                     // Read where they are, each record once, and compared
                     // as it is read (`host::Copied::changes_in_place`).
-                    let at = std::time::Instant::now();
+                    let at = fine.then(std::time::Instant::now);
                     let count = (to.saturating_sub(lead) as u64 / step).min(slots.end.saturating_sub(first));
                     changed.clear();
-                    // SAFETY: as below; title memory is read by a copy that
-                    // fails where a page is not there.
-                    let whole = unsafe { copied.changes_in_place(first as u32, lead as *const u8, count as usize, &mut bits, &mut changed) };
-                    out.ns[1] += since(at);
+                    let whole = if skipping {
+                        // Only the runs of slots no draw's table holds.
+                        out.skipped += runs_not_skipped(first as u32, count as usize, |i| host.copied_tabled(i, frame), &mut runs);
+                        let mut whole = true;
+                        for &(s, len) in &runs {
+                            // SAFETY: as below, a run of this part's records.
+                            whole = unsafe {
+                                copied.changes_in_place(first as u32 + s as u32, (lead + s * step as usize) as *const u8, len, &mut bits, &mut changed)
+                            };
+                            if !whole {
+                                break;
+                            }
+                        }
+                        whole
+                    } else {
+                        // SAFETY: as below; title memory is read by a copy that
+                        // fails where a page is not there.
+                        unsafe { copied.changes_in_place(first as u32, lead as *const u8, count as usize, &mut bits, &mut changed) }
+                    };
+                    if let Some(at) = at {
+                        out.ns[1] += since(at);
+                    }
                     // (A run of marked slots is no page; nor does it ask the guards.)
                     if !port || check {
                         out.pages += 1;
@@ -538,12 +573,14 @@ pub(crate) fn sync_heaps() {
                     // The page's records are read through the kernel, into a
                     // copy: a page the title unmaps meanwhile fails the read
                     // where 2,048 reads in place would fault.
-                    let at = std::time::Instant::now();
+                    let at = fine.then(std::time::Instant::now);
                     page_bytes.resize(to - from, 0);
                     if !crate::host::read_into(from as *const u8, &mut page_bytes) {
                         continue;
                     }
-                    out.ns[0] += since(at);
+                    if let Some(at) = at {
+                        out.ns[0] += since(at);
+                    }
                     out.pages += 1;
                     out.views += u64::from(crate::watch::guarded(from, to));
                     out.bytes += (to - from) as u64;
@@ -555,14 +592,26 @@ pub(crate) fn sync_heaps() {
                     // Only the records that are not the ones last seen
                     // there (`host::Copied::changes`).
                     changed.clear();
-                    let at = std::time::Instant::now();
-                    // SAFETY: the parts are ranges of the heap apart from one
-                    // another, and only records that lie whole in one are its.
-                    unsafe { copied.changes(first as u32, &records[..(count * step) as usize], &mut changed) };
-                    out.ns[1] += since(at);
+                    let at = fine.then(std::time::Instant::now);
+                    if skipping {
+                        // Only the runs of slots no draw's table holds.
+                        out.skipped += runs_not_skipped(first as u32, count as usize, |i| host.copied_tabled(i, frame), &mut runs);
+                        let step = step as usize;
+                        for &(s, len) in &runs {
+                            // SAFETY: as below, a run of this part's records.
+                            unsafe { copied.changes(first as u32 + s as u32, &records[s * step..(s + len) * step], &mut changed) };
+                        }
+                    } else {
+                        // SAFETY: the parts are ranges of the heap apart from one
+                        // another, and only records that lie whole in one are its.
+                        unsafe { copied.changes(first as u32, &records[..(count * step) as usize], &mut changed) };
+                    }
+                    if let Some(at) = at {
+                        out.ns[1] += since(at);
+                    }
                     records
                 };
-                let at = std::time::Instant::now();
+                let at = fine.then(std::time::Instant::now);
                 for &index in &changed {
                     let at = (u64::from(index) - first) as usize * step as usize;
                     let word = |n: usize| {
@@ -609,10 +658,16 @@ pub(crate) fn sync_heaps() {
                         2
                     }] += 1;
                 }
-                out.ns[2] += since(at);
+                if let Some(at) = at {
+                    out.ns[2] += since(at);
+                }
                 if let Some(began) = checking {
                     crate::port_descriptors::CHECKED[4].fetch_add(since(began), Relaxed);
                 }
+            }
+            if let Some(began) = job_began {
+                // (Timed whole: with the comparing.)
+                out.ns[1] += since(began);
             }
             *found[n].lock().unwrap_or_else(|e| e.into_inner()) = out;
         });
@@ -625,6 +680,7 @@ pub(crate) fn sync_heaps() {
             bytes += part.bytes;
             looked += part.looked;
             short += part.short;
+            skipped += part.skipped;
             tabled += part.tabled;
             kinds[0] += part.nothing;
             later += part.wait.len() as u64;
@@ -668,6 +724,7 @@ pub(crate) fn sync_heaps() {
         count.fetch_add(n, Relaxed);
     }
     SYNC_SHORT.fetch_add(short, Relaxed);
+    SYNC_SKIPPED.fetch_add(skipped, Relaxed);
 }
 
 /// Pages [`sync_heaps`] read in place of which a part could not be read
@@ -697,6 +754,56 @@ fn sync_in_place() -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_SYNC_IN_PLACE").is_none_or(|v| v != "0"))
+}
+
+/// `VICTORY_HEAP_SYNC_SKIP_TABLED` (on by default; `0`: as before): a slot of
+/// a view heap that a draw read through a table within the last frames
+/// (`host::HostHeap::copied_tabled`) is not read and compared by
+/// [`sync_heaps`]: the draw makes what it reads of it, and a new view record
+/// there was left to it anyway. The slots between are compared in runs as
+/// before. Not for samplers, nor for the pages renderer port 2's fallback
+/// checks (`check`). The jobs are timed once each, not once a run. What
+/// differs from before: such a slot's last-seen record stays as it was
+/// (compared again once no draw reads it through a table), and a record
+/// other than a view written into it while it is tabled (a null) is not
+/// mirrored then. Counted: slots looked at, of them not read.
+#[cfg(windows)]
+fn sync_skip_tabled() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_HEAP_SYNC_SKIP_TABLED") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_SYNC_SKIP_TABLED").is_none_or(|v| v != "0"))
+}
+
+/// Slots of [`sync_heaps`]'s runs not read as a draw's table's
+/// ([`sync_skip_tabled`]), since the last frame line.
+#[cfg(windows)]
+static SYNC_SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The runs of the `count` slots from `first` on that `skip` leaves out:
+/// `(offset from first, length)` of each run of slots not skipped, in order;
+/// and how many were skipped.
+#[cfg(windows)]
+fn runs_not_skipped(first: u32, count: usize, skip: impl Fn(u32) -> bool, out: &mut Vec<(usize, usize)>) -> u64 {
+    out.clear();
+    let mut skipped = 0u64;
+    let mut run: Option<usize> = None;
+    for i in 0..count {
+        if skip(first + i as u32) {
+            skipped += 1;
+            if let Some(s) = run.take() {
+                out.push((s, i - s));
+            }
+        } else if run.is_none() {
+            run = Some(i);
+        }
+    }
+    if let Some(s) = run {
+        out.push((s, count - s));
+    }
+    skipped
 }
 
 /// Of [`sync_heaps`]'s page jobs since the last frame line, on all threads:
@@ -751,6 +858,8 @@ struct SyncPart {
     ns: [u64; 3],
     /// Pages read in place not all there ([`SYNC_SHORT`]).
     short: u64,
+    /// Slots of draws' tables not read ([`SYNC_SKIPPED`]).
+    skipped: u64,
 }
 
 /// Pages [`sync_heaps`] gives a thread at a time.
@@ -796,21 +905,27 @@ pub(crate) fn sync_line(frames: f64) {
     let jobs = [0, 1, 2].map(|i| SYNC_JOBS_NS[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e6 / frames);
     let quick = [0, 1].map(|i| host::SPANS_QUICK[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
     let short = SYNC_SHORT.swap(0, std::sync::atomic::Ordering::Relaxed);
+    let skipped = SYNC_SKIPPED.swap(0, std::sync::atomic::Ordering::Relaxed);
     if pages == 0 {
         return;
     }
     tracing::info!(
         "the heaps' records' jobs per frame (VICTORY_SYNC_FINE={}, VICTORY_SYNC_IN_PLACE={}): on all threads {:.2} ms reading pages, \
-         {:.2} comparing (in place: reading too), {:.2} sorting out; writes of slots {:.0} leaving the spans alone (VICTORY_SPANS_QUICK), \
-         {:.0} under their lock; {} pages read in place not all there",
+         {:.2} comparing (in place: reading too{}), {:.2} sorting out; writes of slots {:.0} leaving the spans alone (VICTORY_SPANS_QUICK), \
+         {:.0} under their lock; {} pages read in place not all there; slots looked at {:.0}, of them not read as a draw's table's \
+         {:.0} (VICTORY_HEAP_SYNC_SKIP_TABLED={})",
         u8::from(sync_jobs().0 == SYNC_PAGES_FINE),
         u8::from(sync_in_place()),
         jobs[0],
         jobs[1],
+        if sync_skip_tabled() { "; the jobs timed whole: reading and sorting out counted here" } else { "" },
         jobs[2],
         quick[0],
         quick[1],
-        short
+        short,
+        looked as f64 / frames,
+        skipped as f64 / frames,
+        u8::from(sync_skip_tabled()),
     );
     tracing::info!(
         "descriptor records the title copied into its heap as bytes (VICTORY_HEAP_SYNC=0: not looked for): per frame \
@@ -885,26 +1000,42 @@ pub(crate) fn with_heap<T>(heap: usize, f: impl FnOnce(&Heap) -> T) -> Option<T>
     heaps.iter().any(|&(_, _, h)| h == heap).then(|| f(unsafe { &*(heap as *const Heap) }))
 }
 
+#[cfg(windows)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct HeapIdentity {
+    address: usize,
+    generation: u64,
+}
+
+#[cfg(windows)]
+impl HeapIdentity {
+    fn host<'a>(&self, heaps: &'a std::sync::RwLockReadGuard<'_, Vec<(u64, u64, usize)>>) -> Option<&'a host::HostHeap> {
+        let &(_, _, address) = heaps.iter().find(|entry| entry.2 == self.address)?;
+        // SAFETY: removal takes the registry write lock. Use the live entry
+        // only if it is the incarnation that issued this lease.
+        let heap = unsafe { &*(address as *const Heap) };
+        if heap.generation != self.generation {
+            return None;
+        }
+        heap.host.get()?.as_ref()
+    }
+}
+
 /// Gives back dynamic slots of the host heap behind each title heap in
 /// `ranges`, acquiring [`SHADER_HEAPS`] once for the batch.
 #[cfg(windows)]
-pub(crate) fn release_dynamic_batch(ranges: &[(usize, u32, u32)]) {
+pub(crate) fn release_dynamic_batch(ranges: &[(HeapIdentity, u32, u32)]) {
     if ranges.is_empty() {
         return;
     }
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    let mut last: (usize, Option<&host::HostHeap>) = (0, None);
+    let mut last = None;
     for &(heap, first, n) in ranges {
-        let host = if heap == last.0 {
-            last.1
+        let host = if let Some((previous, host)) = last && heap == previous {
+            host
         } else {
-            let found = heaps
-                .iter()
-                .any(|&(_, _, h)| h == heap)
-                // SAFETY: registered heaps are live (removed when dropped).
-                .then(|| unsafe { &*(heap as *const Heap) }.host.get().and_then(Option::as_ref))
-                .flatten();
-            last = (heap, found);
+            let found = heap.host(&heaps);
+            last = Some((heap, found));
             found
         };
         if let Some(host) = host {
@@ -917,7 +1048,7 @@ pub(crate) fn release_dynamic_batch(ranges: &[(usize, u32, u32)]) {
 /// null views ([`host::Held`]), acquiring [`SHADER_HEAPS`] once and coalescing
 /// adjacent ranges on the same heap into single `CopyDescriptorsSimple` calls.
 #[cfg(windows)]
-pub(crate) fn null_dynamic_batch(mut ranges: Vec<(usize, u32, u32)>) {
+pub(crate) fn null_dynamic_batch(mut ranges: Vec<(HeapIdentity, u32, u32)>) {
     if ranges.is_empty() {
         return;
     }
@@ -934,10 +1065,7 @@ pub(crate) fn null_dynamic_batch(mut ranges: Vec<(usize, u32, u32)>) {
             n = n.max(end.saturating_sub(first));
             i += 1;
         }
-        if heaps.iter().any(|&(_, _, h)| h == heap)
-            // SAFETY: registered heaps are live (removed when dropped).
-            && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
-        {
+        if let Some(host) = heap.host(&heaps) {
             host.null_range(first, n);
         }
     }
@@ -1933,6 +2061,12 @@ pub(crate) fn forget(resource: usize) {
     let Some(entries) = views.by_resource.remove(&resource) else {
         return;
     };
+    // (Before any record goes stale: one that reads the count unchanged
+    // read it while the records were still live. `VICTORY_GROUP_MEMO` only.)
+    #[cfg(windows)]
+    if crate::draw::group_memo() != crate::draw::Mode::Off {
+        FORGOTTEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
     for i in entries {
         let (view, generation) = views.list[i as usize].clone();
         // Entries freed through a view's other resource may hold another
@@ -1950,6 +2084,47 @@ pub(crate) fn forget(resource: usize) {
         // `forget` of that resource skips.
         views.free.push(i);
     }
+}
+
+/// Round 26 (`VICTORY_GROUP_MEMO`, `crate::draw`): how many times [`forget`]
+/// released views, counted only with that switch on. A table entry's record
+/// stays live ([`record_live`]) until its view is released, so while this is
+/// unchanged every record a group's memo found live still is, and the memo
+/// need not ask each one.
+static FORGOTTEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// [`FORGOTTEN`].
+pub(crate) fn forgotten() -> u64 {
+    FORGOTTEN.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// For the tests of `crate::draw`'s group memo: a view released.
+#[cfg(test)]
+pub(crate) fn forgotten_bump() {
+    FORGOTTEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+}
+
+/// For the tests of `crate::draw`'s group memo: the record words of `view`
+/// (`None`: of a view never made, so not live).
+#[cfg(test)]
+pub(crate) fn words_for_test(view: Option<View>) -> [u32; 3] {
+    match view {
+        Some(view) => {
+            let [i, generation] = words_for(view);
+            [VIEW_TAG, i, generation]
+        }
+        None => [VIEW_TAG, u32::MAX - 1, 1],
+    }
+}
+
+/// The view record words `words` name, if they name one (and its resource
+/// is alive): [`view`] of words read once by the caller, who compares them
+/// with what it reads later (`VICTORY_CBV_KEPT`, `crate::draw`).
+pub(crate) fn view_from([tag, i, generation]: [u32; 3]) -> Option<View> {
+    if tag != VIEW_TAG {
+        return None;
+    }
+    view_at(i, generation)
 }
 
 /// The view the record words `i` and `generation` name: the one they hold
@@ -2357,6 +2532,12 @@ pub(crate) extern "system" fn create_heap(
     let visible = desc.flags & SHADER_VISIBLE != 0 && matches!(desc.kind, VIEWS_KIND | SAMPLERS);
     let heap = Box::new(Heap {
         object: Object::new(&FUNCTIONS),
+        #[cfg(windows)]
+        generation: {
+            use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            NEXT.fetch_update(Relaxed, Relaxed, |n| n.checked_add(1)).expect("heap generation exhausted")
+        },
         desc,
         start,
         memory,
@@ -2420,6 +2601,23 @@ mod tests {
     use super::*;
     use crate::object::{S_OK, slot};
 
+    /// `VICTORY_HEAP_SYNC_SKIP_TABLED`: the runs left between tabled slots
+    /// cover every other slot once, in order.
+    #[cfg(windows)]
+    #[test]
+    fn runs_not_skipped_cover_the_rest_in_order() {
+        let mut runs = Vec::new();
+        assert_eq!(runs_not_skipped(100, 10, |_| false, &mut runs), 0);
+        assert_eq!(runs, [(0, 10)]);
+        assert_eq!(runs_not_skipped(100, 10, |_| true, &mut runs), 10);
+        assert!(runs.is_empty());
+        let tabled = |i: u32| matches!(i, 100 | 103 | 104 | 109);
+        assert_eq!(runs_not_skipped(100, 10, tabled, &mut runs), 4);
+        assert_eq!(runs, [(1, 2), (5, 4)]);
+        assert_eq!(runs_not_skipped(7, 0, tabled, &mut runs), 0);
+        assert!(runs.is_empty());
+    }
+
     /// A waiting texture's slot written again in a later frame is a draw's
     /// (made); written twice in one frame, or another slot written, is not.
     #[test]
@@ -2457,7 +2655,7 @@ mod tests {
     #[repr(C)]
     struct Extended(HeapDesc, Placement);
 
-    fn create(desc: HeapDesc, placement: Placement, out: &mut This) -> HRESULT {
+    pub(super) fn create(desc: HeapDesc, placement: Placement, out: &mut This) -> HRESULT {
         let extended = Extended(desc, placement);
         create_heap(std::ptr::null(), &extended.0, &HEAP_IIDS[0], out)
     }

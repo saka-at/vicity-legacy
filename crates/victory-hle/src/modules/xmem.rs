@@ -32,6 +32,8 @@ use windows_sys::core::BOOL;
 
 use crate::{HleModule, hle_export};
 
+pub mod cushion;
+mod giveback;
 mod legacy;
 mod soft;
 
@@ -142,6 +144,9 @@ pub extern "system" fn XMemVirtualAlloc(
             kind |= MEM_WRITE_WATCH;
         }
     }
+    // Memory below 4 GiB: the cushion is given back first, and the free
+    // space told (`VICTORY_LOW4G_CUSHION_MB`).
+    let low = constrained && flags & ADDRESS_32BIT != 0 && cushion::before_low_request(size);
     // SAFETY: the title's own arguments, cleaned of console bits; the
     // parameter points at `requirements`, which outlives the call.
     let at = unsafe {
@@ -159,6 +164,9 @@ pub extern "system" fn XMemVirtualAlloc(
             constrained.into(),
         )
     };
+    if low {
+        cushion::after_low_request(size, at as usize);
+    }
     if at.is_null() {
         let error = std::io::Error::last_os_error();
         if kind & MEM_COMMIT != 0 {
@@ -190,6 +198,12 @@ pub extern "system" fn XMemVirtualAlloc(
     if !at.is_null() && !placeholder {
         victory_gpu::title_memory_allocated(at as usize, size);
     }
+    // The title's heaps (its reservations of its own memory, not the pool's
+    // views): for the memory census (`VICTORY_MEM_CENSUS`), which samples
+    // their pages in the working set. Only kept with the census on.
+    if !at.is_null() && constrained && !placeholder {
+        victory_gpu::title_memory_heap(at as usize, size);
+    }
     // (Grand Theft Auto VI asks for its 32-bit heap with kind 0x42000,
     // without the 64 KiB page bits: not `placeholder` above, though the host
     // makes a placeholder of it all the same.)
@@ -210,6 +224,13 @@ pub extern "system" fn XMemVirtualAlloc(
     if !at.is_null() && asked & WRITE_COMBINED != 0 {
         victory_gpu::title_memory_write_combined(at as usize, size);
     }
+    // The title's write-combined heap (memtype 2, 2,199 MB on a Series X):
+    // the one call of its 23 with this kind, these flags and this
+    // protection. Only noted, for the censuses (`VICTORY_HEAP_CENSUS`,
+    // `VICTORY_MEM_CENSUS`).
+    if !at.is_null() && asked == WC_HEAP_PROTECTION && asked_kind == WC_HEAP_KIND && flags == WC_HEAP_FLAGS {
+        victory_gpu::title_memory_wc_heap(at as usize, size);
+    }
     note_protection(asked, kind, flags, at as usize, size);
     at
 }
@@ -219,6 +240,11 @@ pub extern "system" fn XMemVirtualAlloc(
 const GPU_ONLY_PROTECTION: u32 = 0x2404;
 const GPU_ONLY_KIND: u32 = 0x2040_2000;
 const GPU_ONLY_FLAGS: u64 = 0x23;
+/// What the title asks for its write-combined heap ([`XMemVirtualAlloc`]):
+/// protection, kind (2 MiB pages, commit and reserve), flags.
+const WC_HEAP_PROTECTION: u32 = 0x2404;
+const WC_HEAP_KIND: u32 = 0x2000_3000;
+const WC_HEAP_FLAGS: u64 = 0x283;
 /// The console protection's bit for memory the CPU reaches write-combined.
 const WRITE_COMBINED: u32 = 0x400;
 
@@ -430,6 +456,9 @@ struct Section {
     window: std::sync::OnceLock<usize>,
     /// A bit per page: committed, as far as [`Section::window`] asked.
     committed: Box<[std::sync::atomic::AtomicU64]>,
+    /// Of a section of the pool's size: its pages' uses and writes, for the
+    /// census and the giving back of free pages (`giveback`).
+    give: Option<giveback::Pages>,
 }
 
 impl Section {
@@ -476,6 +505,11 @@ impl Section {
                 self.committed[p / 64].fetch_or(1 << (p % 64), Ordering::AcqRel);
             }
             page += run;
+        }
+        // Stamped before the caller writes; waits while a page is being
+        // given back (`giveback`).
+        if let Some(give) = &self.give {
+            give.written(index, n);
         }
         Some(base + index * PAGE)
     }
@@ -592,6 +626,9 @@ struct Shown {
     pages: HashMap<(usize, usize), Vec<usize>>,
     /// Address, bytes, section, first page.
     long: Vec<(usize, usize, usize, usize)>,
+    /// The title's page pools (base, bytes; [`pool_found`]): an address
+    /// there is not a use of the page it shows (`giveback`).
+    pools: Vec<(usize, usize)>,
 }
 
 /// Pages of a view noted page by page in [`Shown::pages`].
@@ -604,9 +641,54 @@ fn shown_mut() -> RwLockWriteGuard<'static, Shown> {
     SHOWN.write().unwrap_or_else(|e| e.into_inner())
 }
 
+/// `[base, base + len)` is a page pool of the title's (page-mapping copies
+/// take their pages from it): its addresses stop counting as uses of the
+/// pages they show, and every page's count is made again (`giveback`).
+/// Taken after [`PHYSICAL`] where both are.
+fn pool_found(base: usize, len: usize) {
+    let mut shown = shown_mut();
+    if shown.pools.iter().any(|&(b, l)| b <= base && base + len <= b + l) {
+        return;
+    }
+    shown.pools.push((base, len));
+    giveback::recount(&shown);
+    drop(shown);
+    tracing::info!(
+        at = format_args!("{base:#x}"),
+        mb = len >> 20,
+        "the title's page pool: its own addresses do not count as uses of its pages (title page pool census)"
+    );
+}
+
+/// The table of streamed pages off (`legacy`): a page-mapping copy takes its
+/// page from `from`; a long view there is the title's page pool
+/// ([`pool_found`]; with the table on, `soft::pool_seen` finds it by its
+/// reservation).
+fn pool_source(physical: &Physical, from: usize) {
+    if giveback::pool_known(from) {
+        return;
+    }
+    if let Some((&base, &(len, _))) = physical.views.range(..=from).next_back()
+        && from < base + len
+        && len / PAGE > SHORT
+    {
+        pool_found(base, len);
+    }
+}
+
 impl Shown {
+    /// Whether `at` lies in none of the title's page pools.
+    fn outside_pools(&self, at: usize) -> bool {
+        !self.pools.iter().any(|&(base, len)| (base..base + len).contains(&at))
+    }
+
     fn note(&mut self, base: usize, len: usize, slice: &Slice) {
         let section = Arc::as_ptr(&slice.section) as usize;
+        if let Some(give) = &slice.section.give
+            && self.outside_pools(base)
+        {
+            give.shown(slice.index, len / PAGE);
+        }
         if len / PAGE > SHORT {
             self.long.push((base, len, section, slice.index));
             return;
@@ -617,20 +699,49 @@ impl Shown {
     }
 
     fn forget(&mut self, base: usize, len: usize, slice: &Slice) {
+        let section = Arc::as_ptr(&slice.section) as usize;
+        // (Uses of the pages as noted, by what goes.)
+        let give = slice.section.give.as_ref().filter(|_| self.outside_pools(base));
         if len / PAGE > SHORT {
-            self.long.retain(|view| view.0 != base);
+            self.long.retain(|view| {
+                if view.0 != base {
+                    return true;
+                }
+                if let Some(give) = give
+                    && view.2 == section
+                {
+                    give.hidden(view.3, view.1 / PAGE);
+                }
+                false
+            });
             return;
         }
-        let section = Arc::as_ptr(&slice.section) as usize;
         for k in 0..len / PAGE {
             let key = (section, slice.index + k);
             if let Some(at) = self.pages.get_mut(&key) {
+                let before = at.len();
                 at.retain(|&at| at != base + k * PAGE);
+                if let Some(give) = give {
+                    for _ in at.len()..before {
+                        give.hidden(slice.index + k, 1);
+                    }
+                }
                 if at.is_empty() {
                     self.pages.remove(&key);
                 }
             }
         }
+    }
+
+    /// The addresses that show page `index` of the section at `section`.
+    fn at_key(&self, section: usize, index: usize) -> Vec<usize> {
+        let mut out: Vec<usize> = self.pages.get(&(section, index)).cloned().unwrap_or_default();
+        for &(base, len, of, first) in &self.long {
+            if of == section && (first..first + len / PAGE).contains(&index) {
+                out.push(base + (index - first) * PAGE);
+            }
+        }
+        out
     }
 
     /// Where the title sees the page at `slice`: addresses and bytes.
@@ -757,6 +868,22 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         flags = format_args!("{flags:#x}"),
         "XMemAllocatePhysicalPages"
     );
+    // Each large section once, the others counted: the title's page pool is
+    // sized by its streaming limit (`VICTORY_TITLE_TEX_POOL_MB`), and its
+    // pages, once touched, are the working set's shareable part.
+    {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        static SECTIONS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+        let calls = SECTIONS[0].fetch_add(1, Relaxed) + 1;
+        let all = SECTIONS[1].fetch_add(size as u64, Relaxed) + size as u64;
+        if size >= 64 << 20 || calls.is_power_of_two() {
+            tracing::info!(
+                "title physical pages: a section of {} MB ({n} pages of 64 KiB, flags {flags:#x}); {calls} sections, {} MB, since the start",
+                size >> 20,
+                all >> 20
+            );
+        }
+    }
     // For the GPU side's in-place census: only a committed section can be
     // opened as a host heap.
     victory_gpu::title_memory_section(handle as usize, size as u64, on_wine());
@@ -765,7 +892,9 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         pages: n,
         window: std::sync::OnceLock::new(),
         committed: (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+        give: giveback::Pages::for_section(n),
     });
+    giveback::register(&section);
     let mut table = page_table_mut();
     let first = table.next_page;
     table.next_page += n * FRAMES;
@@ -1079,6 +1208,8 @@ fn tell_written(shown: Vec<(usize, usize)>) {
     for (at, bytes) in shown {
         #[cfg(all(windows, feature = "diagnostics"))]
         victory_gpu::title_memory_landed(at, bytes);
+        // Told as DirectStorage's (`VICTORY_SYNC_TELL_COUNT`, `VICTORY_SYNC_TELL`).
+        let _telling = victory_gpu::title_memory_telling(at, bytes);
         if stream_notice() {
             victory_gpu::kernel_will_write(at, bytes);
         } else {
@@ -1087,8 +1218,12 @@ fn tell_written(shown: Vec<(usize, usize)>) {
     }
 }
 
-/// [`before_kernel_write`], of memory the kernel is about to read.
+/// [`before_kernel_write`], of memory the kernel is about to read. (Memory
+/// the GPU side's general rule leaves to the card there is given back
+/// first, with the table or without: `victory_gpu::kernel_reading`. For
+/// writes, `victory_gpu::kernel_writing` does that.)
 pub(crate) fn before_kernel_read(at: usize, len: usize) {
+    victory_gpu::kernel_reading(at, len);
     if legacy::on() {
         return;
     }

@@ -78,6 +78,15 @@ debug = "line-tables-only"
 lto = "thin"
 codegen-units = 1
 
+# The release build with fat LTO, for a build with a processor named
+# (`RUSTFLAGS=-C target-cpu=x86-64-v3`): `cargo build --profile cpu -p victory`.
+# Its own folder; the plain release build stays as it is. Club, 7 December, 2
+# runs each: x86-64-v3 31.1 fps and 416 processor-ms a frame, znver5 30.5 and
+# 433, the release build 30.3 and 429.
+[profile.cpu]
+inherits = "release"
+lto = "fat"
+
 # The development build: release code generation plus the `diagnostics`
 # feature (`cargo build --profile diag -p victory --features diagnostics`),
 # kept in its own folder so it does not evict the plain release build.

@@ -40,8 +40,20 @@ pub extern "system" fn title_queue_hook(phase: i32, closure: usize) {
     #[cfg(not(target_arch = "x86_64"))]
     let _ = (phase, closure);
 }
-#[cfg(all(windows, feature = "diagnostics"))]
-pub use victory_gpu::frame_phase;
+#[cfg(windows)]
+pub use victory_gpu::{frame_phase, hang_report, title_threads};
+/// Buffer classes from the title's creation call (`VICTORY_CARD_CLASS`), for
+/// the loader's detours.
+#[cfg(windows)]
+pub use victory_gpu::cardclass;
+/// Final ranges of streamed chunks (`VICTORY_STREAM_FINALS`), for the
+/// loader's detours.
+#[cfg(windows)]
+pub use victory_gpu::finals;
+/// AMD Anti-Lag 2 and the tick meter, for the loader's tick hook
+/// (`victory_loader::tick_hook`; `VICTORY_ANTILAG2`, `VICTORY_TICK_METER`).
+#[cfg(windows)]
+pub use victory_gpu::antilag;
 pub use victory_gpu::frames_begun;
 
 pub mod bink;
@@ -58,6 +70,15 @@ pub use victory_gpu::replay;
 
 #[cfg(windows)]
 pub use victory_gpu::pipeline::known as known_pipelines;
+/// The pipelines' end-of-run counts, the hold where the title has built its
+/// render phases (`VICTORY_PIPELINE_HOLD`) and the lasting waits
+/// (`VICTORY_PIPELINE_LASTING_WAIT`), for the loader's detour and the run.
+#[cfg(windows)]
+pub use victory_gpu::pipeline::{
+    at_exit as pipelines_at_exit, feed_watchdog_at as pipelines_feed_watchdog_at, hold_asked as pipeline_hold_asked,
+    hold_until_made as pipelines_hold_until_made, lasting_wait_asked as pipeline_lasting_wait_asked,
+    wait_ticks as pipeline_wait_ticks,
+};
 /// Renderer port #2's switch and marks, for the launcher.
 #[cfg(windows)]
 pub use victory_gpu::port_descriptors;

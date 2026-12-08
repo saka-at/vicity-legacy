@@ -17,7 +17,8 @@
 //! - [`prepare`], called by the upscaler bridge right after it recorded the
 //!   title's upscaling on the title's list: the same depth and motion
 //!   vectors in the same states, the jitter, the frame time and the camera
-//!   values go to FFX's prepare pass on that list. The frame generation
+//!   values go to FFX's prepare pass on that list, with the title's camera
+//!   pose read from its velocity pass ([`camera`]). The frame generation
 //!   context is made at the first one, for the swap chain's size and format
 //!   and the upscaler's flags and largest render size.
 //! - Per present ([`Swap::before_present`]): the configuration (on or off,
@@ -30,7 +31,13 @@
 //!   presented frame, real and generated ([`Swap::overlay`]), so it is not
 //!   interpolated. The title's HUD is kept out of interpolation by the
 //!   picture as it was before the title's UI composite, given to FFX as the
-//!   HUD-less picture ([`hudless_on`], [`capture_hudless`], [`Swap::hudless`]).
+//!   HUD-less picture ([`hudless_on`], [`capture_hudless`], [`Swap::hudless`]);
+//!   where the title presents its interface on a display plane of its own
+//!   (a 2560x1440 output), by the base plane ([`base_plane_on`]).
+//! - Switches, all off by default: `VICTORY_FSR_FG_ASYNC=1` generation on
+//!   async compute ([`async_on`]), `VICTORY_FSR_FG_HUDLESS=1` the base plane
+//!   as the HUD-less picture, `VICTORY_FRAMEGEN_EMA=1` a smoothed frame time
+//!   for the prepare pass ([`ema_on`]).
 //!
 //! The FFI below is written by hand after the public API headers of AMD's
 //! FidelityFX SDK v2.4.0 (`ffx_api.h`, `ffx_api_types.h`,
@@ -43,7 +50,7 @@ use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -87,8 +94,15 @@ mod ffi {
     pub const SWAPCHAIN_VERSION: u64 = 0x3_000b;
     /// 4.0.0.
     pub const SWAPCHAIN_DX12_VERSION: u32 = 4 << 22;
+    /// A setting of the swap chain by key (`..._KEYVALUE_DX12`), and the key
+    /// of its pacing's tuning (`FFX_API_CONFIGURE_FG_SWAPCHAIN_KEY_FRAMEPACINGTUNING`).
+    pub const SWAPCHAIN_KEY_VALUE: u64 = 0x3_0008;
+    pub const KEY_FRAME_PACING_TUNING: u64 = 2;
 
     // Creation flags of frame generation (bits 1 to 4 are the upscaler's).
+    /// `FFX_FRAMEGENERATION_ENABLE_ASYNC_WORKLOAD_SUPPORT`: the context may
+    /// run generation on async compute when a configuration allows it.
+    pub const ASYNC_WORKLOAD_SUPPORT: u32 = 1 << 0;
     pub const DISPLAY_RESOLUTION_MOTION_VECTORS: u32 = 1 << 1;
     pub const MOTION_VECTORS_JITTER_CANCELLATION: u32 = 1 << 2;
     pub const DEPTH_INVERTED: u32 = 1 << 3;
@@ -103,6 +117,7 @@ mod ffi {
     pub const TEXTURE_2D: u32 = 2;
     pub const USAGE_RENDER_TARGET: u32 = 1;
     pub const STATE_PIXEL_COMPUTE_READ: u32 = 0x4 | 0x8;
+    pub const STATE_COMPUTE_READ: u32 = 0x4;
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -274,6 +289,37 @@ mod ffi {
         pub flags: u32,
     }
 
+    /// `ffxConfigureDescFrameGenerationSwapChainKeyValueDX12`.
+    #[repr(C)]
+    pub struct KeyValue {
+        pub header: Header,
+        pub key: u64,
+        pub value: u64,
+        pub data: *mut c_void,
+    }
+
+    /// `FfxApiSwapchainFramePacingTuning` (the swap chain copies it).
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct PacingTuning {
+        pub safety_margin_ms: f32,
+        pub variance_factor: f32,
+        pub allow_hybrid_spin: bool,
+        pub hybrid_spin_time: u32,
+        pub allow_wait_for_single_object_on_fence: bool,
+    }
+
+    impl PacingTuning {
+        /// The SDK's defaults.
+        pub const SDK: PacingTuning = PacingTuning {
+            safety_margin_ms: 0.1,
+            variance_factor: 0.1,
+            allow_hybrid_spin: false,
+            hybrid_spin_time: 2,
+            allow_wait_for_single_object_on_fence: false,
+        };
+    }
+
     const _: () = assert!(size_of::<Resource>() == 48);
     const _: () = assert!(size_of::<CreateFrameGeneration>() == 40);
     const _: () = assert!(size_of::<ConfigureFrameGeneration>() == 144);
@@ -288,6 +334,11 @@ mod ffi {
     const _: () = assert!(size_of::<PrepareV2>() == 232);
     const _: () = assert!(size_of::<SwapChainForHwnd>() == 64);
     const _: () = assert!(size_of::<RegisterUi>() == 72);
+    const _: () = assert!(size_of::<KeyValue>() == 40);
+    const _: () = assert!(size_of::<PacingTuning>() == 20);
+    const _: () = assert!(std::mem::offset_of!(PacingTuning, allow_hybrid_spin) == 8);
+    const _: () = assert!(std::mem::offset_of!(PacingTuning, hybrid_spin_time) == 12);
+    const _: () = assert!(std::mem::offset_of!(PacingTuning, allow_wait_for_single_object_on_fence) == 16);
 }
 
 pub use ffi::Resource;
@@ -348,6 +399,12 @@ fn set_status(status: Status) {
 
 pub(crate) fn status() -> Status {
     STATUS.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Whether the frame generation DLL is loaded: [`Swap::create`] then asks
+/// FFX for its swap chain.
+pub(crate) fn loaded() -> bool {
+    API.get().is_some()
 }
 
 /// `VICTORY_FSR_FRAMEGEN` (`1` on, `0` off), else what the menu saved
@@ -584,6 +641,38 @@ fn create_flags(upscaler: u32, format: DXGI_FORMAT) -> u32 {
     (upscaler & shared) | hdr
 }
 
+/// Generation on FFX's async compute queue (`allowAsyncWorkloads`) in place
+/// of the drawing queue: `VICTORY_FSR_FG_ASYNC=1` (upstream's name,
+/// `VICTORY_FSR_FRAMEGEN_ASYNC=1`, too); off by default, read once. Upstream
+/// #87 (5ecd19d, an RX 6800, FSR 3.1): with it off the card stood idle about
+/// 2.6 ms a frame waiting for the interpolation; on, 1.1 ms. With it the
+/// contexts are made able to run there, and the HUD-less picture is kept
+/// for compute reads only and in two copies used in turn ([`Swap::hudless`]):
+/// handed over with pixel reads in its state the device was removed at the
+/// first async present (upstream's finding).
+fn async_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = async_switch(
+            std::env::var("VICTORY_FSR_FG_ASYNC").ok().as_deref(),
+            std::env::var("VICTORY_FSR_FRAMEGEN_ASYNC").ok().as_deref(),
+        );
+        if on {
+            tracing::info!("FidelityFX frame generation on async compute (VICTORY_FSR_FG_ASYNC=1): the HUD-less picture is given for compute reads, in two copies");
+        }
+        on
+    })
+}
+
+fn async_switch(ours: Option<&str>, upstream: Option<&str>) -> bool {
+    [ours, upstream].into_iter().flatten().any(|v| v.trim() == "1")
+}
+
+/// The creation flag [`async_on`] adds.
+fn async_flag() -> u32 {
+    if async_on() { ffi::ASYNC_WORKLOAD_SUPPORT } else { 0 }
+}
+
 /// What a frame generation context is made for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Key {
@@ -660,11 +749,90 @@ pub(crate) fn submitted_prepare(id: u64) {
 /// first form).
 static PREPARE_V2: AtomicBool = AtomicBool::new(false);
 
+/// Whether the frame time given to the prepare pass is the wall-clock time
+/// between prepare passes, smoothed (`VICTORY_FRAMEGEN_EMA=1`, upstream #101,
+/// 9119aba; off by default: the title's own frame time, as before). Read
+/// once. (FFX's swap chain paces its presents by its own clock, a moving
+/// average of the times between interpolations, not by this value: SDK
+/// `FrameInterpolationSwapchainDX12.cpp`, `interpolationThread`. The value is
+/// the generation's own input; what it does with it is not documented beyond
+/// "time elapsed since the last frame".)
+fn ema_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_FRAMEGEN_EMA").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("FidelityFX frame generation: the prepare pass is given the smoothed time between prepare passes as its frame time (VICTORY_FRAMEGEN_EMA=1)");
+        }
+        on
+    })
+}
+
+/// The smoothing state of [`ema_step`].
+struct Smoothed {
+    last: Option<Instant>,
+    ema_ms: f32,
+}
+
+static SMOOTHED: Mutex<Smoothed> = Mutex::new(Smoothed { last: None, ema_ms: 0.0 });
+
+/// One step of the smoothed frame time: the wall-clock time between prepares
+/// when it is plausible (2 to 500 ms), else `raw_ms`, clamped to 4 to 200 ms;
+/// bounded to 0.5 to 1.75 times the value before and moved a quarter of the
+/// way there; `reset` (a cut, a new context) starts again from the sample.
+fn ema_step(raw_ms: f32, measured_ms: Option<f32>, reset: bool, ema: &mut f32) -> f32 {
+    let raw = measured_ms
+        .filter(|ms| (2.0..=500.0).contains(ms))
+        .unwrap_or(raw_ms)
+        .clamp(4.0, 200.0);
+    if reset || *ema <= 0.0 {
+        *ema = raw;
+    } else {
+        let bounded = raw.clamp(*ema * 0.5, *ema * 1.75);
+        *ema += 0.25 * (bounded - *ema);
+    }
+    *ema
+}
+
 macro_rules! once {
     ($level:ident, $($arg:tt)*) => {{
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| tracing::$level!($($arg)*));
     }};
+}
+
+pub(crate) mod camera;
+
+/// Time spent in frame generation's calls (nanoseconds) since the last
+/// frame generation line, by [`Spent`]: prepare passes (title threads),
+/// configuring and the HUD-less copy (the presenting thread), the generation
+/// callback inside FFX's `Present`, and of that the wait for [`CALLS`].
+static SPENT: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+const PREPARING: usize = 0;
+const CONFIGURING: usize = 1;
+const HUDLESS_COPY: usize = 2;
+const GENERATING: usize = 3;
+const GENERATION_LOCK: usize = 4;
+
+/// Adds the time from its making to its end to [`SPENT`]`[.0]`.
+struct Spent(usize, Instant);
+
+impl Spent {
+    fn start(what: usize) -> Spent {
+        Spent(what, Instant::now())
+    }
+}
+
+impl Drop for Spent {
+    fn drop(&mut self) {
+        SPENT[self.0].fetch_add(self.1.elapsed().as_nanos() as u64, Relaxed);
+    }
+}
+
+/// Whether the presenter times its `Present` for the frame generation line:
+/// generation switched on (nothing is timed with it off).
+pub(crate) fn timing() -> bool {
+    API.get().is_some() && crate::live::FRAMEGEN.get()
 }
 
 /// Every call on a frame generation context, one at a time: the prepare pass
@@ -713,7 +881,11 @@ unsafe extern "C" fn generate(
     if params.is_null() || context.is_null() {
         return ffi::PARAMETER;
     }
+    // (Timed to the end, the wait for the lock apart.)
+    let spent = Spent::start(GENERATING);
+    let began = spent.1;
     serialized(|| {
+        SPENT[GENERATION_LOCK].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
         // SAFETY: FFX passes its description; the context is a live
         // Generator's handle slot (contexts are taken off the callback
         // before they go).
@@ -756,6 +928,7 @@ pub fn prepare(list: &crate::external::Recording<'_>, inputs: &PrepareInputs) ->
     if !crate::live::FRAMEGEN.get() {
         return false;
     }
+    let _spent = Spent::start(PREPARING);
     let mut guard = state();
     let Some(state) = guard.as_mut() else {
         return false;
@@ -774,7 +947,7 @@ pub fn prepare(list: &crate::external::Recording<'_>, inputs: &PrepareInputs) ->
     let key = Key {
         display: screen.size,
         format,
-        flags: create_flags(inputs.upscaler_flags, screen.format),
+        flags: create_flags(inputs.upscaler_flags, screen.format) | async_flag(),
         max_render: inputs.max_render,
     };
     if state.current.as_ref().is_none_or(|g| g.key != key) {
@@ -786,7 +959,11 @@ pub fn prepare(list: &crate::external::Recording<'_>, inputs: &PrepareInputs) ->
             state.retired.push((old, frame));
         }
         match create_generator(api, key) {
-            Ok(g) => state.current = Some(g),
+            Ok(g) => {
+                state.current = Some(g);
+                // (A new context's smoothed frame time starts again.)
+                SMOOTHED.lock().unwrap_or_else(|e| e.into_inner()).ema_ms = 0.0;
+            }
             Err(code) => {
                 tracing::warn!(
                     code,
@@ -805,6 +982,36 @@ pub fn prepare(list: &crate::external::Recording<'_>, inputs: &PrepareInputs) ->
     // under the state's lock. Which present a pass is for is known when its
     // list is submitted: [`submitted_prepare`].)
     let frame = PREPARE_ID.load(Relaxed) + 1;
+    // The camera of FSR 4's prepare pass: the title's pose of this frame
+    // (`camera`), and a camera cut found from it resets as the title's own
+    // reset does. (The dispatch's near and far planes, field of view and
+    // frame time are the title's and go as they are.)
+    let given = (PREPARE_V2.load(Relaxed) && camera::on()).then(|| {
+        camera::for_prepare(
+            inputs.render_size,
+            inputs.jitter,
+            inputs.fov,
+            inputs.frame_time_ms,
+        )
+    });
+    let cut = given.and_then(|g| g.cut);
+    let reset = inputs.reset || cut.is_some();
+    // The title gives no scale (0); its units are metres.
+    let meters = if given.is_some() && (inputs.meters.is_nan() || inputs.meters <= 0.0) {
+        1.0
+    } else {
+        inputs.meters
+    };
+    let pose = given.map_or(camera::Pose::FIXED, |g| g.pose);
+    let frame_time_ms = if ema_on() {
+        let mut smoothed = SMOOTHED.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let measured = smoothed.last.map(|before| now.duration_since(before).as_secs_f32() * 1000.0);
+        smoothed.last = Some(now);
+        ema_step(inputs.frame_time_ms, measured, reset, &mut smoothed.ema_ms)
+    } else {
+        inputs.frame_time_ms
+    };
     let v1 = ffi::Prepare {
         header: ffi::Header::new(ffi::PREPARE),
         frame,
@@ -813,17 +1020,17 @@ pub fn prepare(list: &crate::external::Recording<'_>, inputs: &PrepareInputs) ->
         render_size: inputs.render_size,
         jitter: inputs.jitter,
         motion_scale: inputs.motion_scale,
-        frame_time_ms: inputs.frame_time_ms,
-        reset: inputs.reset,
+        frame_time_ms,
+        reset,
         near: inputs.near,
         far: inputs.far,
         fov: inputs.fov,
-        meters: inputs.meters,
+        meters,
         depth: inputs.depth,
         motion: inputs.motion,
     };
     let code = if PREPARE_V2.load(Relaxed) {
-        prepare_v2(api, generator, v1)
+        prepare_v2(api, generator, v1, pose)
     } else {
         let mut v1 = v1;
         // SAFETY: a prepare description on a live context, recording on the
@@ -832,10 +1039,10 @@ pub fn prepare(list: &crate::external::Recording<'_>, inputs: &PrepareInputs) ->
         if code == ffi::UNKNOWN_DESCTYPE || code == ffi::NO_SUPPORT_NEW_DESCTYPE {
             tracing::warn!(
                 code,
-                "FidelityFX frame generation refused the prepare pass without camera vectors; sent from now on with fixed ones (the upscaler's dispatch has no camera position), which may cost quality"
+                "FidelityFX frame generation refused the prepare pass without camera vectors; sent from now on with them (the title's camera from its velocity pass, VICTORY_FRAMEGEN_CAMERA; fixed ones where there is none, which may cost quality)"
             );
             PREPARE_V2.store(true, Relaxed);
-            prepare_v2(api, generator, v1)
+            prepare_v2(api, generator, v1, camera::Pose::FIXED)
         } else {
             code
         }
@@ -848,11 +1055,14 @@ pub fn prepare(list: &crate::external::Recording<'_>, inputs: &PrepareInputs) ->
         );
         return false;
     }
-    if inputs.reset {
+    if reset {
         RESET.store(true, Relaxed);
     }
     PREPARE_ID.store(frame, Relaxed);
     list.prepared(frame);
+    if let Some(cut) = cut {
+        camera::say_cut(frame, cut, pose);
+    }
     if frame.is_multiple_of(60) {
         tracing::info!(
             frame,
@@ -860,6 +1070,7 @@ pub fn prepare(list: &crate::external::Recording<'_>, inputs: &PrepareInputs) ->
             jitter = ?inputs.jitter,
             motion_scale = ?inputs.motion_scale,
             frame_time_ms = inputs.frame_time_ms,
+            frame_time_given_ms = frame_time_ms,
             reset = inputs.reset,
             near = inputs.near,
             far = inputs.far,
@@ -868,6 +1079,11 @@ pub fn prepare(list: &crate::external::Recording<'_>, inputs: &PrepareInputs) ->
             v2 = PREPARE_V2.load(Relaxed),
             depth = ?inputs.depth.description,
             motion = ?inputs.motion.description,
+            camera = ?given.map(|g| g.source),
+            position = ?pose.position,
+            forward = ?pose.forward,
+            cut = ?cut,
+            meters_given = meters,
             "FidelityFX frame generation: what a prepare pass is given"
         );
     }
@@ -875,14 +1091,16 @@ pub fn prepare(list: &crate::external::Recording<'_>, inputs: &PrepareInputs) ->
     true
 }
 
-fn prepare_v2(api: &Api, generator: &mut Generator, mut v1: ffi::Prepare) -> u32 {
+/// The prepare pass with the camera `pose` (`camera::Pose::FIXED`: the
+/// fixed one of before, `VICTORY_FRAMEGEN_CAMERA=0`).
+fn prepare_v2(api: &Api, generator: &mut Generator, mut v1: ffi::Prepare, pose: camera::Pose) -> u32 {
     v1.header.kind = ffi::PREPARE_V2;
     let mut v2 = ffi::PrepareV2 {
         v1,
-        position: [0.0; 3],
-        up: [0.0, 1.0, 0.0],
-        right: [1.0, 0.0, 0.0],
-        forward: [0.0, 0.0, 1.0],
+        position: pose.position,
+        up: pose.up,
+        right: pose.right,
+        forward: pose.forward,
     };
     // SAFETY: as for the first form.
     serialized(|| unsafe { (api.dispatch)(generator.slot(), &mut v2.v1.header) })
@@ -969,15 +1187,115 @@ fn quiet(api: &Api, swap_chain: usize, generator: &mut Generator) {
 
 /// `VICTORY_FRAMEGEN_DEBUG=1`: FFX's own debug view over each generated frame
 /// (its motion vectors, what it holds for uncovered, the pictures it makes the
-/// frame of) and marks where its history began anew.
+/// frame of) and marks where its history began anew. `2`: the marks of
+/// history begun anew (camera cuts), tear lines and pacing lines (the debug
+/// view is gone from frame generation 4).
 fn debug_flags() -> u32 {
+    static FLAGS: OnceLock<u32> = OnceLock::new();
+    *FLAGS.get_or_init(|| debug_flags_of(std::env::var("VICTORY_FRAMEGEN_DEBUG").ok().as_deref()))
+}
+
+fn debug_flags_of(value: Option<&str>) -> u32 {
+    const TEAR_LINES: u32 = 1 << 0;
     const RESET_INDICATORS: u32 = 1 << 1;
     const DEBUG_VIEW: u32 = 1 << 2;
-    static ON: OnceLock<bool> = OnceLock::new();
-    if *ON.get_or_init(|| std::env::var_os("VICTORY_FRAMEGEN_DEBUG").is_some_and(|v| v == "1")) {
-        RESET_INDICATORS | DEBUG_VIEW
+    const PACING_LINES: u32 = 1 << 4;
+    match value {
+        Some("1") => RESET_INDICATORS | DEBUG_VIEW,
+        Some("2") => TEAR_LINES | RESET_INDICATORS | PACING_LINES,
+        _ => 0,
+    }
+}
+
+/// `VICTORY_FRAMEGEN_PACING`: the tuning of the swap chain's pacing of the
+/// presents (`FfxApiSwapchainFramePacingTuning`), the SDK's defaults unless
+/// set: `sdk` (those: safety margin 0.1 ms, variance factor 0.1, no hybrid
+/// spin, its time 2, no fence wait), `b` (AMD's "Tuning Set B", safety margin
+/// 0.01 ms and variance factor 0.3: for a rate stuck low after a heavy
+/// scene), and changes after either, comma separated:
+/// `safety_margin_ms=<ms>`, `variance=<0..1>`, `hybrid_spin=<0|1>`,
+/// `hybrid_spin_time=<n>`, `fence_wait=<0|1>` (`hybrid_spin` and
+/// `fence_wait` sleep or wait on the fence where the SDK spins: less CPU
+/// time, less precise). What is not understood is said and left out.
+fn pacing() -> ffi::PacingTuning {
+    static PACING: OnceLock<ffi::PacingTuning> = OnceLock::new();
+    *PACING.get_or_init(|| {
+        let (tuning, refused) = parse_pacing(std::env::var("VICTORY_FRAMEGEN_PACING").ok().as_deref().unwrap_or(""));
+        if !refused.is_empty() {
+            tracing::warn!(?refused, "FidelityFX frame generation: parts of VICTORY_FRAMEGEN_PACING not understood, left out");
+        }
+        tuning
+    })
+}
+
+fn parse_pacing(value: &str) -> (ffi::PacingTuning, Vec<String>) {
+    let mut tuning = ffi::PacingTuning::SDK;
+    let mut refused = Vec::new();
+    for part in value.split([',', ';', ' ']).map(str::trim).filter(|p| !p.is_empty()) {
+        let (key, v) = part.split_once('=').map_or((part, ""), |(k, v)| (k.trim(), v.trim()));
+        let number = || v.parse::<f32>().ok().filter(|n| n.is_finite() && *n >= 0.0);
+        let flag = || match v {
+            "" | "1" | "on" | "true" => Some(true),
+            "0" | "off" | "false" => Some(false),
+            _ => None,
+        };
+        let understood = match key.to_ascii_lowercase().as_str() {
+            "sdk" | "default" if v.is_empty() => {
+                tuning = ffi::PacingTuning::SDK;
+                true
+            }
+            "b" if v.is_empty() => {
+                tuning.safety_margin_ms = 0.01;
+                tuning.variance_factor = 0.3;
+                true
+            }
+            "safety_margin_ms" | "margin" => number().map(|n| tuning.safety_margin_ms = n).is_some(),
+            "variance" | "variance_factor" => number()
+                .filter(|n| *n <= 1.0)
+                .map(|n| tuning.variance_factor = n)
+                .is_some(),
+            "hybrid_spin" => flag().map(|f| tuning.allow_hybrid_spin = f).is_some(),
+            "hybrid_spin_time" => v.parse::<u32>().ok().map(|n| tuning.hybrid_spin_time = n).is_some(),
+            "fence_wait" => flag().map(|f| tuning.allow_wait_for_single_object_on_fence = f).is_some(),
+            _ => false,
+        };
+        if !understood {
+            refused.push(part.to_owned());
+        }
+    }
+    (tuning, refused)
+}
+
+/// Gives the swap chain context `swap` the pacing's tuning, if it is not
+/// the SDK's own; says once what it is.
+fn tune_pacing(api: &Api, swap: *mut *mut c_void) {
+    let mut tuning = pacing();
+    let code = if tuning == ffi::PacingTuning::SDK {
+        None
     } else {
-        0
+        let mut set = ffi::KeyValue {
+            header: ffi::Header::new(ffi::SWAPCHAIN_KEY_VALUE),
+            key: ffi::KEY_FRAME_PACING_TUNING,
+            value: 0,
+            data: (&raw mut tuning).cast(),
+        };
+        // SAFETY: a configuration of the live swap chain context; the tuning
+        // is read (copied) during the call.
+        Some(unsafe { (api.configure)(swap, &mut set.header) })
+    };
+    if code.is_some_and(|c| c != ffi::OK) {
+        tracing::warn!(?code, ?tuning, "FidelityFX frame generation: the swap chain refused the pacing's tuning (VICTORY_FRAMEGEN_PACING); its own defaults pace");
+    } else if asked() || code.is_some() {
+        once!(
+            info,
+            safety_margin_ms = tuning.safety_margin_ms,
+            variance_factor = tuning.variance_factor,
+            hybrid_spin = tuning.allow_hybrid_spin,
+            hybrid_spin_time = tuning.hybrid_spin_time,
+            fence_wait = tuning.allow_wait_for_single_object_on_fence,
+            sdk_defaults = code.is_none(),
+            "FidelityFX frame generation: the swap chain's pacing (VICTORY_FRAMEGEN_PACING)"
+        );
     }
 }
 
@@ -996,7 +1314,7 @@ fn configuration(
         generate: Some(generate),
         generate_context: context,
         enabled,
-        allow_async: false,
+        allow_async: async_on(),
         hudless: Resource::EMPTY,
         flags: debug_flags(),
         only_generated: false,
@@ -1037,11 +1355,33 @@ pub(crate) struct Swap {
     generated: u32,
     statistics: Option<u32>,
     rate: Option<crate::overlay::ui::Generation>,
-    /// Generated frames given a HUD-less picture since the last rate.
+    /// Generated frames given a HUD-less picture since the last rate, and of
+    /// them those whose picture was the base display plane.
     with_hudless: u32,
+    with_base_plane: u32,
+    /// Where this present's HUD-less picture came from ([`Self::hudless`]).
+    hudless_from: HudlessFrom,
     /// The HUD-less picture as FFX takes it: the swap chain's buffers' size
-    /// and format, the title's picture where the presenter puts it.
-    hudless_full: Option<(ID3D12Resource, (u32, u32), DXGI_FORMAT)>,
+    /// and format, the title's picture where the presenter puts it. One, or
+    /// two used in turn on async compute ([`async_on`]: FFX reads one while
+    /// the next frame fills the other).
+    hudless_full: [Option<(ID3D12Resource, (u32, u32), DXGI_FORMAT)>; 2],
+    hudless_turn: usize,
+    /// Since the frame generation line was last said: presents timed (with
+    /// generation on), their time in `Present`, those of more than
+    /// [`SLOW_PRESENT`] and the longest.
+    timed: u32,
+    presenting: Duration,
+    slow_presents: u32,
+    slowest: Duration,
+}
+
+/// A present that took longer than this held the presenting thread.
+const SLOW_PRESENT: Duration = Duration::from_millis(2);
+
+/// Milliseconds a frame of `total` nanoseconds over `frames`.
+fn per_frame_ms(total: u64, frames: u32) -> f64 {
+    total as f64 / 1e6 / f64::from(frames.max(1))
 }
 
 impl Swap {
@@ -1089,7 +1429,7 @@ impl Swap {
             tracing::info!(code, "FidelityFX: the frame generation swap chain refused its version description; asked again without");
             attempt(&mut desc, false)
         });
-        let (handle, swap_chain) = match made {
+        let (mut handle, swap_chain) = match made {
             Ok(made) => made,
             Err(code) => {
                 tracing::warn!(
@@ -1110,6 +1450,7 @@ impl Swap {
                 return None;
             }
         };
+        tune_pacing(api, &mut *handle);
         *state() = Some(State {
             swap: Some(handle),
             display: Some(Display {
@@ -1137,7 +1478,14 @@ impl Swap {
                 statistics: None,
                 rate: None,
                 with_hudless: 0,
-                hudless_full: None,
+                with_base_plane: 0,
+                hudless_from: HudlessFrom::None,
+                hudless_full: [None, None],
+                hudless_turn: 0,
+                timed: 0,
+                presenting: Duration::ZERO,
+                slow_presents: 0,
+                slowest: Duration::ZERO,
             },
             swap_chain,
         ))
@@ -1323,6 +1671,7 @@ impl Swap {
         settle: impl FnOnce(),
     ) -> bool {
         let Some(api) = API.get() else { return false };
+        let _spent = crate::live::FRAMEGEN.get().then(|| Spent::start(CONFIGURING));
         let due = |state: &State| state.retired.iter().any(|(_, at)| frame >= at + 8);
         if state().as_ref().is_some_and(due) {
             // (Not under the lock: the title's threads take it to prepare.)
@@ -1384,6 +1733,7 @@ impl Swap {
         if on {
             c.hudless = hudless;
             self.with_hudless += u32::from(!hudless.resource.is_null());
+            self.with_base_plane += u32::from(!hudless.resource.is_null() && self.hudless_from == HudlessFrom::BasePlane);
         }
         // SAFETY: a configuration of a live context; the callback's context
         // is its handle slot, which lives as long as it.
@@ -1401,9 +1751,25 @@ impl Swap {
 
     /// After the present: counts it (and, generating, the frame before it)
     /// and every second reads how many the swap chain presented.
-    pub(crate) fn after_present(&mut self, swap_chain: &IDXGISwapChain3, generated: bool) {
+    /// `presented_in`: how long its `Present` took (timed with generation
+    /// on, [`timing`]).
+    pub(crate) fn after_present(
+        &mut self,
+        swap_chain: &IDXGISwapChain3,
+        generated: bool,
+        presented_in: Option<Duration>,
+    ) {
         self.real += 1;
         self.generated += u32::from(generated);
+        // (The shown census, VICTORY_SHOWN_INTERVALS=1, counts the frames
+        // asked for beside the pictures the screen got.)
+        crate::shown::generated_asked(generated);
+        if let Some(took) = presented_in {
+            self.timed += 1;
+            self.presenting += took;
+            self.slow_presents += u32::from(took > SLOW_PRESENT);
+            self.slowest = self.slowest.max(took);
+        }
         let seconds = self.since.elapsed().as_secs_f64();
         if seconds < 1.0 {
             return;
@@ -1422,12 +1788,40 @@ impl Swap {
         let hudless = f64::from(self.with_hudless) / f64::from(self.generated.max(1));
         static LINES: AtomicU64 = AtomicU64::new(0);
         if self.generated > 0 && LINES.fetch_add(1, Relaxed).is_multiple_of(10) {
+            // (The time of the calls is per real frame since the line was
+            // last said: the prepare passes on the title's threads, the rest
+            // on the presenting thread, the generation inside `Present`.)
+            let spent: [u64; 5] = std::array::from_fn(|i| SPENT[i].swap(0, Relaxed));
+            let frames = self.timed;
+            let ms = |i: usize| per_frame_ms(spent[i], frames);
+            // (Counted only with the title's camera on.)
+            let [title, held, fixed, cuts, refused, fov_off] = camera::take_counts();
+            let pose_part = if PREPARE_V2.load(Relaxed) && camera::on() {
+                format!(
+                    "; camera: {title} from the title, {held} held, {fixed} fixed, {cuts} cuts, {refused} velocity passes refused, {fov_off} with another field of view"
+                )
+            } else {
+                "; camera: fixed (VICTORY_FRAMEGEN_CAMERA=0 or no camera vectors)".to_owned()
+            };
             tracing::info!(
-                "FidelityFX frame generation: {} of {} frames generated, {} of them with the HUD-less picture",
+                "FidelityFX frame generation: {} of {} frames generated, {} of them with the HUD-less picture ({} from the base display plane, VICTORY_FSR_FG_HUDLESS); async compute {}; per real frame over the last {} (ms): prepare {:.3}, configure {:.3}, HUD-less copy {:.3}, present {:.3} (generation {:.3}, of it waiting for its lock {:.3}), {} presents over 2 ms (longest {:.1} ms){}",
                 self.generated,
                 self.real,
-                self.with_hudless
+                self.with_hudless,
+                self.with_base_plane,
+                if async_on() { "on" } else { "off" },
+                frames,
+                ms(PREPARING),
+                ms(CONFIGURING),
+                ms(HUDLESS_COPY),
+                self.presenting.as_secs_f64() * 1e3 / f64::from(frames.max(1)),
+                ms(GENERATING),
+                ms(GENERATION_LOCK),
+                self.slow_presents,
+                self.slowest.as_secs_f64() * 1e3,
+                pose_part
             );
+            (self.timed, self.presenting, self.slow_presents, self.slowest) = (0, Duration::ZERO, 0, Duration::ZERO);
         }
         self.rate = (self.generated > 0 || crate::live::FRAMEGEN.get()).then(|| {
             crate::overlay::ui::Generation {
@@ -1439,15 +1833,19 @@ impl Swap {
             }
         });
         (self.since, self.real, self.generated, self.statistics) = (Instant::now(), 0, 0, count);
-        self.with_hudless = 0;
+        (self.with_hudless, self.with_base_plane) = (0, 0);
     }
 
     /// This present's HUD-less picture: the copy taken on the title's list
     /// before its UI composite ([`capture_hudless`]), if one was taken since
     /// the last present and is of the picture's size, put where the picture
     /// goes in the buffer (`at`, borderless; black around it as on the
-    /// buffer). Recorded on the presenter's `list`, which runs after the
-    /// title's lists and before the present; none (empty) otherwise.
+    /// buffer); else, with `VICTORY_FSR_FG_HUDLESS=1` ([`base_plane_on`]),
+    /// the base display plane `base` (in its state, given when the presenter
+    /// composed the title's two planes: the interface is on the other plane,
+    /// so the base plane is the picture without it). Recorded on the
+    /// presenter's `list`, which runs after the title's lists and before the
+    /// present; none (empty) otherwise.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn hudless(
         &mut self,
@@ -1457,45 +1855,56 @@ impl Swap {
         at: Option<(u32, u32)>,
         buffer: (u32, u32),
         format: DXGI_FORMAT,
+        base: Option<(&ID3D12Resource, D3D12_RESOURCE_STATES)>,
     ) -> Resource {
-        if CAPTURES.swap(0, Relaxed) == 0 || !hudless_on() {
+        self.hudless_from = HudlessFrom::None;
+        let captured = CAPTURES.swap(0, Relaxed) > 0;
+        if !hudless_on() {
             return Resource::EMPTY;
         }
         let Some(ffx_format) = surface_format(format) else {
             return Resource::EMPTY;
         };
-        let title = HUDLESS.lock().unwrap_or_else(|e| e.into_inner()).clone();
         // (Without a place in the buffer the picture is the buffer.)
-        let Some((title, size, _)) =
-            title.filter(|(_, size, _)| *size == picture && (at.is_some() || picture == buffer))
-        else {
-            return Resource::EMPTY;
+        let title = captured
+            .then(|| HUDLESS.lock().unwrap_or_else(|e| e.into_inner()).clone())
+            .flatten()
+            .filter(|(_, size, _)| *size == picture && (at.is_some() || picture == buffer));
+        let (source, held, from) = match (title, base) {
+            (Some((title, ..)), _) => (title, D3D12_RESOURCE_STATE_COMMON, HudlessFrom::Capture),
+            (None, Some((plane, state))) if base_plane_on() && at.is_none() && base_plane_fits(plane, buffer, format) => {
+                (plane.clone(), state, HudlessFrom::BasePlane)
+            }
+            _ => return Resource::EMPTY,
         };
-        if self
-            .hudless_full
-            .as_ref()
-            .is_none_or(|(_, s, f)| (*s, *f) != (buffer, format))
-        {
-            self.hudless_full = texture(&host.device, buffer, format, Self::OVERLAY_STATE, true)
-                .map(|t| (t, buffer, format));
+        let _spent = Spent::start(HUDLESS_COPY);
+        // On async compute two copies in turn, read by compute only; else
+        // one, as before.
+        let asynchronous = async_on();
+        let read = if asynchronous { Self::HUDLESS_ASYNC_STATE } else { Self::OVERLAY_STATE };
+        if asynchronous {
+            self.hudless_turn ^= 1;
         }
-        let Some((full, ..)) = &self.hudless_full else {
+        let slot = &mut self.hudless_full[self.hudless_turn];
+        if slot.as_ref().is_none_or(|(_, s, f)| (*s, *f) != (buffer, format)) {
+            *slot = texture(&host.device, buffer, format, read, true).map(|t| (t, buffer, format));
+        }
+        let Some((full, ..)) = &*slot else {
             return Resource::EMPTY;
         };
-        list.keep(&title);
+        list.keep(&source);
         list.keep(full);
-        let read = Self::OVERLAY_STATE;
         let l = &list.list;
+        let to_source = held != D3D12_RESOURCE_STATE_COPY_SOURCE;
         // SAFETY: an open list; our two textures, the title's copy kept in
-        // the common state between uses and ours in `read`.
+        // the common state between uses (the base plane in `held`, its state
+        // after the composite) and ours in `read`.
         unsafe {
-            l.ResourceBarrier(&[crate::host::transition(
-                &title,
-                D3D12_RESOURCE_STATE_COMMON,
-                D3D12_RESOURCE_STATE_COPY_SOURCE,
-            )]);
-            match at {
-                Some((x, y)) => {
+            if to_source {
+                l.ResourceBarrier(&[crate::host::transition(&source, held, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            }
+            match (at, from) {
+                (Some((x, y)), _) => {
                     // Black around the picture, as the buffer has it.
                     l.ResourceBarrier(&[crate::host::transition(
                         full,
@@ -1520,7 +1929,7 @@ impl Swap {
                         },
                     };
                     let from = D3D12_TEXTURE_COPY_LOCATION {
-                        pResource: std::mem::transmute_copy(&title),
+                        pResource: std::mem::transmute_copy(&source),
                         Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
                         Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
                             SubresourceIndex: 0,
@@ -1528,31 +1937,64 @@ impl Swap {
                     };
                     l.CopyTextureRegion(&to, x, y, 0, &from, None);
                 }
-                None => {
+                (None, HudlessFrom::BasePlane) => {
+                    // (Its first level only: the plane may have more.)
                     l.ResourceBarrier(&[crate::host::transition(
                         full,
                         read,
                         D3D12_RESOURCE_STATE_COPY_DEST,
                     )]);
-                    l.CopyResource(full, &title);
+                    let to = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(full),
+                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                            SubresourceIndex: 0,
+                        },
+                    };
+                    let from = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(&source),
+                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                            SubresourceIndex: 0,
+                        },
+                    };
+                    l.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                }
+                (None, _) => {
+                    l.ResourceBarrier(&[crate::host::transition(
+                        full,
+                        read,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                    )]);
+                    l.CopyResource(full, &source);
                 }
             }
-            l.ResourceBarrier(&[
-                crate::host::transition(full, D3D12_RESOURCE_STATE_COPY_DEST, read),
-                crate::host::transition(
-                    &title,
-                    D3D12_RESOURCE_STATE_COPY_SOURCE,
-                    D3D12_RESOURCE_STATE_COMMON,
-                ),
-            ]);
+            l.ResourceBarrier(&[crate::host::transition(full, D3D12_RESOURCE_STATE_COPY_DEST, read)]);
+            if to_source {
+                l.ResourceBarrier(&[crate::host::transition(&source, D3D12_RESOURCE_STATE_COPY_SOURCE, held)]);
+            }
         }
-        once!(info, picture = ?size, buffer = ?buffer, "FidelityFX frame generation: the HUD-less picture (taken before the title's UI composite) goes with the generated frames; the title's UI is kept out of interpolation");
+        self.hudless_from = from;
+        match from {
+            HudlessFrom::BasePlane => {
+                once!(info, picture = ?picture, buffer = ?buffer, "FidelityFX frame generation: the HUD-less picture is the base display plane (the title's interface is on the overlay plane; VICTORY_FSR_FG_HUDLESS=1)");
+            }
+            _ => {
+                once!(info, picture = ?picture, buffer = ?buffer, "FidelityFX frame generation: the HUD-less picture (taken before the title's UI composite) goes with the generated frames; the title's UI is kept out of interpolation");
+            }
+        }
         Resource {
             resource: full.as_raw(),
             description: [ffi::TEXTURE_2D, ffx_format, buffer.0, buffer.1, 1, 1, 0, 0],
-            state: ffi::STATE_PIXEL_COMPUTE_READ,
+            state: if asynchronous { ffi::STATE_COMPUTE_READ } else { ffi::STATE_PIXEL_COMPUTE_READ },
         }
     }
+
+    /// The HUD-less picture's state between uses on async compute: compute
+    /// reads only. FFX moves it on a compute list there, where a state with
+    /// pixel-shader reads in it is an invalid call (upstream #87: the device
+    /// went at the first async present).
+    const HUDLESS_ASYNC_STATE: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 
     /// The rates for the overlay.
     pub(crate) fn rate(&self) -> Option<crate::overlay::ui::Generation> {
@@ -1589,6 +2031,66 @@ pub(crate) fn hudless_on() -> bool {
 
 fn hudless_switch(value: Option<&str>) -> bool {
     value.map(str::trim) != Some("0")
+}
+
+/// Where a present's HUD-less picture came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HudlessFrom {
+    None,
+    /// The copy before the title's UI composite ([`capture_hudless`]).
+    Capture,
+    /// The base display plane, the presenter composing two.
+    BasePlane,
+}
+
+/// The base display plane as the HUD-less picture where no copy before the
+/// UI composite was taken and the presenter composed the title's two planes
+/// (`VICTORY_FSR_FG_HUDLESS=1`; off by default; with the HUD-less picture on,
+/// [`hudless_on`]). With a 2560x1440 output the title runs Series S's legacy
+/// interface (`fsr_4k`'s `output_1440p`) and presents its interface on a
+/// plane of its own ("display output: compositing two planes (overlay
+/// active)"); it draws no UI composite into the picture, so no copy was ever
+/// taken there ("0 of them with the HUD-less picture" in every 1440p run).
+/// The base plane is then the picture without the interface (upstream #11
+/// and #35 found it so on Series S; gamingwithhomie 0739949 leaves two-plane
+/// presents out). Read once.
+fn base_plane_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_FSR_FG_HUDLESS").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("FidelityFX frame generation: with two display planes the base plane is the HUD-less picture (VICTORY_FSR_FG_HUDLESS=1)");
+        }
+        on
+    })
+}
+
+/// Whether the base plane can be copied into a HUD-less picture of `buffer`
+/// and `format`: a 2D texture of one sample, its first level the buffer's
+/// size, in a format the swap chain's copies alike.
+fn base_plane_fits(plane: &ID3D12Resource, buffer: (u32, u32), format: DXGI_FORMAT) -> bool {
+    // SAFETY: a plain query of a live texture.
+    let desc = unsafe { plane.GetDesc() };
+    let fits = plane_fits(&desc, buffer, format);
+    if !fits {
+        once!(
+            info,
+            size = ?(desc.Width, desc.Height),
+            format = desc.Format.0,
+            buffer = ?buffer,
+            buffer_format = format.0,
+            "FidelityFX frame generation: the base display plane is not of the swap chain's size or format family; no HUD-less picture from it"
+        );
+    }
+    fits
+}
+
+fn plane_fits(desc: &D3D12_RESOURCE_DESC, buffer: (u32, u32), format: DXGI_FORMAT) -> bool {
+    desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && desc.SampleDesc.Count == 1
+        && (desc.Width, desc.Height) == (u64::from(buffer.0), buffer.1)
+        && family(desc.Format.0).is_some()
+        && family(desc.Format.0) == family(format.0)
 }
 
 /// A program of the title's UI composite.
@@ -1957,6 +2459,61 @@ mod tests {
         assert!(!is_picture((3840, 2160), 41, picture, 41));
     }
 
+    /// Async compute only when asked, by our name or upstream's.
+    #[test]
+    fn async_compute_is_asked_by_either_name() {
+        assert!(!async_switch(None, None));
+        assert!(async_switch(Some("1"), None));
+        assert!(async_switch(None, Some(" 1")));
+        assert!(!async_switch(Some("0"), Some("yes")));
+        assert_eq!(ffi::ASYNC_WORKLOAD_SUPPORT & create_flags(0x2f, DXGI_FORMAT_R16G16B16A16_FLOAT), 0);
+    }
+
+    /// Upstream #101's test: the smoothed frame time starts at the sample,
+    /// moves a quarter of the way, bounded to 0.5 to 1.75 times.
+    #[test]
+    fn the_smoothed_frame_time_starts_at_the_sample_and_moves_by_quarters() {
+        let mut ema = 0.0;
+        assert_eq!(ema_step(16.7, Some(16.7), false, &mut ema), 16.7);
+        let up = ema_step(100.0, None, false, &mut ema);
+        assert!((up - (16.7 + 0.25 * (16.7 * 1.75 - 16.7))).abs() < 1e-3, "{up}");
+        let before = ema;
+        let down = ema_step(1.0, None, false, &mut ema);
+        assert!((down - (before + 0.25 * (before * 0.5 - before))).abs() < 1e-3, "{down}");
+        assert_eq!(ema_step(33.3, None, true, &mut ema), 33.3);
+        assert_eq!(ema_step(16.0, Some(9000.0), true, &mut ema), 16.0);
+        assert_eq!(ema_step(300.0, None, true, &mut ema), 200.0);
+        assert_eq!(ema_step(1.0, None, true, &mut ema), 4.0);
+        // The title's lumpy pairs (52 and 17 ms) settle near their mean.
+        let mut ema = 0.0;
+        for i in 0..200 {
+            ema_step(if i % 2 == 0 { 52.0 } else { 17.0 }, None, false, &mut ema);
+        }
+        assert!((25.0..45.0).contains(&ema), "{ema}");
+    }
+
+    /// The base plane is taken only at the buffer's size, one sample, in
+    /// the swap chain's format family (its typeless and sRGB kin too).
+    #[test]
+    fn the_base_plane_is_taken_only_where_it_fits() {
+        let desc = |w: u64, h: u32, format: i32, samples: u32| D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: w,
+            Height: h,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT(format),
+            SampleDesc: DXGI_SAMPLE_DESC { Count: samples, Quality: 0 },
+            ..Default::default()
+        };
+        let buffer = (2560, 1440);
+        assert!(plane_fits(&desc(2560, 1440, 28, 1), buffer, DXGI_FORMAT_R8G8B8A8_UNORM));
+        assert!(plane_fits(&desc(2560, 1440, 27, 1), buffer, DXGI_FORMAT_R8G8B8A8_UNORM));
+        assert!(!plane_fits(&desc(1920, 1080, 28, 1), buffer, DXGI_FORMAT_R8G8B8A8_UNORM));
+        assert!(!plane_fits(&desc(2560, 1440, 24, 1), buffer, DXGI_FORMAT_R8G8B8A8_UNORM));
+        assert!(!plane_fits(&desc(2560, 1440, 28, 4), buffer, DXGI_FORMAT_R8G8B8A8_UNORM));
+    }
+
     #[test]
     fn a_frame_is_generated_only_after_a_prepare() {
         assert!(generates(true, true, 41, 1, 41));
@@ -1967,6 +2524,40 @@ mod tests {
         assert!(!generates(true, true, 40, 0, 41)); // menus: no upscaling
         assert!(!generates(false, true, 41, 1, 41));
         assert!(!generates(true, false, 41, 1, 41));
+    }
+
+    #[test]
+    fn the_pacing_is_the_sdks_unless_asked() {
+        let sdk = ffi::PacingTuning::SDK;
+        assert_eq!(parse_pacing(""), (sdk, vec![]));
+        assert_eq!(parse_pacing("sdk"), (sdk, vec![]));
+        let (b, refused) = parse_pacing("b");
+        assert!(refused.is_empty());
+        assert_eq!((b.safety_margin_ms, b.variance_factor), (0.01, 0.3));
+        assert_eq!((b.allow_hybrid_spin, b.hybrid_spin_time, b.allow_wait_for_single_object_on_fence), (false, 2, false));
+        let (t, refused) = parse_pacing("b, fence_wait=1 hybrid_spin,hybrid_spin_time=3;variance=0.2,safety_margin_ms=0.5");
+        assert!(refused.is_empty(), "{refused:?}");
+        assert_eq!(
+            t,
+            ffi::PacingTuning {
+                safety_margin_ms: 0.5,
+                variance_factor: 0.2,
+                allow_hybrid_spin: true,
+                hybrid_spin_time: 3,
+                allow_wait_for_single_object_on_fence: true,
+            }
+        );
+        let (t, refused) = parse_pacing("variance=2,margin=-1,fast,fence_wait=maybe,hybrid_spin=0");
+        assert_eq!(t, sdk);
+        assert_eq!(refused, ["variance=2", "margin=-1", "fast", "fence_wait=maybe"]);
+    }
+
+    #[test]
+    fn debug_marks_are_asked_by_number() {
+        assert_eq!(debug_flags_of(None), 0);
+        assert_eq!(debug_flags_of(Some("0")), 0);
+        assert_eq!(debug_flags_of(Some("1")), (1 << 1) | (1 << 2));
+        assert_eq!(debug_flags_of(Some("2")), 1 | (1 << 1) | (1 << 4));
     }
 
     #[test]

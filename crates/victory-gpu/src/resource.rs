@@ -1220,7 +1220,24 @@ pub(crate) struct HostTexture {
     /// The texture's flags (asked once: the runtime takes 100 ns to say, and
     /// every texture of every draw is asked about).
     flags: u32,
+    /// Relaxed format casting (`VICTORY_ALIAS_CAST`, [`cast_list`]): how it
+    /// was made: 0 not with a castable list (not a texture that would have
+    /// one, or the switch off), [`CAST_MADE`] with it, [`CAST_REFUSED`] the
+    /// driver refused the list, [`CAST_WITHOUT`] made without it (an initial
+    /// state with no layout of its own). Set once, before it is shared.
+    pub(crate) cast: u8,
 }
+
+/// [`HostTexture::cast`]: made with the castable list.
+#[cfg(windows)]
+pub(crate) const CAST_MADE: u8 = 1;
+/// [`HostTexture::cast`]: the driver refused the castable list.
+#[cfg(windows)]
+pub(crate) const CAST_REFUSED: u8 = 2;
+/// [`HostTexture::cast`]: made without the list although it would have had
+/// one.
+#[cfg(windows)]
+pub(crate) const CAST_WITHOUT: u8 = 3;
 
 /// What a host copy was filled with last: the first level of it and the
 /// hash of the title memory it was read from.
@@ -1275,6 +1292,11 @@ struct Hosted {
     /// on the card (`crate::texture` `card_offer`); not held: it goes as
     /// any copy replaced does.
     replaced: std::sync::Mutex<Option<std::sync::Weak<HostTexture>>>,
+    /// Relaxed format casting (`VICTORY_ALIAS_CAST`): why this view placed
+    /// in a texture the host writes is no longer given that texture as its
+    /// host copy (`crate::texture::Uncast`; 0: it may be). Its views are
+    /// copied as before from then on.
+    uncast: std::sync::atomic::AtomicU8,
 }
 
 /// Whether a texture the title places in memory is read, kept and uploaded
@@ -1981,6 +2003,149 @@ pub(crate) fn alias_of(this: This) -> Option<This> {
     same.then_some(other)
 }
 
+/// Relaxed format casting (`VICTORY_ALIAS_CAST`): the host copy that view
+/// `this` (resource `r`, not made yet) takes as its own, if it is a view the
+/// title placed in the memory of a texture the host writes ([`alias_of`]),
+/// in a format that texture's host copy was made castable to, and was not
+/// taken off the cast ([`uncast`]). That texture's copy is made now if it is
+/// not yet (the alias copy made it at the view's first read before).
+#[cfg(windows)]
+fn cast_copy(this: This, r: &Resource) -> Option<std::sync::Arc<HostTexture>> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !r.host.placed.load(Relaxed)
+        || !fills(&r.desc)
+        || r.host.uncast.load(Relaxed) != 0
+        || !crate::texture::cast_read_format(pc_format(r.desc.format))
+        // (Only while it has none: asked on every use.)
+        || r.host.made.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    {
+        return None;
+    }
+    let source = alias_of(this)?;
+    let copy = host_copy(source)?;
+    // SAFETY: a live texture.
+    let written = unsafe { copy.texture.GetDesc() }.Format.0 as u32;
+    let pair = crate::texture::cast_pair(written, pc_format(r.desc.format));
+    let fits = copy.tiled.is_none() && copy.base == 0 && !copy.filled;
+    (fits && crate::texture::cast_choice(pair, copy.cast, 0) == Ok(())).then_some(copy)
+}
+
+/// Whether `host`, the host copy of title texture `r`, is the host copy of
+/// another texture `r` is a view of ([`cast_copy`]): `r` takes its contents
+/// from title memory, its copy does not.
+#[cfg(windows)]
+fn is_cast(r: &Resource, host: &HostTexture) -> bool {
+    fills(&r.desc) && !host.filled
+}
+
+/// What view `placed` has of `source`, the texture the host writes in whose
+/// memory it lies ([`alias_of`]), with relaxed format casting.
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CastNow {
+    /// Its host copy is `source`'s.
+    Shared,
+    /// Its host copy is another texture's, one that `source` replaced at that
+    /// memory (or one that went).
+    Stale,
+    /// It has a host copy of its own (or none can be made).
+    Own,
+}
+
+/// [`CastNow`] of `placed` and `source`; `placed`'s host copy is made if it
+/// is not yet (shared with `source`'s where [`cast_copy`] says so).
+#[cfg(windows)]
+pub(crate) fn cast_now(placed: This, source: This) -> CastNow {
+    let Some(mine) = host_copy(placed) else {
+        return CastNow::Own;
+    };
+    if !is_cast(resource(placed), &mine) {
+        return CastNow::Own;
+    }
+    match made_copy(source) {
+        Some(theirs) if std::sync::Arc::ptr_eq(&mine, &theirs) => CastNow::Shared,
+        _ => CastNow::Stale,
+    }
+}
+
+/// Whether title texture `this` has a host copy now that is another
+/// texture's, shared by relaxed format casting ([`cast_copy`]). Not a use.
+#[cfg(windows)]
+pub(crate) fn cast_shared(this: This) -> bool {
+    !this.is_null() && hosted_with(this, false, |(host, _)| is_cast(resource(this), host)).unwrap_or(false)
+}
+
+/// Why the copy behind view `placed` of `source` is made although relaxed
+/// format casting is on (`crate::texture::Uncast` as a number; 0: not a
+/// view that would be cast, or no reason known). Not a use.
+#[cfg(windows)]
+pub(crate) fn cast_why(placed: This, source: This) -> u8 {
+    use std::sync::atomic::Ordering::Relaxed;
+    if placed.is_null() || source.is_null() {
+        return 0;
+    }
+    let r = resource(placed);
+    let uncast = r.host.uncast.load(Relaxed);
+    let Some((made, written)) = hosted_with(source, false, |(host, _)| {
+        // SAFETY: a live texture.
+        (host.cast, unsafe { host.texture.GetDesc() }.Format.0 as u32)
+    }) else {
+        return 0;
+    };
+    let pair = crate::texture::cast_pair(written, pc_format(r.desc.format));
+    match crate::texture::cast_choice(pair, made, uncast) {
+        Err(Some(why)) => why as u8,
+        _ => 0,
+    }
+}
+
+/// Takes view `this` off the cast ([`cast_copy`]) for `why`
+/// (`crate::texture::Uncast`): its host copy, the other texture's, is let go
+/// (held a while for lists about to name it, as a copy replaced by one with
+/// more levels is), its slots are made again at the next texture pass, and
+/// its next use makes it a copy of its own, filled by the alias copy as
+/// before. `sticky`: for good (else the next use may share again, with the
+/// texture that lies there now). True if it had such a copy.
+#[cfg(windows)]
+pub(crate) fn uncast(this: This, why: u8, sticky: bool) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    if this.is_null() {
+        return false;
+    }
+    let r = resource(this);
+    if sticky {
+        let _ = r.host.uncast.compare_exchange(0, why.max(1), Relaxed, Relaxed);
+    }
+    let old = {
+        let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+        if !made.as_ref().is_some_and(|(host, _)| is_cast(r, host)) {
+            return false;
+        }
+        // Under the lock, as in `want_level`.
+        crate::texture::unstage(this);
+        made.take()
+    };
+    if let Some(old) = old {
+        REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
+    }
+    let at = r.data() as u64;
+    crate::descriptor::host::remapped(at as usize, footprint(&r.desc).map_or(1, |f| f.size) as usize);
+    crate::descriptor::host::levels_changed(at);
+    true
+}
+
+/// The format a shader view of title texture `this` is made in on `copy`,
+/// its host copy, if that is another texture's shared by relaxed format
+/// casting ([`cast_copy`]): `this`'s own (`None`: not such a copy).
+#[cfg(windows)]
+pub(crate) fn cast_view(this: This, copy: &HostTexture) -> Option<u32> {
+    if this.is_null() || copy.cast != CAST_MADE {
+        return None;
+    }
+    let r = resource(this);
+    is_cast(r, copy).then(|| pc_format(r.desc.format))
+}
+
 /// Whether host copies are made on first use. On by default;
 /// `VICTORY_LAZY_TEXTURES=0` makes each when the title creates its texture,
 /// as before.
@@ -2049,7 +2214,20 @@ fn hosted_with<T>(this: This, make: bool, f: impl FnOnce(&Made) -> T) -> Option<
     if r.desc.dimension == BUFFER {
         return None;
     }
+    // Relaxed format casting (`VICTORY_ALIAS_CAST`): a view the title placed
+    // in the memory of a texture the host writes, in a format that texture
+    // was made castable to, has that texture's host copy as its own: no
+    // texture of its own, no copy. Looked for before this texture's lock is
+    // taken (the other texture's is taken to find it).
+    let shared = if make && crate::texture::cast_on() { cast_copy(this, r) } else { None };
     let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+    if made.is_none()
+        && !r.host.refused.load(Relaxed)
+        && let Some(shared) = shared
+    {
+        *made = Some((shared, None));
+        crate::descriptor::texture_made(this as usize);
+    }
     if made.is_none() {
         if !make || r.host.refused.load(Relaxed) {
             return None;
@@ -2118,10 +2296,12 @@ fn hosted_with<T>(this: This, make: bool, f: impl FnOnce(&Made) -> T) -> Option<
             }
             note_pressed(&r.desc, if first == u32::MAX { 0 } else { first }, base);
         }
+        MADE_CAST.set(0);
         let texture = match texture {
             Some(texture) => Some(texture),
             None => host_texture(&r.desc.from_level(base), r.host.state, clear),
         };
+        let cast = MADE_CAST.replace(0);
         let Some(texture) = texture else {
             r.host.refused.store(true, Relaxed);
             return None;
@@ -2144,6 +2324,11 @@ fn hosted_with<T>(this: This, make: bool, f: impl FnOnce(&Made) -> T) -> Option<
             None => HostTexture::new(texture, state),
         };
         host.base = base;
+        host.cast = cast;
+        if cast == CAST_MADE {
+            CAST_TEXTURES[0].fetch_add(1, Relaxed);
+            CAST_TEXTURES[1].fetch_add(host.bytes, Relaxed);
+        }
         *host.prefill.get_mut().unwrap_or_else(|e| e.into_inner()) = prefill;
         let grown = r.host.grown.swap(false, Relaxed);
         host.grown.store(grown, Relaxed);
@@ -3118,11 +3303,23 @@ fn title_census() {
 #[cfg(windows)]
 pub(crate) fn let_go_idle() {
     use std::sync::atomic::Ordering::Relaxed;
-    const IDLE_FRAMES: u64 = 4;
+    const IDLE_FRAMES: u64 = LET_GO_IDLE_FRAMES;
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_none_or(|v| v != "0")) {
         return;
     }
+    // (This call's time, for the line of `VICTORY_SWEEP_SLICES`: the whole
+    // sweep when not in slices, its start when in them.)
+    slices_line();
+    let slices = sweep_slices();
+    if slices != SweepSlices::Off {
+        // What the last period's slices left is done now, in one go.
+        let left = std::time::Instant::now();
+        if finish_period() {
+            note_piece(2, left);
+        }
+    }
+    let piece = std::time::Instant::now();
     // Copies replaced by ones with more levels, as any let go.
     {
         let mut replaced = REPLACED.lock().unwrap_or_else(|e| e.into_inner());
@@ -3143,6 +3340,8 @@ pub(crate) fn let_go_idle() {
     // `crate::vram::plan`; over it in `crate::vram::drain_order`.)
     // (`VICTORY_POOL_EVACUATE=1`: under the line, sparse blocks emptied of
     // what nothing holds, `crate::vram::evacuation`.)
+    // (Textures held back for want of room asked for it: not in slices.)
+    let mut urgent = false;
     let (idle_ms, most, drain, empties_only) = match memory {
         Some([budget, used, ..]) if keep && crate::vram::on() => {
             let pool = crate::pool::usage();
@@ -3162,6 +3361,7 @@ pub(crate) fn let_go_idle() {
             // of room asked for, `crate::vram::urgent`.)
             let wanted = crate::vram::take_wanted();
             if wanted > 0 {
+                urgent = true;
                 crate::vram::URGENT[0].fetch_add(1, Relaxed);
                 crate::vram::URGENT[1].fetch_add(wanted, Relaxed);
                 plan = crate::vram::urgent(plan, wanted);
@@ -3187,9 +3387,9 @@ pub(crate) fn let_go_idle() {
     } else {
         (idle_ms, most)
     };
-    // For the trail (`crate::host::trail`): how many went, their bytes,
-    // and the first one; `given`: what they gave back as the limit counts.
-    let (mut went, mut bytes, mut given, mut first) = (0u64, 0u64, 0u64, None);
+    // (For the trail, `crate::host::trail`: how many went, their bytes, and
+    // the first one; `given`: what they gave back as the limit counts. In
+    // [`LetGo`].)
     // (A walk that is not in parts holds the table for all of it; what is
     // chosen and sorted between the two walks holds nothing.)
     let parts = table_parts();
@@ -3201,6 +3401,17 @@ pub(crate) fn let_go_idle() {
     if title && !empties_only {
         shrink_held(most);
     }
+    let plan = SweepPlan { idle_ms, most, drain, empties_only, title, parts };
+    // In slices (`VICTORY_SWEEP_SLICES`): the walks and looks below are
+    // spread over the frames until the next sweep ([`sweep_slice`]).
+    if slices != SweepSlices::Off && !urgent {
+        start_period(plan, slices == SweepSlices::Audit);
+        note_piece(0, piece);
+        return;
+    }
+    if slices != SweepSlices::Off {
+        PERIODS[3].fetch_add(1, Relaxed);
+    }
     let mut by_age: Vec<(usize, Option<u64>)> = Vec::new();
     let mut as_backed: std::collections::HashMap<usize, crate::vram::Backing> = std::collections::HashMap::new();
     if most != u64::MAX && most > 0 {
@@ -3209,140 +3420,28 @@ pub(crate) fn let_go_idle() {
         let mut ask_of: Vec<(usize, usize)> = Vec::new();
         let now = crate::host::moment() & 0xffff_ffff;
         in_parts(&TEXTURES, &TEXTURES_WANTED, parts, 0, usize::MAX, |at| {
-            // SAFETY: as below.
-            let r = unsafe { &*(at as *const Resource) };
-            let used = r.host.used.load(Relaxed);
-            if used != 0 && fills(&r.desc) && crate::host::long_ago(used, idle_ms, IDLE_FRAMES) {
-                let (block, bytes, backing) = if drain {
-                    match r.host.made.try_lock().ok().as_deref().and_then(Option::as_ref) {
-                        // (Evacuating, one a slot or a list holds is no
-                        // candidate: its block would not empty.)
-                        Some((host, _))
-                            if empties_only
-                                && (std::sync::Arc::strong_count(host) > 1
-                                    || crate::host::references(&host.texture) > 1
-                                    || crate::texture::host_wrote(at)) =>
-                        {
-                            return true;
-                        }
-                        // (One a slot or a list holds is not let go: not
-                        // asked about. It stays a candidate, as before.)
-                        Some((host, _)) => {
-                            let ask = title
-                                && !empties_only
-                                && std::sync::Arc::strong_count(host) == 1
-                                && crate::host::references(&host.texture) == 1;
-                            if ask {
-                                ask_of.push((idle.len(), at));
-                            }
-                            (crate::pool::block_of(&host.texture), host.bytes, crate::vram::Backing::Held)
-                        }
-                        None => return true,
-                    }
-                } else {
-                    (None, 0, crate::vram::Backing::Held)
-                };
-                let unused = now.saturating_sub(used & 0xffff_ffff);
-                idle.push(crate::vram::Candidate { at, block, bytes, idle: unused, backing });
-            }
+            gather_idle(at, &plan, now, &mut idle, &mut ask_of);
             true
         });
-        // What the title has of each is asked for at most so long (the sweep
-        // runs on the submitting thread); those past it count as held.
-        const ASK_US: u128 = 3_000;
-        let asking = std::time::Instant::now();
-        let mut backed: Vec<(usize, crate::vram::Backing)> = Vec::new();
-        in_parts_of(&TEXTURES, &TEXTURES_WANTED, parts, &ask_of, |&(_, at)| at, |&(i, at)| {
-            // SAFETY: as below.
-            let r = unsafe { &*(at as *const Resource) };
-            if let Some((host, _)) = r.host.made.try_lock().ok().as_deref().and_then(Option::as_ref) {
-                backed.push((i, title_backing(r, host)));
-            }
-            backed.len() % 16 != 15 || asking.elapsed().as_micros() < ASK_US
-        });
-        for (i, backing) in backed {
-            idle[i].backing = backing;
-        }
-        if drain {
-            let live = crate::pool::live_by_block();
-            as_backed = idle.iter().filter(|_| title).map(|c| (c.at, c.backing)).collect();
-            by_age = crate::vram::drain_order(&idle, &live, crate::pool::block_bytes(), empties_only, title)
-                .into_iter()
-                .map(|(at, gives)| (at, Some(gives)))
-                .collect();
-        } else {
-            idle.sort_unstable_by_key(|c| (std::cmp::Reverse(c.idle), c.at));
-            by_age = idle.into_iter().map(|c| (c.at, None)).collect();
-        }
+        (by_age, as_backed) = order_idle(&plan, idle, &ask_of);
     }
     // Without one, while textures are kept for minutes, a part of them at
     // each look, the next one at the next: a play has over 100,000
     // (`VICTORY_TEXTURE_SWEEP=whole`: all each time, as before).
-    const PART: usize = 8192;
-    static FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    static WHOLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let whole = *WHOLE.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_some_and(|v| v == "whole"));
-    let part = if most != u64::MAX {
-        0
-    } else if whole || idle_ms < 60_000 {
-        usize::MAX
-    } else {
-        PART
-    };
-    let from = if part == PART { FROM.load(Relaxed) } else { 0 };
+    let part = walk_part(most, idle_ms);
+    let from = if part == LET_GO_PART { LET_GO_FROM.load(Relaxed) } else { 0 };
     let mut looked = 0;
     let began = std::time::Instant::now();
+    let mut tally = LetGo::default();
     let mut look = |at: usize, gives: Option<u64>| {
-        if given >= most {
+        if tally.given >= most {
             return false;
         }
         looked += 1;
-        if part == PART {
-            FROM.store(if looked == PART { at + 1 } else { 0 }, Relaxed);
+        if part == LET_GO_PART {
+            LET_GO_FROM.store(if looked == LET_GO_PART { at + 1 } else { 0 }, Relaxed);
         }
-        // SAFETY: a texture leaves the table before it is freed, under the
-        // lock held here (`Drop for Resource`).
-        let r = unsafe { &*(at as *const Resource) };
-        // (Without its lock first: most were used lately or have none.)
-        let used = r.host.used.load(Relaxed);
-        if used == 0 || !fills(&r.desc) || !crate::host::long_ago(used, idle_ms, IDLE_FRAMES) || crate::texture::host_wrote(at) {
-            return true;
-        }
-        let gone = {
-            let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
-            let idle = made.as_ref().is_some_and(|(host, _)| {
-                crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES)
-                    && std::sync::Arc::strong_count(host) == 1
-                    && crate::host::references(&host.texture) == 1
-            });
-            if idle {
-                // Under the lock: the next use must not find the staging
-                // state of the texture let go (it says "uploaded").
-                crate::texture::unstage(at as This);
-                r.host.wanted.store(u32::MAX, Relaxed);
-                made.take()
-            } else {
-                None
-            }
-        };
-        if let Some((host, _)) = gone {
-            r.host.gone.store(true, Relaxed);
-            #[cfg(feature = "diagnostics")]
-            crate::late::let_go(at, host.base);
-            KINDS[2].fetch_add(1, Relaxed);
-            KINDS[3].fetch_add(host.bytes, Relaxed);
-            if let Some(&backing) = as_backed.get(&at) {
-                crate::vram::LET_GO_AS[backing as usize][0].fetch_add(1, Relaxed);
-                crate::vram::LET_GO_AS[backing as usize][1].fetch_add(host.bytes, Relaxed);
-            }
-            went += 1;
-            bytes += host.bytes;
-            given += gives.unwrap_or(host.bytes);
-            if first.is_none() {
-                first = Some(at);
-            }
-            crate::host::retire(host);
-        }
+        look_to_let_go(at, gives, idle_ms, &as_backed, &mut tally);
         true
     };
     if part > 0 {
@@ -3352,6 +3451,212 @@ pub(crate) fn let_go_idle() {
     SWEPT_US[0].fetch_add(1, Relaxed);
     SWEPT_US[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     SWEPT_US[2].fetch_max(began.elapsed().as_micros() as u64, Relaxed);
+    told_let_go(tally.went, tally.bytes, tally.first, drain, empties_only);
+    note_piece(0, piece);
+}
+
+/// How long a host copy must have gone unused, in frames, to be let go
+/// ([`let_go_idle`]).
+#[cfg(windows)]
+const LET_GO_IDLE_FRAMES: u64 = 4;
+
+/// The members of the table a sweep without a limit looks at while textures
+/// are kept for minutes ([`walk_part`]), and where the next one starts.
+#[cfg(windows)]
+const LET_GO_PART: usize = 8192;
+#[cfg(windows)]
+static LET_GO_FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// How many members of the table a sweep walks to let go of what is idle:
+/// none with a limit (`most`: it looks at the candidates it chose), all of
+/// them while textures are kept for less than a minute, else a part.
+#[cfg(windows)]
+fn walk_part(most: u64, idle_ms: u64) -> usize {
+    static WHOLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let whole = *WHOLE.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_some_and(|v| v == "whole"));
+    if most != u64::MAX {
+        0
+    } else if whole || idle_ms < 60_000 {
+        usize::MAX
+    } else {
+        LET_GO_PART
+    }
+}
+
+/// What a sweep of [`let_go_idle`] decided at its start.
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug)]
+struct SweepPlan {
+    idle_ms: u64,
+    most: u64,
+    drain: bool,
+    empties_only: bool,
+    title: bool,
+    parts: bool,
+}
+
+/// What a sweep let go of so far: copies, their bytes, what they gave back
+/// as the limit counts, and the first.
+#[cfg(windows)]
+#[derive(Default, Debug)]
+struct LetGo {
+    went: u64,
+    bytes: u64,
+    given: u64,
+    first: Option<usize>,
+}
+
+/// The texture at `at`, if idle as `plan` says, among the candidates
+/// `idle` (and those to ask the title about, `ask_of`): a member of the
+/// table, under its lock.
+#[cfg(windows)]
+fn gather_idle(at: usize, plan: &SweepPlan, now: u64, idle: &mut Vec<crate::vram::Candidate>, ask_of: &mut Vec<(usize, usize)>) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let SweepPlan { idle_ms, drain, empties_only, title, .. } = *plan;
+    // SAFETY: as in `look_to_let_go`.
+    let r = unsafe { &*(at as *const Resource) };
+    let used = r.host.used.load(Relaxed);
+    if used != 0 && fills(&r.desc) && crate::host::long_ago(used, idle_ms, LET_GO_IDLE_FRAMES) {
+        let (block, bytes, backing) = if drain {
+            match r.host.made.try_lock().ok().as_deref().and_then(Option::as_ref) {
+                // (Another texture's copy, shared by relaxed format
+                // casting, `cast_copy`: nothing of its own to give.)
+                Some((host, _)) if !host.filled => return,
+                // (Evacuating, one a slot or a list holds is no
+                // candidate: its block would not empty.)
+                Some((host, _))
+                    if empties_only
+                        && (std::sync::Arc::strong_count(host) > 1
+                            || crate::host::references(&host.texture) > 1
+                            || crate::texture::host_wrote(at)) =>
+                {
+                    return;
+                }
+                // (One a slot or a list holds is not let go: not
+                // asked about. It stays a candidate, as before.)
+                Some((host, _)) => {
+                    let ask = title
+                        && !empties_only
+                        && std::sync::Arc::strong_count(host) == 1
+                        && crate::host::references(&host.texture) == 1;
+                    if ask {
+                        ask_of.push((idle.len(), at));
+                    }
+                    (crate::pool::block_of(&host.texture), host.bytes, crate::vram::Backing::Held)
+                }
+                None => return,
+            }
+        } else {
+            (None, 0, crate::vram::Backing::Held)
+        };
+        let unused = now.saturating_sub(used & 0xffff_ffff);
+        idle.push(crate::vram::Candidate { at, block, bytes, idle: unused, backing });
+    }
+}
+
+/// The candidates of a sweep with a limit in the order to look at them,
+/// each with what it gives back over the policy's line, and what the title
+/// has of each (asked of those in `ask_of`, for a while).
+#[cfg(windows)]
+fn order_idle(
+    plan: &SweepPlan,
+    mut idle: Vec<crate::vram::Candidate>,
+    ask_of: &[(usize, usize)],
+) -> (Vec<(usize, Option<u64>)>, std::collections::HashMap<usize, crate::vram::Backing>) {
+    // What the title has of each is asked for at most so long (the sweep
+    // runs on the submitting thread); those past it count as held.
+    const ASK_US: u128 = 3_000;
+    let asking = std::time::Instant::now();
+    let mut backed: Vec<(usize, crate::vram::Backing)> = Vec::new();
+    in_parts_of(&TEXTURES, &TEXTURES_WANTED, plan.parts, ask_of, |&(_, at)| at, |&(i, at)| {
+        // SAFETY: as in `look_to_let_go`.
+        let r = unsafe { &*(at as *const Resource) };
+        if let Some((host, _)) = r.host.made.try_lock().ok().as_deref().and_then(Option::as_ref) {
+            backed.push((i, title_backing(r, host)));
+        }
+        backed.len() % 16 != 15 || asking.elapsed().as_micros() < ASK_US
+    });
+    for (i, backing) in backed {
+        idle[i].backing = backing;
+    }
+    if plan.drain {
+        let live = crate::pool::live_by_block();
+        let as_backed = idle.iter().filter(|_| plan.title).map(|c| (c.at, c.backing)).collect();
+        let by_age = crate::vram::drain_order(&idle, &live, crate::pool::block_bytes(), plan.empties_only, plan.title)
+            .into_iter()
+            .map(|(at, gives)| (at, Some(gives)))
+            .collect();
+        (by_age, as_backed)
+    } else {
+        idle.sort_unstable_by_key(|c| (std::cmp::Reverse(c.idle), c.at));
+        (idle.into_iter().map(|c| (c.at, None)).collect(), std::collections::HashMap::new())
+    }
+}
+
+/// The host copy of the texture at `at` goes if it is idle for `idle_ms`
+/// and nothing but the texture holds it; counted in `tally` (`gives`: what
+/// it gives back as the limit counts; its bytes if none). A member of the
+/// table, under its lock.
+#[cfg(windows)]
+fn look_to_let_go(
+    at: usize,
+    gives: Option<u64>,
+    idle_ms: u64,
+    as_backed: &std::collections::HashMap<usize, crate::vram::Backing>,
+    tally: &mut LetGo,
+) {
+    use std::sync::atomic::Ordering::Relaxed;
+    const IDLE_FRAMES: u64 = LET_GO_IDLE_FRAMES;
+    // SAFETY: a texture leaves the table before it is freed, under the
+    // lock held here (`Drop for Resource`).
+    let r = unsafe { &*(at as *const Resource) };
+    // (Without its lock first: most were used lately or have none.)
+    let used = r.host.used.load(Relaxed);
+    if used == 0 || !fills(&r.desc) || !crate::host::long_ago(used, idle_ms, IDLE_FRAMES) || crate::texture::host_wrote(at) {
+        return;
+    }
+    let gone = {
+        let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+        let idle = made.as_ref().is_some_and(|(host, _)| {
+            crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES)
+                && std::sync::Arc::strong_count(host) == 1
+                && crate::host::references(&host.texture) == 1
+        });
+        if idle {
+            // Under the lock: the next use must not find the staging
+            // state of the texture let go (it says "uploaded").
+            crate::texture::unstage(at as This);
+            r.host.wanted.store(u32::MAX, Relaxed);
+            made.take()
+        } else {
+            None
+        }
+    };
+    if let Some((host, _)) = gone {
+        r.host.gone.store(true, Relaxed);
+        #[cfg(feature = "diagnostics")]
+        crate::late::let_go(at, host.base);
+        KINDS[2].fetch_add(1, Relaxed);
+        KINDS[3].fetch_add(host.bytes, Relaxed);
+        if let Some(&backing) = as_backed.get(&at) {
+            crate::vram::LET_GO_AS[backing as usize][0].fetch_add(1, Relaxed);
+            crate::vram::LET_GO_AS[backing as usize][1].fetch_add(host.bytes, Relaxed);
+        }
+        tally.went += 1;
+        tally.bytes += host.bytes;
+        tally.given += gives.unwrap_or(host.bytes);
+        if tally.first.is_none() {
+            tally.first = Some(at);
+        }
+        crate::host::retire(host);
+    }
+}
+
+/// What a sweep (or a slice of one) let go of, told to the card's counts
+/// and the trail.
+#[cfg(windows)]
+fn told_let_go(went: u64, bytes: u64, first: Option<usize>, drain: bool, empties_only: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
     if went > 0 && empties_only {
         crate::vram::EVACUATED[0].fetch_add(went, Relaxed);
         crate::vram::EVACUATED[1].fetch_add(bytes, Relaxed);
@@ -3366,6 +3671,459 @@ pub(crate) fn let_go_idle() {
             )
         });
     }
+}
+
+/// `VICTORY_SWEEP_SLICES`: whether [`let_go_idle`] does its walks and
+/// looks at once (unset or `0`, as before) or in slices, one a frame, over
+/// the frames until the next sweep (`1`); `audit`: in slices, and each
+/// period's slices checked against what the sweep in one go would have
+/// looked at (every texture of its range that is still there looked at
+/// once, none twice), on the line of [`slices_line`].
+///
+/// The sweep runs once a second on `victory-later`; in the city drive it
+/// walked the table of textures (some tens of thousands) for 16 ms on
+/// average and up to 38 ms at once (work-per-frame-jobs-1207, section 4),
+/// on a PC with 14 of its 16 processors busy.
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SweepSlices {
+    Off,
+    On,
+    Audit,
+}
+
+#[cfg(windows)]
+fn sweep_slices() -> SweepSlices {
+    static WAY: std::sync::OnceLock<SweepSlices> = std::sync::OnceLock::new();
+    *WAY.get_or_init(|| sweep_slices_of(std::env::var("VICTORY_SWEEP_SLICES").ok().as_deref()))
+}
+
+#[cfg(windows)]
+fn sweep_slices_of(value: Option<&str>) -> SweepSlices {
+    match value.map(str::trim) {
+        Some("1") => SweepSlices::On,
+        Some("audit") => SweepSlices::Audit,
+        _ => SweepSlices::Off,
+    }
+}
+
+/// The most slices a period is cut into (they take four tenths of the frames
+/// between two sweeps, [`start_period`]; the rest is room for frames whose
+/// slice does not come).
+#[cfg(windows)]
+const SLICES_MOST: u64 = 12;
+
+/// A sweep in slices: what its start decided, and how far its slices are.
+#[cfg(windows)]
+struct Period {
+    plan: SweepPlan,
+    /// The walk over the table still to do: the next member to look at and
+    /// the last of its range (inclusive). `None`: walked.
+    walk: Option<(usize, usize)>,
+    /// Members of the table a slice of the walk looks at.
+    per_slice: usize,
+    /// With a limit: the walk gathers candidates ([`gather_idle`]), looked
+    /// at in their order once it is done ([`order_idle`]).
+    gather: Option<(Vec<crate::vram::Candidate>, Vec<(usize, usize)>)>,
+    /// The candidates in order, how many of them the slices looked at, and
+    /// how many a slice looks at.
+    list: Vec<(usize, Option<u64>)>,
+    list_at: usize,
+    list_per_slice: usize,
+    /// Slices left to the looks at the candidates.
+    look_slices: u64,
+    as_backed: std::collections::HashMap<usize, crate::vram::Backing>,
+    tally: LetGo,
+    /// `audit`: [`Audit`].
+    audit: Option<Audit>,
+}
+
+/// `VICTORY_SWEEP_SLICES=audit`: what a sweep in one go would have looked
+/// at, against what the slices did.
+#[cfg(windows)]
+#[derive(Default)]
+struct Audit {
+    /// The members of the walk's range at the start (in order).
+    expected: Vec<usize>,
+    /// Those the slices looked at (in the order they did).
+    walked: Vec<usize>,
+    /// Of the candidates, each looked at how many times.
+    looks: Vec<u8>,
+}
+
+#[cfg(windows)]
+static PERIOD: std::sync::Mutex<Option<Period>> = std::sync::Mutex::new(None);
+
+/// `audit`: textures that left the table since the period began. Another
+/// texture made at the same address after one left is not the one the
+/// period's start saw: a walk does not owe it a look (it joined behind the
+/// walk, or ahead of it, as any new one).
+#[cfg(windows)]
+static AUDIT_GONE: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+#[cfg(windows)]
+static AUDIT_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A texture at `at` left the table ([`AUDIT_GONE`]).
+#[cfg(windows)]
+fn audit_gone(at: usize) {
+    if AUDIT_ON.load(std::sync::atomic::Ordering::Relaxed) {
+        AUDIT_GONE.lock().unwrap_or_else(|e| e.into_inner()).push(at);
+    }
+}
+
+/// Whether a period has slices left ([`sweep_slice_tick`]).
+#[cfg(windows)]
+static PERIOD_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// For the line of `VICTORY_SWEEP_SLICES` ([`slices_line`]), since the start:
+/// by kind of piece (0 a call of the sweep: the whole of it in one go, or
+/// the start of a period in slices; 1 a slice; 2 what a period's slices
+/// left, done at the next sweep): pieces, microseconds, the longest's.
+#[cfg(windows)]
+pub(crate) static SWEEP_PIECES: [[std::sync::atomic::AtomicU64; 3]; 3] =
+    [const { [const { std::sync::atomic::AtomicU64::new(0) }; 3] }; 3];
+
+/// Periods begun, ended by their slices, ended at the next sweep in one go
+/// (their slices did not get to the end), sweeps not in slices as the card
+/// lacked room for textures waiting.
+#[cfg(windows)]
+pub(crate) static PERIODS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// `audit`, since the start: periods checked, members of their walks'
+/// ranges at the start, members the slices looked at, of the first those
+/// still there and not looked at, members looked at twice, members looked
+/// at that joined the table after the start; candidates, and of them not
+/// looked at though the limit was not reached and looked at twice.
+#[cfg(windows)]
+pub(crate) static SLICE_AUDIT: [std::sync::atomic::AtomicU64; 9] = [const { std::sync::atomic::AtomicU64::new(0) }; 9];
+
+#[cfg(windows)]
+fn note_piece(kind: usize, began: std::time::Instant) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let us = began.elapsed().as_micros() as u64;
+    SWEEP_PIECES[kind][0].fetch_add(1, Relaxed);
+    SWEEP_PIECES[kind][1].fetch_add(us, Relaxed);
+    SWEEP_PIECES[kind][2].fetch_max(us, Relaxed);
+}
+
+/// The start of a period in slices: the walk's range and the slices' sizes
+/// for `plan`, from the frames between the last two sweeps.
+#[cfg(windows)]
+fn start_period(plan: SweepPlan, audit: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    static LAST_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let frame = crate::frame::current();
+    let last = LAST_FRAME.swap(frame, Relaxed);
+    let frames = if last == 0 || frame <= last { 30 } else { frame - last };
+    // (Not every frame gets its slice: `victory-later` runs the other sweeps
+    // too. With six tenths, a quarter of the periods in the city drive were
+    // left for the next sweep to end in one go.)
+    let slices = (frames * 4 / 10).clamp(1, SLICES_MOST);
+    let part = walk_part(plan.most, plan.idle_ms);
+    let limited = plan.most != u64::MAX;
+    if limited && plan.most == 0 {
+        // (Nothing goes, as in one go.)
+        return;
+    }
+    if audit {
+        AUDIT_GONE.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        AUDIT_ON.store(true, Relaxed);
+    }
+    // The range one go would walk: with a limit or all, the whole table; a
+    // part, from where the last ended to its `LET_GO_PART`-th member.
+    let (from, count, last_at, expected) = {
+        let all = textures();
+        let from = if part == LET_GO_PART { LET_GO_FROM.load(Relaxed) } else { 0 };
+        let (count, last_at) = if part == LET_GO_PART {
+            match all.range(from..).nth(LET_GO_PART - 1) {
+                Some(&at) => {
+                    LET_GO_FROM.store(at + 1, Relaxed);
+                    (LET_GO_PART, at)
+                }
+                None => {
+                    LET_GO_FROM.store(0, Relaxed);
+                    (all.range(from..).count(), usize::MAX)
+                }
+            }
+        } else {
+            (all.len(), usize::MAX)
+        };
+        let expected: Vec<usize> = if audit { all.range(from..=last_at).copied().collect() } else { Vec::new() };
+        (from, count, last_at, expected)
+    };
+    // With a limit, half the slices gather and half look.
+    let walk_slices = if limited { (slices / 2).max(1) } else { slices };
+    let per_slice = count.div_ceil(walk_slices as usize).max(1);
+    let period = Period {
+        plan,
+        walk: Some((from, last_at)),
+        per_slice,
+        gather: limited.then(Default::default),
+        list: Vec::new(),
+        list_at: 0,
+        list_per_slice: 1,
+        look_slices: if limited { (slices - walk_slices).max(1) } else { 0 },
+        as_backed: std::collections::HashMap::new(),
+        tally: LetGo::default(),
+        audit: audit.then(|| Audit { expected, ..Default::default() }),
+    };
+    *PERIOD.lock().unwrap_or_else(|e| e.into_inner()) = Some(period);
+    PERIOD_OPEN.store(true, std::sync::atomic::Ordering::Release);
+    PERIODS[0].fetch_add(1, Relaxed);
+}
+
+/// Once a frame, from the texture pass: the next slice of the sweep's
+/// period, on `victory-later` (one at a time).
+#[cfg(windows)]
+pub(crate) fn sweep_slice_tick() {
+    use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
+    if !PERIOD_OPEN.load(Acquire) {
+        return;
+    }
+    static FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+    let frame = crate::frame::current();
+    if FRAME.swap(frame, Relaxed) == frame {
+        return;
+    }
+    static QUEUED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if QUEUED.swap(true, AcqRel) {
+        return;
+    }
+    crate::host::later(|| {
+        sweep_slice();
+        QUEUED.store(false, Release);
+    });
+}
+
+/// One slice of the period, if there is one (and the sweep's start is not
+/// at work on it).
+#[cfg(windows)]
+fn sweep_slice() {
+    let began = std::time::Instant::now();
+    let mut period = match PERIOD.try_lock() {
+        Ok(period) => period,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return,
+    };
+    let Some(p) = period.as_mut() else { return };
+    if period_step(p, false) {
+        period_end(p);
+        *period = None;
+        PERIOD_OPEN.store(false, std::sync::atomic::Ordering::Release);
+        PERIODS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    drop(period);
+    note_piece(1, began);
+}
+
+/// The rest of the last period, if any, at once.
+#[cfg(windows)]
+fn finish_period() -> bool {
+    let mut period = PERIOD.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(p) = period.as_mut() else { return false };
+    while !period_step(p, true) {}
+    period_end(p);
+    *period = None;
+    PERIOD_OPEN.store(false, std::sync::atomic::Ordering::Release);
+    PERIODS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    true
+}
+
+/// A slice of `p` (all of what is left, if `all`): a part of the walk, or
+/// of the looks at the candidates. Whether the period is done.
+#[cfg(windows)]
+fn period_step(p: &mut Period, all: bool) -> bool {
+    let (went, bytes) = (p.tally.went, p.tally.bytes);
+    // (The first of this slice, for the trail.)
+    p.tally.first = None;
+    if let Some(walk) = p.walk {
+        let limit = if all { usize::MAX } else { p.per_slice };
+        let now = crate::host::moment() & 0xffff_ffff;
+        let plan = p.plan;
+        p.walk = walk_slice(&TEXTURES, &TEXTURES_WANTED, plan.parts, walk, limit, |at| {
+            if let Some(audit) = p.audit.as_mut() {
+                audit.walked.push(at);
+            }
+            match p.gather.as_mut() {
+                Some((idle, ask_of)) => gather_idle(at, &plan, now, idle, ask_of),
+                None => look_to_let_go(at, None, plan.idle_ms, &p.as_backed, &mut p.tally),
+            }
+        });
+        if p.walk.is_none() {
+            audit_walk(p);
+            if let Some((idle, ask_of)) = p.gather.take() {
+                (p.list, p.as_backed) = order_idle(&plan, idle, &ask_of);
+                p.list_per_slice = p.list.len().div_ceil(p.look_slices as usize).max(1);
+                if let Some(audit) = p.audit.as_mut() {
+                    audit.looks = vec![0; p.list.len()];
+                }
+            }
+        }
+    } else if p.list_at < p.list.len() {
+        let end = if all { p.list.len() } else { (p.list_at + p.list_per_slice).min(p.list.len()) };
+        let (from, most, idle_ms) = (p.list_at, p.plan.most, p.plan.idle_ms);
+        let mut stopped = false;
+        let chunk: Vec<(usize, usize, Option<u64>)> = p.list[from..end].iter().enumerate().map(|(i, &(at, gives))| (from + i, at, gives)).collect();
+        in_parts_of(&TEXTURES, &TEXTURES_WANTED, p.plan.parts, &chunk, |c| c.1, |&(i, at, gives)| {
+            if p.tally.given >= most {
+                stopped = true;
+                return false;
+            }
+            if let Some(audit) = p.audit.as_mut() {
+                audit.looks[i] = audit.looks[i].saturating_add(1);
+            }
+            look_to_let_go(at, gives, idle_ms, &p.as_backed, &mut p.tally);
+            true
+        });
+        // (The limit reached: the rest is not looked at, as in one go.)
+        p.list_at = if stopped || p.tally.given >= most { p.list.len() } else { end };
+        if p.list_at >= p.list.len() {
+            audit_list(p, stopped || p.tally.given >= most);
+        }
+    }
+    told_let_go(p.tally.went - went, p.tally.bytes - bytes, p.tally.first, p.plan.drain, p.plan.empties_only);
+    p.walk.is_none() && p.gather.is_none() && p.list_at >= p.list.len()
+}
+
+/// A slice of a walk over `table`: `f` with each member from `next` to
+/// `last` (inclusive), at most `limit` of them, in order. The walk left
+/// (`None`: done). A member that joins the table behind the slice is not
+/// seen by the walk; one that leaves it ahead of the slice is not looked at.
+#[cfg(windows)]
+fn walk_slice(
+    table: &std::sync::Mutex<std::collections::BTreeSet<usize>>,
+    wanted: &std::sync::atomic::AtomicU32,
+    parts: bool,
+    (next, last): (usize, usize),
+    limit: usize,
+    mut f: impl FnMut(usize),
+) -> Option<(usize, usize)> {
+    let (mut seen, mut reached) = (0usize, None);
+    in_parts(table, wanted, parts, next, limit, |at| {
+        if at > last {
+            return false;
+        }
+        seen += 1;
+        reached = Some(at);
+        f(at);
+        true
+    });
+    match reached {
+        Some(at) if seen >= limit && at < last => Some((at + 1, last)),
+        _ => None,
+    }
+}
+
+/// The end of a period: what the audit found of its walk is counted by
+/// [`audit_walk`] and [`audit_list`]; here, the period itself.
+#[cfg(windows)]
+fn period_end(p: &mut Period) {
+    if p.audit.is_some() {
+        SLICE_AUDIT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// `audit`, the walk done: every member of the range at the start that is
+/// still in the table was looked at, once; none twice.
+#[cfg(windows)]
+fn audit_walk(p: &mut Period) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let Some(audit) = p.audit.as_mut() else { return };
+    let gone = audit_left();
+    let (missed, twice, new) = walk_differences(&audit.expected, &audit.walked, |at| {
+        gone.binary_search(&at).is_err() && textures().contains(&at)
+    });
+    for (i, n) in [(1, audit.expected.len() as u64), (2, audit.walked.len() as u64), (3, missed), (4, twice), (5, new)] {
+        SLICE_AUDIT[i].fetch_add(n, Relaxed);
+    }
+}
+
+/// The textures that left the table since the period began, in order.
+#[cfg(windows)]
+fn audit_left() -> Vec<usize> {
+    let mut gone = AUDIT_GONE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    gone.sort_unstable();
+    gone
+}
+
+/// Of a walk that should have looked at `expected` (in order), what it
+/// looked at, `walked`, in the order it did: the expected ones not looked
+/// at that are `still` there, the ones looked at more than once, and the
+/// ones looked at that were not expected (joined since).
+#[cfg(windows)]
+fn walk_differences(expected: &[usize], walked: &[usize], still: impl Fn(usize) -> bool) -> (u64, u64, u64) {
+    let mut sorted = walked.to_vec();
+    sorted.sort_unstable();
+    let before = sorted.len();
+    sorted.dedup();
+    let twice = (before - sorted.len()) as u64;
+    let missed = expected.iter().filter(|&&at| sorted.binary_search(&at).is_err() && still(at)).count() as u64;
+    let new = sorted.iter().filter(|&&at| expected.binary_search(&at).is_err()).count() as u64;
+    (missed, twice, new)
+}
+
+/// `audit`, the looks at the candidates done: each looked at once at most,
+/// and all of them still there unless the limit was reached.
+#[cfg(windows)]
+fn audit_list(p: &mut Period, stopped: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let Some(audit) = p.audit.as_mut() else { return };
+    let gone = audit_left();
+    let (missed, twice) = list_differences(&audit.looks, stopped, |i| {
+        gone.binary_search(&p.list[i].0).is_err() && textures().contains(&p.list[i].0)
+    });
+    SLICE_AUDIT[6].fetch_add(audit.looks.len() as u64, Relaxed);
+    SLICE_AUDIT[7].fetch_add(missed, Relaxed);
+    SLICE_AUDIT[8].fetch_add(twice, Relaxed);
+}
+
+/// Of candidates each looked at `looks[i]` times: those not looked at that
+/// are `still` there (none if the limit `stopped` the looks: the rest is
+/// left, as in one go), and those looked at more than once.
+#[cfg(windows)]
+fn list_differences(looks: &[u8], stopped: bool, still: impl Fn(usize) -> bool) -> (u64, u64) {
+    let missed = if stopped { 0 } else { looks.iter().enumerate().filter(|&(i, &n)| n == 0 && still(i)).count() as u64 };
+    let twice = looks.iter().filter(|&&n| n > 1).count() as u64;
+    (missed, twice)
+}
+
+/// Every ten seconds, with `VICTORY_SWEEP_SLICES` set (`0` too, for the
+/// figures of the sweep in one go): the sweep's pieces and the audit.
+#[cfg(windows)]
+fn slices_line() {
+    use std::sync::atomic::Ordering::Relaxed;
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ASKED.get_or_init(|| std::env::var_os("VICTORY_SWEEP_SLICES").is_some()) {
+        return;
+    }
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    let last = LAST.load(Relaxed);
+    if now < last + 10_000 || LAST.compare_exchange(last, now, Relaxed, Relaxed).is_err() {
+        return;
+    }
+    let piece = |k: usize| {
+        let [n, us, most] = [0, 1, 2].map(|i| SWEEP_PIECES[k][i].load(Relaxed));
+        format!("{n} {:.2} ms each, {:.1} ms in all, the longest {:.1} ms", us as f64 / 1e3 / n.max(1) as f64, us as f64 / 1e3, most as f64 / 1e3)
+    };
+    let [begun, by_slices, at_once, urgent] = [0, 1, 2, 3].map(|i| PERIODS[i].load(Relaxed));
+    let a = SLICE_AUDIT.each_ref().map(|v| v.load(Relaxed));
+    tracing::info!(
+        "sweep of textures let go (VICTORY_SWEEP_SLICES={:?}), since the start: calls of the sweep {}; slices {}; rests done at the next sweep {}; periods {begun} begun, {by_slices} ended by their slices, {at_once} ended at the next sweep, {urgent} sweeps in one go for textures waiting for room; audit: {} periods, walks {} members at the start, {} looked at, {} missed, {} twice, {} joined since; {} candidates, {} missed, {} twice",
+        sweep_slices(),
+        piece(0),
+        piece(1),
+        piece(2),
+        a[0],
+        a[1],
+        a[2],
+        a[3],
+        a[4],
+        a[5],
+        a[6],
+        a[7],
+        a[8]
+    );
 }
 
 /// Since the start: looks of [`let_go_idle`], their microseconds, and the
@@ -3564,6 +4322,7 @@ impl HostTexture {
             read_at: Default::default(),
             after: Default::default(),
             flags,
+            cast: 0,
         }
     }
 
@@ -3595,6 +4354,7 @@ impl HostTexture {
             read_at: Default::default(),
             after: Default::default(),
             flags,
+            cast: 0,
         }
     }
 }
@@ -3608,6 +4368,10 @@ impl Drop for HostTexture {
         if self.filled {
             KINDS[0].fetch_sub(1, Relaxed);
             KINDS[1].fetch_sub(self.bytes, Relaxed);
+        }
+        if self.cast == CAST_MADE {
+            CAST_TEXTURES[0].fetch_sub(1, Relaxed);
+            CAST_TEXTURES[1].fetch_sub(self.bytes, Relaxed);
         }
     }
 }
@@ -3778,7 +4542,28 @@ fn host_texture_as(
         return Some(t);
     }
     let mut texture: Option<ID3D12Resource> = None;
-    let made = if reserved {
+    // Relaxed format casting (`VICTORY_ALIAS_CAST`): a texture of a format
+    // the title also reads in another one through views it places in its
+    // memory is made with both in its castable list ([`cast_list`]); the
+    // views are then views of it, not copies (`crate::texture::alias`).
+    let state_now = crate::host::legal_for(d.flags, crate::host::texture_state(state));
+    let castable = if reserved {
+        None
+    } else {
+        crate::texture::cast_list(d.format, d.flags, d.sample_count, d.dimension == BUFFER)
+            .filter(|_| crate::texture::cast_on())
+    };
+    let cast = match castable {
+        Some(list) => {
+            let clear = clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast::<D3D12_CLEAR_VALUE>());
+            committed_castable(&heap, &d, state_now, clear, list, &mut texture)
+        }
+        None => 0,
+    };
+    MADE_CAST.set(cast);
+    let made = if cast == CAST_MADE {
+        Ok(())
+    } else if reserved {
         // The card's own layout of 64 KiB tiles, which a reserved texture
         // must have.
         d.layout = D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE.0 as u32;
@@ -3855,6 +4640,116 @@ fn host_texture_as(
         }
     }
     texture
+}
+
+#[cfg(windows)]
+thread_local! {
+    /// How the last host texture [`host_texture_as`] made on this thread was
+    /// made as to its castable list ([`HostTexture::cast`]); read and cleared
+    /// by [`hosted_with`].
+    static MADE_CAST: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+/// Textures made with a castable list alive, and their bytes
+/// (`VICTORY_ALIAS_CAST`, the line of aliased views).
+#[cfg(windows)]
+pub(crate) static CAST_TEXTURES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Since the start: textures the driver refused to make with the castable
+/// list, and those made without it for their initial state.
+#[cfg(windows)]
+pub(crate) static CAST_NOT_MADE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// The host device as `ID3D12Device10` (the creation calls that take a
+/// castable list), if the runtime has it. Asked once.
+#[cfg(windows)]
+pub(crate) fn device10() -> Option<&'static windows::Win32::Graphics::Direct3D12::ID3D12Device10> {
+    use windows::core::Interface;
+    static DEVICE: std::sync::OnceLock<Option<windows::Win32::Graphics::Direct3D12::ID3D12Device10>> =
+        std::sync::OnceLock::new();
+    DEVICE
+        .get_or_init(|| crate::host::host().and_then(|host| host.device.cast().ok()))
+        .as_ref()
+}
+
+/// The committed texture of [`host_texture_as`] (description `d`, legacy
+/// initial state `state`, clear value `clear`) made with the castable list
+/// `formats` through `ID3D12Device10::CreateCommittedResource3`, into `out`:
+/// the same heap, heap flags, description and clear value as the call it
+/// stands for. That call takes an initial layout, not a state: the texture is
+/// made in the layout the legacy state has ([`crate::texture::cast_layout`]:
+/// COMMON, RENDER_TARGET or UNORDERED_ACCESS, one layout each in the
+/// enhanced barriers' table), and every barrier on it is a legacy one from
+/// then on, as on every other texture (the runtime turns legacy barriers into
+/// enhanced ones for the driver). Returns how it went
+/// ([`HostTexture::cast`]): [`CAST_MADE`], or [`CAST_REFUSED`] /
+/// [`CAST_WITHOUT`] with `out` left empty, for the caller to make it as
+/// before.
+#[cfg(windows)]
+fn committed_castable(
+    heap: &windows::Win32::Graphics::Direct3D12::D3D12_HEAP_PROPERTIES,
+    d: &ResourceDesc,
+    state: u32,
+    clear: Option<*const windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_VALUE>,
+    formats: [u32; 2],
+    out: &mut Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource>,
+) -> u8 {
+    use std::sync::atomic::Ordering::Relaxed;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+    let (Some(layout), Some(device10)) = (crate::texture::cast_layout(state), device10()) else {
+        CAST_NOT_MADE[1].fetch_add(1, Relaxed);
+        return CAST_WITHOUT;
+    };
+    // SAFETY: the description has the host layout (as for
+    // `CreateCommittedResource`, which takes it as it is).
+    let old = unsafe { std::ptr::from_ref(d).cast::<D3D12_RESOURCE_DESC>().read_unaligned() };
+    let desc = D3D12_RESOURCE_DESC1 {
+        Dimension: old.Dimension,
+        Alignment: old.Alignment,
+        Width: old.Width,
+        Height: old.Height,
+        DepthOrArraySize: old.DepthOrArraySize,
+        MipLevels: old.MipLevels,
+        Format: old.Format,
+        SampleDesc: old.SampleDesc,
+        Layout: old.Layout,
+        Flags: old.Flags,
+        SamplerFeedbackMipRegion: D3D12_MIP_REGION::default(),
+    };
+    let list = formats.map(|f| DXGI_FORMAT(f as i32));
+    // SAFETY: as `CreateCommittedResource` in `host_texture_as`; the list
+    // is ours and lives through the call.
+    let made = unsafe {
+        device10.CreateCommittedResource3(
+            heap,
+            crate::host::not_resident(),
+            &desc,
+            D3D12_BARRIER_LAYOUT(layout),
+            clear,
+            None::<&ID3D12ProtectedResourceSession>,
+            Some(&list[..]),
+            out,
+        )
+    };
+    match made {
+        Ok(()) if out.is_some() => CAST_MADE,
+        made => {
+            *out = None;
+            CAST_NOT_MADE[0].fetch_add(1, Relaxed);
+            static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if SAID.fetch_add(1, Relaxed) < 8 {
+                tracing::warn!(
+                    error = ?made.err(),
+                    desc = ?d,
+                    ?formats,
+                    layout,
+                    "the driver refused a texture with a castable list (VICTORY_ALIAS_CAST): made without it, its aliased views copied as before"
+                );
+            }
+            CAST_REFUSED
+        }
+    }
 }
 
 /// The host copy of title texture `this` if it is made and was made
@@ -4037,6 +4932,7 @@ fn hand_out_resource(
             wanted: std::sync::atomic::AtomicU32::new(u32::MAX),
             grown: std::sync::atomic::AtomicBool::new(false),
             replaced: std::sync::Mutex::new(None),
+            uncast: std::sync::atomic::AtomicU8::new(0),
         },
     });
     // The host copy waits for the texture's first use ([`Hosted`]).
@@ -4075,6 +4971,7 @@ impl Drop for Resource {
             #[cfg(feature = "diagnostics")]
             crate::late::texture_gone(address);
             textures().remove(&address);
+            audit_gone(address);
             if !fills(&self.desc) {
                 let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
                 let at = self.data() as u64;
@@ -4718,6 +5615,65 @@ mod tests {
 
     type Table = std::sync::Mutex<std::collections::BTreeSet<usize>>;
 
+    /// The sweep in slices (`VICTORY_SWEEP_SLICES`): over a period, the
+    /// slices look at every member of the range one walk would have looked
+    /// at that is still in the table, and none twice, while members join
+    /// and leave the table between the slices; nothing past the range.
+    #[cfg(windows)]
+    #[test]
+    fn a_sweep_in_slices_looks_at_everything_once_within_its_period() {
+        use std::sync::atomic::AtomicU32;
+        let wanted = AtomicU32::new(0);
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        for (members, slices, ranged, parts) in [(1000usize, 7usize, false, true), (5000, 16, true, true), (37, 16, false, false), (1, 3, false, true), (0, 4, false, true)] {
+            let table: Table = std::sync::Mutex::new((0..members).map(|n| 64 + n * 16).collect());
+            // The range of one walk: all, or up to its 600th member.
+            let last = if ranged { *table.lock().unwrap().iter().nth(599).unwrap() } else { usize::MAX };
+            let expected: Vec<usize> = table.lock().unwrap().range(0..=last).copied().collect();
+            let per_slice = expected.len().div_ceil(slices).max(1);
+            let mut walk = Some((0usize, last));
+            let mut walked = Vec::new();
+            let mut steps = 0;
+            while let Some(left) = walk {
+                walk = walk_slice(&table, &wanted, parts, left, per_slice, |at| walked.push(at));
+                steps += 1;
+                // (Members that join ahead of it may take a slice more.)
+                assert!(steps <= slices + 3, "within its slices");
+                // Between slices: members leave and join, here and there.
+                let mut t = table.lock().unwrap();
+                for _ in 0..3 {
+                    if let Some(&gone) = t.iter().nth(next(t.len().max(1) as u64) as usize) {
+                        t.remove(&gone);
+                    }
+                    t.insert(64 + next(members as u64 * 16 + 16) as usize * 16 + 8);
+                }
+            }
+            let still = |at: usize| table.lock().unwrap().contains(&at);
+            let (missed, twice, _joined) = walk_differences(&expected, &walked, still);
+            assert_eq!((missed, twice), (0, 0), "{members} members in {slices} slices");
+            assert!(walked.windows(2).all(|w| w[0] < w[1]), "in order");
+            assert!(walked.iter().all(|&at| at <= last), "nothing past the range");
+        }
+        // What the audit counts of a walk that missed or repeated one.
+        assert_eq!(walk_differences(&[1, 2, 3], &[1, 3, 3], |_| true), (1, 1, 0));
+        assert_eq!(walk_differences(&[1, 2, 3], &[1, 3], |at| at != 2), (0, 0, 0));
+        assert_eq!(walk_differences(&[1, 2, 3], &[1, 2, 3, 4], |_| true), (0, 0, 1));
+        // Of the candidates: all looked at unless the limit stopped the looks.
+        assert_eq!(list_differences(&[1, 1, 0], false, |_| true), (1, 0));
+        assert_eq!(list_differences(&[1, 1, 0], true, |_| true), (0, 0));
+        assert_eq!(list_differences(&[1, 2, 0], false, |_| false), (0, 1));
+        assert_eq!(sweep_slices_of(None), SweepSlices::Off);
+        assert_eq!(sweep_slices_of(Some("0")), SweepSlices::Off);
+        assert_eq!(sweep_slices_of(Some("1")), SweepSlices::On);
+        assert_eq!(sweep_slices_of(Some("audit")), SweepSlices::Audit);
+    }
+
     #[cfg(windows)]
     #[test]
     fn a_walk_in_parts_sees_what_a_walk_sees() {
@@ -4781,7 +5737,7 @@ mod tests {
                         x ^= x << 17;
                         // (The multiples of 16 stay.)
                         let at = (x as usize % N) & !3 | t;
-                        if at % 16 == 0 {
+                        if at.is_multiple_of(16) {
                             continue;
                         }
                         // Out of the table, then freed; then another there.
@@ -4805,7 +5761,7 @@ mod tests {
                     if state[at].load(SeqCst) != 1 {
                         dead.fetch_add(1, SeqCst);
                     }
-                    stayed += usize::from(at % 16 == 0);
+                    stayed += usize::from(at.is_multiple_of(16));
                     true
                 };
                 if snapshot {

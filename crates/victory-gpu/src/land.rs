@@ -69,6 +69,54 @@ pub(crate) fn skip_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_LAND_SKIP").is_some_and(|v| v == "1"))
 }
 
+/// What a landing does where the card and the title both changed a byte
+/// since the copy took it (`VICTORY_LAND_TITLE_WINS`, off by default).
+///
+/// The merge ([`crate::safecopy::merge`]) puts every byte the card changed
+/// into title memory; it reads title memory only to leave out dwords that
+/// hold the card's bytes already, and never asks whether the title changed
+/// them. A byte the title wrote after the copy last took the page, which the
+/// card wrote too, is then the card's or the title's by which comes first:
+/// the lane's refresh, which puts the title's into the copy and leaves it
+/// out of the landing, or the landing, which stores the card's over it (W1
+/// of the dark-wall report of 7 December).
+///
+/// `count`: such bytes are counted ([`stat::BOTH`]), and the copy with the
+/// most is named once a second; the merge is as before. `1`: counted, and
+/// the title's byte stays in title memory, the copy's CPU side keeps its old
+/// one, so the next refresh finds title memory unlike it there and sends the
+/// title's byte up, as when the lane came first.
+pub(crate) fn title_wins() -> crate::safecopy::Rule {
+    static RULE: OnceLock<crate::safecopy::Rule> = OnceLock::new();
+    *RULE.get_or_init(|| match std::env::var("VICTORY_LAND_TITLE_WINS").as_deref().map(str::trim) {
+        Ok("count") => crate::safecopy::Rule::Count,
+        Ok("1") => crate::safecopy::Rule::Title,
+        _ => crate::safecopy::Rule::Card,
+    })
+}
+
+/// Since the last frame-rate line, by copy (its start and bytes; a piece's
+/// own address and bytes where none was given): the bytes [`title_wins`]
+/// counted, their pages, and the first and last frame they were seen in.
+static BOTH_BY_COPY: Mutex<Vec<(usize, usize, u64, u64, u64, u64)>> = Mutex::new(Vec::new());
+
+/// `bytes` in `pages` of a piece of `copy` (or at `at`, `len` bytes) were
+/// counted by [`title_wins`].
+fn note_both(copy: *const crate::shadow::Shadow, at: usize, len: usize, bytes: u64, pages: u64) {
+    // SAFETY: the caller's (the copy landed into, alive, or none).
+    let (start, size) = unsafe { copy.as_ref() }.map_or((at, len), |c| (c.span().0 as usize, c.span().1 as usize));
+    let frame = crate::frame::current();
+    let mut all = BOTH_BY_COPY.lock().unwrap_or_else(|e| e.into_inner());
+    match all.iter_mut().find(|c| c.0 == start && c.1 == size) {
+        Some(c) => {
+            c.2 += bytes;
+            c.3 += pages;
+            c.5 = frame;
+        }
+        None => all.push((start, size, bytes, pages, frame, frame)),
+    }
+}
+
 /// Since the last frame-rate line; microseconds first.
 pub(crate) mod stat {
     /// Which pieces to fetch; their list recorded and sent.
@@ -136,7 +184,18 @@ pub(crate) mod stat {
     /// Of that: waiting for the locks a texture's read-back takes (the
     /// runtime's mapping changes, the tickets).
     pub(crate) const TEXBACK_WAIT_US: usize = 34;
-    pub(crate) const COUNT: usize = 35;
+    /// Bytes the card changed that the title had changed too since the copy
+    /// took them, and their 4 KiB pages ([`super::title_wins`]).
+    pub(crate) const BOTH: usize = 35;
+    pub(crate) const BOTH_PAGES: usize = 36;
+    /// Pages a refresh took whole as the title's (not noted as landed) that
+    /// a landing was putting shaders' writes into at that moment, its note
+    /// not made yet (`VICTORY_LAND_PROOF=1`), and those a landing had put
+    /// them into in this frame or the last (`crate::shadow`
+    /// `take_landed_with`).
+    pub(crate) const LANDED_AS_TITLES: usize = 37;
+    pub(crate) const LANDED_LATELY_AS_TITLES: usize = 38;
+    pub(crate) const COUNT: usize = 39;
 }
 
 static STATS: [AtomicU64; stat::COUNT] = [const { AtomicU64::new(0) }; stat::COUNT];
@@ -164,12 +223,67 @@ pub(crate) fn log(frames: f64) {
             u8::from(taken()),
         );
     }
+    let mb = |v: f64| v / (1 << 20) as f64;
+    let r: Vec<f64> = RESET.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    let in_place = crate::shadow::ECHO_IN_PLACE.swap(0, Ordering::Relaxed) as f64 / frames;
+    if in_place > 0.0 || r.iter().any(|&r| r > 0.0) {
+        tracing::info!(
+            "landing echo per frame (VICTORY_LAND_ECHO_INPLACE={}, VICTORY_LAND_ECHO_RESET={}): {:.1} MB of landed pages compared \
+             in place by refreshes; reset at landing: {:.1} MB in {:.0} pieces verified and noted as held (echo skipped), {:.1} MB \
+             where the title wrote too, {:.0} pieces the copy had not taken since an earlier write, {:.0} resets refused, {:.2} ms \
+             resetting and verifying",
+            u8::from(crate::shadow::land_echo_in_place()),
+            u8::from(echo_reset()),
+            mb(in_place),
+            mb(r[reset::HELD]),
+            r[reset::HELD_PIECES],
+            mb(r[reset::TITLE_TOO]),
+            r[reset::NOT_TAKEN],
+            r[reset::REFUSED],
+            r[reset::US] / 1000.0,
+        );
+    }
+    // Round 19, `VICTORY_ECHO_QUIET` (`crate::shadow::echo_quiet`).
+    let q = crate::shadow::ECHO_QUIET.each_ref().map(|q| q.swap(0, Ordering::Relaxed) as f64 / frames);
+    if crate::shadow::echo_quiet() != 0 {
+        // What a skip saves: the bytes left owed at the compares' own rate.
+        let rate = if q[0] > 0.0 { q[2] / q[0] } else { 0.0 };
+        tracing::info!(
+            "landing echo of quiet copies per frame (VICTORY_ECHO_QUIET={}, quiet after {} frames with no write of the title's \
+             seen, one refresh in {} compared): {:.0} refreshes of quiet copies; {:.2} MB of their landed pages compared in {:.2} ms \
+             (threads' sum), {:.3} MB of it the title's too (a skip would have missed it); {:.2} MB left owed, not read (~{:.2} ms \
+             saved); owed pages compared later {:.2} MB, {:.3} MB of it the title's",
+            match crate::shadow::echo_quiet() {
+                1 => "count",
+                _ => "1",
+            },
+            crate::shadow::echo_quiet_frames(),
+            crate::shadow::echo_quiet_check(),
+            q[6],
+            mb(q[0]),
+            q[2] / 1e6,
+            mb(q[1]),
+            mb(q[3]),
+            q[3] * rate / 1e6,
+            mb(q[4]),
+            mb(q[5]),
+        );
+    }
+    let wc = crate::shadow::WC_LEFT.each_ref().map(|w| w.swap(0, Ordering::Relaxed) as f64 / frames);
+    if wc[0] > 0.0 {
+        tracing::info!(
+            "not landed per frame, shaders' writes to write-combined memory left on the card (VICTORY_WC_NO_BACK={}): {:.0} \
+             declarations, {:.1} MB",
+            u8::from(crate::shadow::wc_no_back_on()),
+            wc[0],
+            mb(wc[1]),
+        );
+    }
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     if s[stat::PIECES] == 0.0 && s[stat::REST] == 0.0 {
         return;
     }
     let ms = |i: usize| s[i] / 1000.0;
-    let mb = |v: f64| v / (1 << 20) as f64;
     tracing::info!(
         "landing per frame (VICTORY_LAND={}, {} threads): which pieces to fetch {:.2} ms, then the fetches (the relay's line); \
          looking through copies in the PC's memory {:.2} ms beside them and {:.2} ms more; merging what was fetched {:.2} ms \
@@ -208,7 +322,11 @@ pub(crate) fn log(frames: f64) {
         "landed per frame: {:.0} pieces, {:.0} with a new byte; of their {:.0} pages of 4 KiB {:.0} with a new byte ({:.1} MB; \
          {:.0} of them in write-combined memory, {:.1} MB), {:.1} MB in blocks of 32 bytes with one, {:.2} MB put as dwords; {:.0} pieces through a view of ours \
          (VICTORY_LAND_BESIDE={}), {:.0} through the title's; {:.0} pages not there; asked for twice in a landing {:.1} MB; \
-         held already by an earlier fetch {:.0} pieces {:.1} MB (VICTORY_LAND_SKIP={})",
+         held already by an earlier fetch {:.0} pieces {:.1} MB (VICTORY_LAND_SKIP={}); {:.2} bytes in {:.3} pages where the title \
+         had written the same bytes since the copy took them ({:.0} bytes in {:.0} pages since the last line, \
+         VICTORY_LAND_TITLE_WINS={}); landed pages taken as the title's: {:.3} ({:.0} since the last line; between a \
+         landing's stores and its note, VICTORY_LAND_PROOF={}); pages landed in this frame or the last taken as the title's \
+         {:.2} ({:.0} since the last line, most written by the title after the note was used)",
         s[stat::PIECES],
         s[stat::NEW_PIECES],
         s[stat::PAGES],
@@ -226,7 +344,39 @@ pub(crate) fn log(frames: f64) {
         s[stat::HAD],
         mb(s[stat::HAD_BYTES]),
         u8::from(skip_on()),
+        s[stat::BOTH],
+        s[stat::BOTH_PAGES],
+        s[stat::BOTH] * frames,
+        s[stat::BOTH_PAGES] * frames,
+        match title_wins() {
+            crate::safecopy::Rule::Card => "0",
+            crate::safecopy::Rule::Count => "count",
+            crate::safecopy::Rule::Title => "1",
+        },
+        s[stat::LANDED_AS_TITLES],
+        s[stat::LANDED_AS_TITLES] * frames,
+        u8::from(crate::shadow::land_proof()),
+        s[stat::LANDED_LATELY_AS_TITLES],
+        s[stat::LANDED_LATELY_AS_TITLES] * frames,
     );
+    let copies = std::mem::take(&mut *BOTH_BY_COPY.lock().unwrap_or_else(|e| e.into_inner()));
+    if let Some(most) = copies.iter().max_by_key(|c| c.2) {
+        tracing::info!(
+            "bytes the title had written since the copy took them where the card wrote too, the copy with the most since the \
+             last line: 0x{:x}+0x{:x}, {} bytes in {} pages, frames {} to {} (frame now {}); {} bytes in {} copies in all \
+             (VICTORY_LAND_TITLE_WINS={})",
+            most.0,
+            most.1,
+            most.2,
+            most.3,
+            most.4,
+            most.5,
+            crate::frame::current(),
+            copies.iter().map(|c| c.2).sum::<u64>(),
+            copies.len(),
+            if title_wins() == crate::safecopy::Rule::Title { "1: the title's bytes kept" } else { "count: the card's put" },
+        );
+    }
 }
 
 /// Threads kept for landing, and the work they are at.
@@ -244,6 +394,9 @@ struct Pool {
     running: std::sync::atomic::AtomicUsize,
     /// Whether any helper panicked in the active batch.
     panicked: std::sync::atomic::AtomicBool,
+    /// Its batches and a wait for its turn, as stages of the lane's
+    /// (`crate::stages`, `VICTORY_SUBMIT_STAGES`).
+    stages: [&'static str; 2],
 }
 
 struct State {
@@ -276,6 +429,7 @@ impl Pool {
             count: std::sync::atomic::AtomicUsize::new(0),
             running: std::sync::atomic::AtomicUsize::new(0),
             panicked: std::sync::atomic::AtomicBool::new(false),
+            stages: pool_stages(name),
         }));
         for i in 1..threads {
             // (A helper that is not there is only missed.)
@@ -284,6 +438,7 @@ impl Pool {
                     crate::cores::keep_helper_on_fast_cores(name);
                 } else {
                     crate::cores::keep_many_on_fast_cores(name);
+                    crate::cores::pool_thread(name);
                 }
                 pool.help()
             });
@@ -339,7 +494,8 @@ impl Pool {
             return;
         }
         let _spread = crate::timeline::span("landing: spread over threads");
-        let _turn = self.turn.lock().unwrap_or_else(|e| e.into_inner());
+        let _turn = crate::stages::lock(&self.turn, self.stages[1]);
+        let _batch = crate::stages::open(self.stages[0]);
         // SAFETY: the lifetime is left out only until this call returns, and
         // it does not before no helper is inside `f` and none can enter.
         let work = Work(unsafe { std::mem::transmute::<*const (dyn Fn(usize) + Sync + '_), *const (dyn Fn(usize) + Sync + 'static)>(f) });
@@ -378,6 +534,18 @@ impl Pool {
             std::panic::resume_unwind(panic);
         }
         assert!(!panicked, "a job of landing panicked");
+    }
+}
+
+/// The names a pool's batches and its waits for a turn have among the lane's
+/// stages (`crate::stages`), by the pool's name.
+fn pool_stages(name: &str) -> [&'static str; 2] {
+    match name {
+        "victory-land" => ["a batch on the victory-land threads (this thread's part and the wait)", "lock: the victory-land threads' turn, held by another thread"],
+        "victory-under" => ["a batch on the victory-under threads (this thread's part and the wait)", "lock: the victory-under threads' turn, held by another thread"],
+        "victory-records" => ["a batch on the victory-records threads (this thread's part and the wait)", "lock: the victory-records threads' turn, held by another thread"],
+        "victory-views" => ["a batch on the victory-views threads (this thread's part and the wait)", "lock: the victory-views threads' turn, held by another thread"],
+        _ => ["a batch on a pool of threads (this thread's part and the wait)", "lock: a pool's turn, held by another thread"],
     }
 }
 
@@ -544,6 +712,139 @@ pub(crate) struct Notes {
     /// Per piece put beside the guards, all of it: its 64 KiB block and the
     /// copy it was landed through (which the job holds until the flush).
     landed: Vec<(usize, *const crate::shadow::Shadow)>,
+    /// Pages of 4 KiB, by number, whose write watch was reset after a piece
+    /// was put at the title's address ([`echo_reset`]).
+    reset_pages: Vec<usize>,
+    /// Per such piece, the pages reset: address, bytes.
+    reset_spans: Vec<(usize, usize)>,
+    /// Per such piece: its 64 KiB block, the copy it was landed through if
+    /// title memory held what the copy holds in every page after the reset
+    /// (else null), and the bytes reset.
+    reset_landed: Vec<(usize, *const crate::shadow::Shadow, usize)>,
+}
+
+/// Whether the write watch of the pages a piece of a copy in the card's
+/// memory was put into is reset after it, and the pages noted in the journal
+/// instead (`VICTORY_LAND_ECHO_RESET=1`; off by default).
+///
+/// What a landing puts into title memory at the title's address is a write
+/// like any other to the kernel's write watch: the next refresh of the copy
+/// looked at those pages again, read them and found what it holds already
+/// (`crate::shadow` `take_landed`; 28.6 MB and 6.8 ms of thread time a frame
+/// in town). Here the pages' bits are reset after the merge, and each page
+/// is then compared with what the copy holds. The journal gets a note of
+/// them with a fresh number, so every other copy of that memory takes them
+/// again as before; the copy landed through is noted as holding the block
+/// ([`crate::shadow::Shadow::landed_watched`]) only if every page held what
+/// it holds, and it had taken the block since the block's last noted write.
+///
+/// A write of the title's before the reset makes a page differ, so the copy
+/// is not noted and takes it again; one after the reset sets the bit again,
+/// and the next asking notes it above that number. Pages only partly in the
+/// piece are left alone: the copy's bytes beside the piece may be older.
+/// Memory the kernel does not watch (views) refuses the reset: as before.
+pub(crate) fn echo_reset() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_LAND_ECHO_RESET") {
+        return on && !crate::host::upcheck::on();
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LAND_ECHO_RESET").is_some_and(|v| v == "1")) && !crate::host::upcheck::on()
+}
+
+/// Since the last landing line ([`echo_reset`]): bytes reset and noted as
+/// held by the copy, and their pieces; bytes title memory did not hold as
+/// the copy does after the reset; pieces whose copy was not noted (it had
+/// not taken the block since an earlier write, or another copy landed in
+/// it too); resets refused; microseconds resetting and comparing.
+pub(crate) mod reset {
+    pub(crate) const HELD: usize = 0;
+    pub(crate) const HELD_PIECES: usize = 1;
+    pub(crate) const TITLE_TOO: usize = 2;
+    pub(crate) const NOT_TAKEN: usize = 3;
+    pub(crate) const REFUSED: usize = 4;
+    pub(crate) const US: usize = 5;
+    pub(crate) const COUNT: usize = 6;
+}
+
+pub(crate) static RESET: [AtomicU64; reset::COUNT] = [const { AtomicU64::new(0) }; reset::COUNT];
+
+#[cfg(test)]
+thread_local! {
+    /// Called on this thread between a piece's merge and the reset of its
+    /// pages ([`echo_reset`]), with the pages to be reset (address, end).
+    #[allow(clippy::type_complexity)]
+    pub(crate) static BEFORE_RESET_IN_TEST: std::cell::RefCell<Option<Box<dyn FnMut(usize, usize)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// After a piece was put at the title's address: the write watch of the
+/// whole 4 KiB pages from the first page that had a new byte (`differing`,
+/// from page `base`) to the last, as far as they lie inside the piece
+/// `[title, title + end)`, is reset; each page is compared with `held`; and
+/// it is all noted for [`Notes::flush`] ([`echo_reset`]).
+///
+/// # Safety
+/// `held` is the piece's, from 0 to `end`, and nothing but this job writes
+/// it.
+unsafe fn reset_after(
+    title: usize,
+    end: usize,
+    held: *const u8,
+    differing: &[bool],
+    base: usize,
+    notes: &mut Notes,
+    copy: *const crate::shadow::Shadow,
+) {
+    let (Some(first), Some(last)) = (differing.iter().position(|&d| d), differing.iter().rposition(|&d| d)) else {
+        return;
+    };
+    let from = ((base + first) * PAGE).max(title.next_multiple_of(PAGE));
+    let to = ((base + last + 1) * PAGE).min((title + end) / PAGE * PAGE);
+    if from >= to {
+        return;
+    }
+    let started = std::time::Instant::now();
+    let _resetting = crate::stages::open("landing: the echo reset (reset and verify)");
+    #[cfg(test)]
+    {
+        let hook = BEFORE_RESET_IN_TEST.take();
+        if let Some(mut hook) = hook {
+            hook(from, to);
+            BEFORE_RESET_IN_TEST.set(Some(hook));
+        }
+    }
+    use windows_sys::Win32::System::Memory::ResetWriteWatch;
+    // SAFETY: title memory; a range the kernel does not watch is refused.
+    if unsafe { ResetWriteWatch(from as *const _, to - from) } != 0 {
+        RESET[reset::REFUSED].fetch_add(1, Ordering::Relaxed);
+        RESET[reset::US].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        return;
+    }
+    // Each page as title memory holds it now, against the copy's.
+    let mut same = true;
+    let mut there = [0u8; PAGE];
+    for page in (from..to).step_by(PAGE) {
+        // SAFETY: title memory, read as `copy` reads it (a page that is not
+        // there fails).
+        let read = unsafe { crate::safecopy::copy(there.as_mut_ptr(), page as *const u8, PAGE) };
+        // SAFETY: `held` from 0 to `end` (the caller's), and the page lies
+        // inside the piece.
+        let mine = unsafe { std::slice::from_raw_parts(held.add(page - title), PAGE) };
+        if !read || there[..] != mine[..] {
+            same = false;
+            break;
+        }
+    }
+    for page in from / PAGE..to / PAGE {
+        notes.reset_pages.push(page);
+    }
+    notes.reset_spans.push((from, to - from));
+    notes.reset_landed.push((title / BLOCK, if same { copy } else { std::ptr::null() }, to - from));
+    if !same {
+        RESET[reset::TITLE_TOO].fetch_add((to - from) as u64, Ordering::Relaxed);
+    }
+    RESET[reset::US].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
 }
 
 // SAFETY: the pointers are used by the job that has the notes, in `flush`.
@@ -577,40 +878,80 @@ static TAKEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 impl Notes {
     /// At the end of a job: what it wrote beside the guards is noted.
     pub(crate) fn flush(&mut self) {
-        if self.pages.is_empty() {
+        if self.pages.is_empty() && self.reset_pages.is_empty() {
             return;
         }
         let noting = std::time::Instant::now();
-        let (now, blocks) = crate::watch::landed_beside(&self.pages, &self.spans);
-        TAKEN[0].fetch_add(blocks.len() as u64, Ordering::Relaxed);
-        if taken() {
-            for (block, before) in blocks {
-                let mut through = self.landed.iter().filter(|l| l.0 == block).map(|l| l.1);
-                let Some(copy) = through.next() else {
-                    continue;
-                };
-                if !copy.is_null() && through.all(|other| other == copy) {
-                    // SAFETY: the job holds its copies until this is done.
-                    let copy = unsafe { &*copy };
-                    TAKEN[1].fetch_add(u64::from(copy.landed(block, before, now)), Ordering::Relaxed);
+        let _noting = crate::stages::open("landing: what was written beside the guards noted");
+        if !self.pages.is_empty() {
+            let (now, blocks) = crate::watch::landed_beside(&self.pages, &self.spans);
+            TAKEN[0].fetch_add(blocks.len() as u64, Ordering::Relaxed);
+            if taken() {
+                for (block, before) in blocks {
+                    let mut through = self.landed.iter().filter(|l| l.0 == block).map(|l| l.1);
+                    let Some(copy) = through.next() else {
+                        continue;
+                    };
+                    if !copy.is_null() && through.all(|other| other == copy) {
+                        // SAFETY: the job holds its copies until this is done.
+                        let copy = unsafe { &*copy };
+                        TAKEN[1].fetch_add(u64::from(copy.landed(block, before, now)), Ordering::Relaxed);
+                    }
                 }
             }
+        }
+        if !self.reset_pages.is_empty() {
+            self.flush_reset();
         }
         self.pages.clear();
         self.spans.clear();
         self.landed.clear();
+        self.reset_pages.clear();
+        self.reset_spans.clear();
+        self.reset_landed.clear();
         spent(stat::NOTES, noting);
+    }
+
+    /// [`Notes::flush`] of the pages whose write watch was reset
+    /// ([`echo_reset`]): noted in the journal, and the copy landed through
+    /// noted as holding a block where it alone landed and every page held
+    /// what it holds.
+    fn flush_reset(&mut self) {
+        let (now, blocks) = crate::watch::landed_watched(&self.reset_pages, &self.reset_spans);
+        for (block, before) in blocks {
+            let through: Vec<&(usize, *const crate::shadow::Shadow, usize)> = self.reset_landed.iter().filter(|l| l.0 == block).collect();
+            let Some(&&(_, copy, _)) = through.first() else {
+                continue;
+            };
+            let (pieces, bytes) = (through.len() as u64, through.iter().map(|l| l.2 as u64).sum::<u64>());
+            // A page that differed was counted where it was compared.
+            if through.iter().any(|l| l.1.is_null()) {
+                continue;
+            }
+            // SAFETY: the job holds its copies until this is done.
+            let held = through.iter().all(|l| l.1 == copy) && unsafe { &*copy }.landed_watched(block, before, now);
+            if held {
+                RESET[reset::HELD].fetch_add(bytes, Ordering::Relaxed);
+                RESET[reset::HELD_PIECES].fetch_add(pieces, Ordering::Relaxed);
+            } else {
+                RESET[reset::NOT_TAKEN].fetch_add(pieces, Ordering::Relaxed);
+            }
+        }
     }
 }
 
 /// Lands one piece: `parts` (offsets from and to) of the bytes at `now`,
 /// which the card wrote, go into title memory from `title` on and into
 /// `held` ([`crate::safecopy::merge`] says how, and what `take` is). The
-/// piece lies in one 64 KiB block of title memory. Returns the bytes put.
+/// piece lies in one 64 KiB block of title memory. `reset`: the write
+/// watch of its pages is reset after it ([`echo_reset`]; `held` is then the
+/// copy's CPU side). Returns the bytes put.
 ///
 /// # Safety
 /// `now` and `held` are ours from 0 to the last part's end, and nothing but
-/// the card writes `now` there, nothing but this call `held`.
+/// the card writes `now` there, nothing but this call `held`. `copy` is null
+/// or the copy landed into, alive during the call.
+#[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn piece(
     title: usize,
     now: *const u8,
@@ -619,15 +960,17 @@ pub(crate) unsafe fn piece(
     take: bool,
     notes: &mut Notes,
     copy: *const crate::shadow::Shadow,
+    reset: bool,
 ) -> u64 {
     // SAFETY: the caller's.
-    unsafe { piece_at(title, now, held, parts, take, notes, beside_on(), copy) }
+    unsafe { piece_with(title, now, held, parts, take, notes, beside_on(), copy, reset) }
 }
 
 /// [`piece`], and whether a view of ours is looked for.
 ///
 /// # Safety
 /// [`piece`]'s.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 unsafe fn piece_at(
     title: usize,
@@ -639,6 +982,33 @@ unsafe fn piece_at(
     beside: bool,
     copy: *const crate::shadow::Shadow,
 ) -> u64 {
+    // SAFETY: the caller's.
+    unsafe { piece_with(title, now, held, parts, take, notes, beside, copy, false) }
+}
+
+/// [`piece`], with whether a view of ours is looked for.
+///
+/// # Safety
+/// [`piece`]'s.
+#[allow(clippy::too_many_arguments)]
+unsafe fn piece_with(
+    title: usize,
+    now: *const u8,
+    held: *mut u8,
+    parts: &[(usize, usize)],
+    take: bool,
+    notes: &mut Notes,
+    beside: bool,
+    copy: *const crate::shadow::Shadow,
+    reset: bool,
+) -> u64 {
+    // A compacted size answered at the builder's call stays: the builder's
+    // own store of it lands frames later (`crate::bvh_sizes`). Near such
+    // slots they are cut out of the parts, and `keeping` holds their lock
+    // until the piece is put (taken before the mapping, below).
+    // SAFETY: the caller's.
+    let keeping = unsafe { crate::bvh_sizes::keep_landing(title, now, held, parts) };
+    let parts = keeping.parts().unwrap_or(parts);
     let Some(end) = parts.last().map(|p| p.1) else {
         return 0;
     };
@@ -681,14 +1051,28 @@ unsafe fn piece_at(
     let (mut pages, mut new_pages, mut blocks, mut dwords, mut missing) = (0, 0u64, 0, 0, 0);
     let mut new_pages_wc = 0u64;
     let mut span: Option<(usize, usize)> = None;
+    // With `crate::landreads`: the pages new bytes went into, and the bytes;
+    // a guarded page the merge touches is a landing's.
+    let reads = crate::landreads::on();
+    // `VICTORY_LAND_TITLE_WINS`: the bytes both changed, and their pages.
+    let rule = title_wins();
+    let (mut both, mut both_pages) = (0u64, 0u64);
+    let mut landed: Vec<(usize, u32)> = Vec::new();
+    let mark = crate::landreads::mark(crate::landreads::Who::Landing);
     for_pages(title, parts, |from, n| {
         pages += 1;
         if !differing[(title + from) / PAGE - base] {
             return;
         }
-        // SAFETY: the caller's; title memory, by an address that shows it
-        // (`beside`) or the title's own.
-        let merge = |take| unsafe { crate::safecopy::merge(into.wrapping_add(from) as *mut u8, now.add(from), held.add(from), n, take) };
+        // (`VICTORY_LAND_TITLE_WINS`: what the tries of this page counted.)
+        let both_here = std::cell::Cell::new(0u64);
+        let merge = |take| {
+            // SAFETY: the caller's; title memory, by an address that shows
+            // it (`beside`) or the title's own.
+            let done = unsafe { crate::safecopy::merge_by(into.wrapping_add(from) as *mut u8, now.add(from), held.add(from), n, take, rule) };
+            both_here.set(both_here.get() + done.both);
+            done
+        };
         let mut done = merge(take && beside.is_some());
         if !done.there && beside.is_none() {
             // Away only while the runtime changes a mapping beside it: the
@@ -711,8 +1095,17 @@ unsafe fn piece_at(
         blocks += done.new;
         dwords += done.dwords;
         missing += u64::from(!done.there);
+        both += both_here.get();
+        both_pages += u64::from(both_here.get() > 0);
         if done.new > 0 {
             new_pages += 1;
+            if reads {
+                let page = (title + from) & !(PAGE - 1);
+                match landed.last_mut() {
+                    Some(last) if last.0 == page => last.1 += n as u32,
+                    _ => landed.push((page, n as u32)),
+                }
+            }
             new_pages_wc += u64::from(crate::watch::write_combined(title + from, title + from + n));
             if beside.is_some() {
                 let page = (title + from) / PAGE;
@@ -732,6 +1125,16 @@ unsafe fn piece_at(
         let through = if missing == 0 { copy } else { std::ptr::null() };
         notes.landed.push((title / BLOCK, through));
     }
+    // At the title's address: the pages' write watch reset, and noted.
+    if reset && beside.is_none() && !copy.is_null() && missing == 0 && new_pages > 0 {
+        // SAFETY: the caller's.
+        unsafe { reset_after(title, end, held, &differing, base, notes, copy) };
+    }
+    drop(mark);
+    // SAFETY: the caller's (the copy landed into, or none).
+    if reads && let Some(copy) = unsafe { copy.as_ref() } {
+        crate::landreads::landed_pages(copy, &landed);
+    }
     count(stat::NEW_PIECES, u64::from(new_pages > 0));
     count(stat::PAGES, pages);
     count(stat::NEW_PAGES, new_pages);
@@ -739,8 +1142,18 @@ unsafe fn piece_at(
     count(stat::NEW_BLOCKS, blocks);
     count(stat::DWORDS, dwords);
     count(stat::MISSING, missing);
+    if both > 0 {
+        count(stat::BOTH, both);
+        count(stat::BOTH_PAGES, both_pages);
+        note_both(copy, title, end, both, both_pages);
+    }
     crate::shadow::PUT[0].fetch_add(u64::from(dwords > 0), Ordering::Relaxed);
     crate::shadow::PUT[2].fetch_add(dwords * 4, Ordering::Relaxed);
+    // `VICTORY_CARD_CLASS`: the bytes that changed title memory, by class.
+    if dwords > 0 && crate::cardclass::census() {
+        let first = parts.first().map_or(0, |p| p.0);
+        crate::cardclass::moved_part(crate::cardclass::LANDED, title + first, end.saturating_sub(first), dwords * 4);
+    }
     dwords * 4
 }
 

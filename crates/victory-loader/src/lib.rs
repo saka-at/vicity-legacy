@@ -21,30 +21,65 @@
 //!    point on a thread with the stack size the image asks for; from then
 //!    on, pass every thread start and end on to the attached images.
 
+/// A fixed benchmark route the game's script natives take the player along
+/// once the world is in (`VICTORY_BENCH_ROUTE=downtown|drive|night|file:<path>`),
+/// or the player's position recorded as a route (`VICTORY_BENCH_ROUTE_RECORD`);
+/// nothing hooked without them.
+#[cfg(windows)]
+pub mod bench_route;
 #[cfg(windows)]
 mod console_insn;
 pub mod constant_ring;
 mod crash;
 #[cfg(windows)]
 pub mod descriptor_sites;
+pub mod dualsense;
 pub mod frame_rate;
 pub mod glass_ssr;
+pub mod haptics;
 #[cfg(windows)]
 mod minidump;
+pub mod pad_effects;
+/// The title held where it has built its render phases until our pipeline
+/// queue is empty (`VICTORY_PIPELINE_HOLD`; off by default), and its hang
+/// watchdog's heartbeat for our long waits to feed.
+pub mod pipeline_hold;
 pub mod prepare;
 pub(crate) mod publish;
+/// The title's range allocator: its slot rebuild under its lock, -1 no free
+/// node (`VICTORY_RANGE_ALLOC_FIX`; on by default, `=0` off).
+pub mod range_alloc;
 pub mod resolution;
 pub mod resolve;
 pub mod rt_preset;
+/// The title's streaming pager's placements and releases and its vertex-copy
+/// fills detoured to ours (`VICTORY_STREAM_FINALS`; off by default).
+pub mod stream_events;
 pub mod stream_limits;
 pub mod queue_hook;
 pub mod settings_hook;
 pub mod stream_pump;
 pub mod submit_merge;
+/// The title's game tick calls ours first, for AMD Anti-Lag 2 and the tick
+/// meter (`VICTORY_ANTILAG2`, `VICTORY_TICK_METER`; nothing hooked without
+/// them).
+pub mod tick_hook;
+/// The title's buffer calls and table fills detoured to ours
+/// (`VICTORY_CARD_CLASS`; off by default).
+pub mod title_buffers;
+/// Code patches that make the title draw less: shadow cascades, shadow
+/// distances, world LOD distances, ... (`VICTORY_TITLE_PATCH`; each off
+/// unless named).
+pub mod title_patch;
 pub mod title_quality;
-#[cfg(all(windows, feature = "diagnostics"))]
+/// The view finish job leaves out an object its instance map lacks instead
+/// of turning for ever (`VICTORY_VIEW_FINISH_FIX`; off by default).
+pub mod view_finish;
+// (In any build: `VICTORY_PROFILE` samples the release build too, nothing
+// started without it.)
+#[cfg(windows)]
 mod profile;
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 mod stacks;
 #[cfg(windows)]
 mod threads;
@@ -52,6 +87,10 @@ mod threads;
 mod thunks;
 #[cfg(windows)]
 mod tls;
+#[cfg(windows)]
+mod ps5_rumble;
+#[cfg(windows)]
+mod vehicle_notch;
 /// The title's TLS index and its rewritten TLS-array loads, for code of
 /// ours that reads the title's thread-local data or compares its code.
 #[cfg(windows)]
@@ -66,14 +105,14 @@ pub use crash::{
     locate, log_crash, log_crashes_to, note_title_output, report_crashes, report_unhandled,
 };
 #[cfg(windows)]
-pub use minidump::{watch_for_hangs, write_dumps_to};
+pub use minidump::{report_hangs_with, watch_for_hangs, write_dumps_to};
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use crash::save_on_crash;
 pub use prepare::{PrepareError, PreparedImage, prepare};
 pub use resolve::{ImportResolver, Provenance, Resolution};
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 pub use stacks::{dump_stacks, dump_stacks_on_schedule};
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 pub use profile::profile_on_schedule;
 #[cfg(windows)]
 pub use threads::{disable_thread_calls, set_before_thread_shutdown};

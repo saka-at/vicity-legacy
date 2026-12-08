@@ -612,6 +612,11 @@ struct Lanes {
     /// Since the last summary: the request that took longest, the part of it
     /// spent reading its file (ns), its options and destination size.
     longest: Option<(std::time::Duration, u64, u64, u32)>,
+    /// Since the last summary: staging bytes charged at starts, the part of
+    /// them that is zlib's output for BCPack ([`gate_bounce`]), and the most
+    /// held at once.
+    charged: (u64, u64),
+    staged_peak: u64,
 }
 
 /// A queue's requests in the scheduler.
@@ -679,6 +684,8 @@ fn scheduler() -> Option<&'static Scheduler> {
                     since: None,
                     oldest: order_oldest(),
                     longest: None,
+                    charged: (0, 0),
+                    staged_peak: 0,
                 }),
                 work: Condvar::new(),
                 finished: Condvar::new(),
@@ -1031,6 +1038,315 @@ fn cost(request: &Request) -> u64 {
     read + u64::from(request.destination_size) * per_byte / 1000
 }
 
+/// A census of requests that bring the same bytes again
+/// (`VICTORY_DSTORAGE_REPEATS=1`, read once; off: one load of a flag a
+/// request). Every finished request is keyed by (file object, offset in the
+/// file, source length), a memory source by (its address, length); a map of
+/// keys to when each was last done, how often and its size is kept for the
+/// run. Every 5 s a line per kind (compressed: zlib and/or BCPack; plain
+/// reads; memory sources) gives the last 5 s and the totals since the start:
+/// streams and MB (destination bytes), of them done before in this run by
+/// time since their last time (under 2 s, 2-10 s, 10-60 s, over 60 s),
+/// those that went to the same destination as last time, distinct streams
+/// and their MB, what least-recently-used caches of 256 MB, 512 MB, 1 GB and
+/// 2 GB of the destination bytes would have served, and for compressed ones
+/// the five files with the most MB done again. The last line of a run is its
+/// total.
+mod repeats {
+    use std::collections::{BTreeMap, HashMap};
+    use std::sync::{LazyLock, Mutex, OnceLock};
+
+    use super::{BCPACK, MEMORY_SOURCE, Request, ZLIB};
+
+    pub(super) fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            let on = std::env::var("VICTORY_DSTORAGE_REPEATS").is_ok_and(|v| v.trim() == "1");
+            if on {
+                tracing::info!("dstorage: VICTORY_DSTORAGE_REPEATS=1: a census of requests that bring the same bytes again, a line every 5 s");
+            }
+            on
+        })
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+    struct Key {
+        file: usize,
+        offset: u64,
+        len: u32,
+    }
+
+    struct Seen {
+        last_ms: u32,
+        times: u32,
+        size: u32,
+        destination: usize,
+    }
+
+    /// Bytes a key and its [`Seen`] take in the map, with the map's own
+    /// share (one control byte, filled to 7/8 at most).
+    const ENTRY_BYTES: usize = (std::mem::size_of::<Key>() + std::mem::size_of::<Seen>() + 1) * 8 / 7;
+
+    const CACHES: [u64; 4] = [256 << 20, 512 << 20, 1 << 30, 2 << 30];
+    /// Upper edges of the time-since-last buckets, in ms.
+    const BUCKETS: [u32; 3] = [2_000, 10_000, 60_000];
+
+    /// A least-recently-used cache of `cap` bytes, simulated: which keys it
+    /// would hold.
+    struct Lru {
+        cap: u64,
+        bytes: u64,
+        stamp: u64,
+        at: HashMap<Key, (u64, u32)>,
+        order: BTreeMap<u64, Key>,
+    }
+
+    impl Lru {
+        fn new(cap: u64) -> Lru {
+            Lru { cap, bytes: 0, stamp: 0, at: HashMap::new(), order: BTreeMap::new() }
+        }
+
+        /// Whether `key` would have come from the cache; then it is the
+        /// newest either way.
+        fn touch(&mut self, key: Key, size: u32) -> bool {
+            self.stamp += 1;
+            if let Some((stamp, kept)) = self.at.get_mut(&key) {
+                self.order.remove(stamp);
+                *stamp = self.stamp;
+                let hit = *kept == size;
+                self.bytes = self.bytes - u64::from(*kept) + u64::from(size);
+                *kept = size;
+                self.order.insert(self.stamp, key);
+                self.evict();
+                return hit;
+            }
+            if u64::from(size) <= self.cap {
+                self.at.insert(key, (self.stamp, size));
+                self.order.insert(self.stamp, key);
+                self.bytes += u64::from(size);
+                self.evict();
+            }
+            false
+        }
+
+        fn evict(&mut self) {
+            while self.bytes > self.cap {
+                let Some((_, key)) = self.order.pop_first() else { break };
+                if let Some((_, size)) = self.at.remove(&key) {
+                    self.bytes -= u64::from(size);
+                }
+            }
+        }
+    }
+
+    #[derive(Default, Clone, Copy)]
+    struct Tally {
+        streams: u64,
+        bytes: u64,
+        again: [(u64, u64); 4],
+        same_destination: (u64, u64),
+        cached: [u64; 4],
+    }
+
+    struct Kind {
+        name: &'static str,
+        seen: HashMap<Key, Seen>,
+        distinct_bytes: u64,
+        caches: [Lru; 4],
+        window: Tally,
+        total: Tally,
+        /// Bytes done again, by file.
+        files: HashMap<usize, u64>,
+    }
+
+    impl Kind {
+        fn new(name: &'static str) -> Kind {
+            Kind {
+                name,
+                seen: HashMap::new(),
+                distinct_bytes: 0,
+                caches: CACHES.map(Lru::new),
+                window: Tally::default(),
+                total: Tally::default(),
+                files: HashMap::new(),
+            }
+        }
+    }
+
+    struct Census {
+        started: std::time::Instant,
+        kinds: [Kind; 3],
+    }
+
+    static CENSUS: LazyLock<Mutex<Census>> = LazyLock::new(|| {
+        Mutex::new(Census {
+            started: std::time::Instant::now(),
+            kinds: [Kind::new("compressed"), Kind::new("plain"), Kind::new("memory source")],
+        })
+    });
+
+    /// Counts a finished request.
+    pub(super) fn note(request: &Request) {
+        let memory = request.options & MEMORY_SOURCE != 0;
+        let k = if memory {
+            2
+        } else if request.options & (ZLIB | BCPACK) != 0 {
+            0
+        } else {
+            1
+        };
+        let key = Key {
+            file: request.source as usize,
+            offset: if memory { 0 } else { request.offset },
+            len: request.source_size,
+        };
+        let size = request.destination_size;
+        let destination = request.destination as usize;
+        let mut census = CENSUS.lock().unwrap_or_else(|e| e.into_inner());
+        let now = census.started.elapsed().as_millis() as u32;
+        let kind = &mut census.kinds[k];
+        let bytes = u64::from(size);
+        let mut tally = Tally { streams: 1, bytes, ..Tally::default() };
+        match kind.seen.get_mut(&key) {
+            Some(seen) => {
+                let since = now.saturating_sub(seen.last_ms);
+                let bucket = BUCKETS.iter().position(|&edge| since < edge).unwrap_or(3);
+                tally.again[bucket] = (1, bytes);
+                if seen.destination == destination {
+                    tally.same_destination = (1, bytes);
+                }
+                seen.last_ms = now;
+                seen.times += 1;
+                seen.size = size;
+                seen.destination = destination;
+                *kind.files.entry(key.file).or_default() += bytes;
+            }
+            None => {
+                kind.seen.insert(key, Seen { last_ms: now, times: 1, size, destination });
+                kind.distinct_bytes += bytes;
+            }
+        }
+        for (i, cache) in kind.caches.iter_mut().enumerate() {
+            if cache.touch(key, size) {
+                tally.cached[i] = bytes;
+            }
+        }
+        for sum in [&mut kind.window, &mut kind.total] {
+            sum.streams += tally.streams;
+            sum.bytes += tally.bytes;
+            for b in 0..4 {
+                sum.again[b].0 += tally.again[b].0;
+                sum.again[b].1 += tally.again[b].1;
+                sum.cached[b] += tally.cached[b];
+            }
+            sum.same_destination.0 += tally.same_destination.0;
+            sum.same_destination.1 += tally.same_destination.1;
+        }
+    }
+
+    fn mb(bytes: u64) -> f64 {
+        bytes as f64 / 1e6
+    }
+
+    fn describe(t: &Tally) -> String {
+        let share = |b: u64| if t.bytes == 0 { 0.0 } else { b as f64 * 100.0 / t.bytes as f64 };
+        let again: (u64, u64) = t.again.iter().fold((0, 0), |a, x| (a.0 + x.0, a.1 + x.1));
+        let buckets: Vec<String> = ["<2 s", "2-10 s", "10-60 s", ">60 s"]
+            .iter()
+            .zip(&t.again)
+            .map(|(name, (n, b))| format!("{name} {n} / {:.1} MB ({:.1} %)", mb(*b), share(*b)))
+            .collect();
+        let caches: Vec<String> = ["256 MB", "512 MB", "1 GB", "2 GB"]
+            .iter()
+            .zip(&t.cached)
+            .map(|(name, b)| format!("{name} {:.1} MB ({:.1} %)", mb(*b), share(*b)))
+            .collect();
+        format!(
+            "{} streams, {:.1} MB; again {} streams, {:.1} MB ({:.1} %): {}; again to the same destination {} streams, {:.1} MB; \
+             LRU caches would have served {}",
+            t.streams,
+            mb(t.bytes),
+            again.0,
+            mb(again.1),
+            share(again.1),
+            buckets.join(", "),
+            t.same_destination.0,
+            mb(t.same_destination.1),
+            caches.join(", ")
+        )
+    }
+
+    /// The census lines (after the 5-second summary, `seconds` long).
+    pub(super) fn line(seconds: f64) {
+        let mut census = CENSUS.lock().unwrap_or_else(|e| e.into_inner());
+        let entries: usize = census.kinds.iter().map(|k| k.seen.len()).sum();
+        let names = super::WALLS_FILES.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let name = |file: usize| {
+            names
+                .iter()
+                .find(|(f, _)| *f == file)
+                .map_or_else(|| format!("{file:#x}"), |(_, n)| n.rsplit(['\\', '/']).next().unwrap_or(n).to_string())
+        };
+        for kind in &mut census.kinds {
+            if kind.total.streams == 0 {
+                continue;
+            }
+            let window = std::mem::take(&mut kind.window);
+            let top = if kind.name == "compressed" {
+                let mut files: Vec<(usize, u64)> = kind.files.iter().map(|(&f, &b)| (f, b)).collect();
+                files.sort_by_key(|e| std::cmp::Reverse(e.1));
+                let list: Vec<String> = files.iter().take(5).map(|&(f, b)| format!("{} {:.1} MB", name(f), mb(b))).collect();
+                format!("; files with the most MB again: {}", list.join(", "))
+            } else {
+                String::new()
+            };
+            let more: u32 = kind.seen.values().map(|s| s.times.saturating_sub(1)).max().unwrap_or(0);
+            tracing::info!(
+                "dstorage: repeats, {}: last {seconds:.1} s: {}",
+                kind.name,
+                describe(&window)
+            );
+            tracing::info!(
+                "dstorage: repeats, {}, since the start: {}; distinct {} streams, {:.1} MB; most times one stream came again {more}{top}",
+                kind.name,
+                describe(&kind.total),
+                kind.seen.len(),
+                mb(kind.distinct_bytes),
+            );
+        }
+        let caches: usize = census.kinds.iter().flat_map(|k| k.caches.iter()).map(|c| c.at.len()).sum();
+        tracing::info!(
+            "dstorage: repeats census holds {entries} streams (about {:.1} MB) and {caches} cache entries (about {:.1} MB)",
+            mb((entries * ENTRY_BYTES) as u64),
+            // A cache entry: the map's key and value plus the order's node share.
+            mb((caches * 96) as u64)
+        );
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// The simulated cache keeps the newest keys up to its bytes.
+        #[test]
+        fn the_lru_keeps_the_newest_bytes() {
+            let key = |offset| Key { file: 1, offset, len: 10 };
+            let mut lru = Lru::new(100);
+            assert!(!lru.touch(key(0), 40));
+            assert!(!lru.touch(key(1), 40));
+            assert!(lru.touch(key(0), 40));
+            // 0 is newer than 1 now: 1 goes for 2.
+            assert!(!lru.touch(key(2), 40));
+            assert!(lru.touch(key(0), 40));
+            assert!(!lru.touch(key(1), 40));
+            assert!(lru.bytes <= 100);
+            // Larger than the whole cache: never kept.
+            assert!(!lru.touch(key(3), 101));
+            assert!(!lru.touch(key(3), 101));
+        }
+    }
+}
+
 fn work(scheduler: &'static Scheduler) {
     if workers_below() {
         // SAFETY: this thread's own priority.
@@ -1055,6 +1371,9 @@ fn work(scheduler: &'static Scheduler) {
         let reading = victory_gpu::timeline::span("streaming: a request");
         READ_NS.set(0);
         let result = execute(&job.request);
+        if result.is_ok() && repeats::on() {
+            repeats::note(&job.request);
+        }
         let read_ns = READ_NS.get();
         reading.end();
         walls_request(&job.request, &result, started);
@@ -1131,6 +1450,9 @@ impl Lanes {
                 };
                 format!("{:.1} ms ({:.1} reading), {kind}, {} KB", took.as_secs_f64() * 1e3, read_ns as f64 / 1e6, size >> 10)
             });
+            // BC7 blocks BCPack made, per mode 0-7, and those whose indices
+            // built on a dictionary entry (`VICTORY_BCPACK_BC7`).
+            let bc7 = bcpack::take_bc7_counts();
             tracing::info!(
                 requests = *requests,
                 per_s = format_args!("{:.0}", *requests as f64 / elapsed.as_secs_f64()),
@@ -1147,12 +1469,25 @@ impl Lanes {
                 queued_with_idle_workers_ms = std::mem::take(&mut self.queued_idle_us) / 1000,
                 bcpack_mb = self.bcpack.0 / 1_000_000,
                 bcpack_workers = format_args!("{:.2}", self.bcpack.1.as_secs_f64() / elapsed.as_secs_f64()),
+                bc7_blocks = bc7.total(),
+                bc7_by_mode = format_args!("{:?}", bc7.modes),
+                bc7_from_dictionary = bc7.from_dictionary,
+                staging_charged_mb = format_args!("{:.1}", self.charged.0 as f64 / 1e6),
+                staging_intermediate_mb = format_args!("{:.1}", self.charged.1 as f64 / 1e6),
+                staging_peak_mb = format_args!("{:.1}", self.staged_peak as f64 / 1e6),
+                staging_limit_mb = format_args!("{:.1}", self.staging as f64 / 1e6),
                 waiting,
                 "dstorage: last {:.1} s",
                 elapsed.as_secs_f64()
             );
+            inflate_line(*requests, elapsed.as_secs_f64());
+            if repeats::on() {
+                repeats::line(elapsed.as_secs_f64());
+            }
             self.done = Default::default();
             self.bcpack = Default::default();
+            self.charged = (0, 0);
+            self.staged_peak = self.staged;
             self.since = None;
         }
     }
@@ -1191,6 +1526,9 @@ impl Lanes {
         lane.reads.pop_front();
         lane.running.insert(seq);
         self.staged += staging;
+        self.staged_peak = self.staged_peak.max(self.staged);
+        self.charged.0 += staging;
+        self.charged.1 += staging - staging_bytes_with(&request, false);
         let size = u64::from(request.destination_size.max(request.source_size)).max(1);
         self.now = self.clock[class];
         self.clock[class] += size * COST[class];
@@ -1360,14 +1698,46 @@ impl Lane {
 
 /// Staging bytes a request holds while it runs: what it buffers between
 /// the file and the destination. Raw reads go straight to their
-/// destination, memory sources need none (as on the console).
+/// destination, memory sources need none (as on the console). With
+/// [`gate_bounce`] also zlib's output for BCPack.
 fn staging_bytes(request: &Request) -> u64 {
+    staging_bytes_with(request, gate_bounce())
+}
+
+/// [`staging_bytes`]; `intermediate`: a zlib-then-BCPack request is charged
+/// its `intermediate_size` as well (file or memory source), the inflated
+/// bytes it holds beside its source while BCPack reads them. Plain file
+/// reads are not charged, unlike larp's: ours read in place, without the
+/// bounce buffer larp gives each one.
+fn staging_bytes_with(request: &Request, intermediate: bool) -> u64 {
     let buffered = request.options & (ZLIB | BCPACK | PAGE_DESTINATION) != 0;
-    if buffered && request.options & MEMORY_SOURCE == 0 {
+    let source = if buffered && request.options & MEMORY_SOURCE == 0 {
         u64::from(request.source_size)
     } else {
         0
-    }
+    };
+    let two_stages = request.options & ZLIB != 0 && request.options & BCPACK != 0;
+    source + if intermediate && two_stages { u64::from(request.intermediate_size) } else { 0 }
+}
+
+/// `VICTORY_STORAGE_GATE_BOUNCE=1`: the staging gate also charges the
+/// buffer zlib inflates into before BCPack (larp af51f8f by yyc160,
+/// modified), so bursts of two-stage requests hold at most the staging
+/// buffer's worth in both buffers together. Off by default: only the
+/// source counts, as before. Read once; the 5 s summary line tells what was
+/// charged (`staging_charged_mb`, `staging_intermediate_mb`) and the most
+/// held at once (`staging_peak_mb`).
+fn gate_bounce() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_STORAGE_GATE_BOUNCE").is_ok_and(|v| v.trim() == "1");
+        tracing::info!(
+            "dstorage: the staging gate charges {} (VICTORY_STORAGE_GATE_BOUNCE={})",
+            if on { "sources and zlib's output for BCPack" } else { "sources only, as before" },
+            u8::from(on)
+        );
+        on
+    })
 }
 
 /// Ends a queue: what was not started is dropped, and this waits for the
@@ -1901,10 +2271,256 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     Ok(())
 }
 
+/// The workers' fast path (`VICTORY_DSTORAGE_FAST`, read once): unset or
+/// `1` (on by default since r32i), libdeflate's whole-buffer inflater,
+/// straight into the destination, and each worker's buffers kept
+/// ([`request_buffer`]); `0`, as before (zlib-rs's streaming inflater, a
+/// buffer made for every request that needs one); `audit`, the fast path
+/// with every stream inflated by zlib-rs as well and the bytes compared
+/// ([`audit_inflate`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Fast {
+    Off,
+    On,
+    Audit,
+}
+
+fn fast() -> Fast {
+    static FAST: OnceLock<Fast> = OnceLock::new();
+    *FAST.get_or_init(|| {
+        let fast = fast_of(std::env::var("VICTORY_DSTORAGE_FAST").ok().as_deref());
+        // The first inflate line's rate counts from here.
+        counts_per_ms();
+        tracing::info!(
+            "dstorage: VICTORY_DSTORAGE_FAST={}: {}",
+            match fast {
+                Fast::Off => "0",
+                Fast::On => "1",
+                Fast::Audit => "audit",
+            },
+            match fast {
+                Fast::Off => "zlib-rs streaming inflate, a buffer made per request, as before",
+                Fast::On => "libdeflate whole-buffer inflate, workers' buffers kept",
+                Fast::Audit => "libdeflate whole-buffer inflate, workers' buffers kept, every stream inflated by zlib-rs too and compared",
+            }
+        );
+        fast
+    })
+}
+
+/// [`Fast`] for a value of `VICTORY_DSTORAGE_FAST`: `0` the old path,
+/// `audit` the audit, anything else (unset included) the fast path.
+fn fast_of(value: Option<&str>) -> Fast {
+    match value.map(str::trim) {
+        Some("0") => Fast::Off,
+        Some("audit") => Fast::Audit,
+        _ => Fast::On,
+    }
+}
+
+/// Counts for the inflate line beside the 5-second summary ([`inflate_line`]):
+/// streams, bytes out and processor time (thread cycle counts,
+/// [`thread_cycles`]) of the inflater that writes the destination; buffers
+/// made for requests and their bytes; and in the audit blocks compared, of
+/// them different, shorter than their destination, failed (both), and
+/// zlib-rs's processor time and bytes.
+mod inflate_stats {
+    use std::sync::atomic::AtomicU64;
+    pub(super) static STREAMS: AtomicU64 = AtomicU64::new(0);
+    pub(super) static BYTES: AtomicU64 = AtomicU64::new(0);
+    pub(super) static NS: AtomicU64 = AtomicU64::new(0);
+    pub(super) static BUFFERS: AtomicU64 = AtomicU64::new(0);
+    pub(super) static BUFFER_BYTES: AtomicU64 = AtomicU64::new(0);
+    pub(super) static AUDITED: AtomicU64 = AtomicU64::new(0);
+    pub(super) static DIFFERENT: AtomicU64 = AtomicU64::new(0);
+    pub(super) static SHORT: AtomicU64 = AtomicU64::new(0);
+    pub(super) static FAILED: AtomicU64 = AtomicU64::new(0);
+    pub(super) static OLD_NS: AtomicU64 = AtomicU64::new(0);
+    pub(super) static OLD_BYTES: AtomicU64 = AtomicU64::new(0);
+    /// Since the start: blocks compared and different.
+    pub(super) static AUDITED_ALL: AtomicU64 = AtomicU64::new(0);
+    pub(super) static DIFFERENT_ALL: AtomicU64 = AtomicU64::new(0);
+}
+
+/// A buffer was made for a request (`bytes` of it zeroed by the allocator).
+fn buffer_made(bytes: usize) {
+    inflate_stats::BUFFERS.fetch_add(1, Ordering::Relaxed);
+    inflate_stats::BUFFER_BYTES.fetch_add(bytes as u64, Ordering::Relaxed);
+}
+
+/// Runs `f` on `len` bytes for a destination written through a buffer
+/// (pages that are not one run: [`into_pages`], `soft::Behind::write`).
+/// What they hold is left from before; `f` writes what it uses. Without
+/// [`fast`] a buffer made for the request, as before (a heap call and its
+/// zeroing each time); with it the worker's kept one ([`scratch`]).
+pub(crate) fn request_buffer<R>(len: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
+    thread_local! {
+        static DESTINATION: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    }
+    if fast() == Fast::Off {
+        buffer_made(len);
+        return f(&mut vec![0; len]);
+    }
+    scratch(&DESTINATION, len, f)
+}
+
 /// Inflates a zlib stream into `out`, returning the bytes written. A stream
 /// that ends short of `out` passes: the title's chunks fill it exactly, and
-/// nothing says that is required.
+/// nothing says that is required. By [`fast`]: zlib-rs as before, or
+/// libdeflate (with zlib-rs beside it in the audit).
 fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+    let started = thread_cycles();
+    let fast = fast();
+    let result = if fast == Fast::Off { inflate_zlib_rs(source, out) } else { inflate_libdeflate(source, out) };
+    let cycles = thread_cycles() - started;
+    inflate_stats::STREAMS.fetch_add(1, Ordering::Relaxed);
+    inflate_stats::NS.fetch_add(cycles, Ordering::Relaxed);
+    if let Ok(n) = result {
+        inflate_stats::BYTES.fetch_add(n as u64, Ordering::Relaxed);
+    }
+    if fast == Fast::Audit {
+        audit_inflate(source, out, result);
+    }
+    result
+}
+
+/// [`inflate`] by libdeflate, which inflates a whole stream in one call
+/// straight into `out` (no window kept beside it, nothing allocated). The
+/// same answers as [`inflate_zlib_rs`]: the bytes inflated, or
+/// `INVALID_DATA` for a stream that is bad, ends early, fails its Adler-32
+/// or does not fit; bytes after the stream's end are ignored.
+fn inflate_libdeflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+    thread_local! {
+        static INFLATE: RefCell<libdeflater::Decompressor> = RefCell::new(libdeflater::Decompressor::new());
+    }
+    INFLATE.with_borrow_mut(|state| state.zlib_decompress(source, out)).map_err(|e| {
+        tracing::debug!(%e, "dstorage: zlib stream");
+        INVALID_DATA
+    })
+}
+
+/// Inflates `source` with zlib-rs too, into this worker's kept buffer, and
+/// compares with what libdeflate gave (`result`, its bytes in `out`): the
+/// answers and every byte inflated must be the same. Bytes of `out` past a
+/// stream that ends short are not compared (each inflater may leave its
+/// own there; counted as short).
+fn audit_inflate(source: &[u8], out: &[u8], result: Result<usize, HRESULT>) {
+    thread_local! {
+        static SIDE: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    }
+    SIDE.with_borrow_mut(|side| {
+        if side.len() < out.len() {
+            side.resize(out.len(), 0);
+        }
+        let side = &mut side[..out.len()];
+        let started = thread_cycles();
+        let old = inflate_zlib_rs(source, side);
+        inflate_stats::OLD_NS.fetch_add(thread_cycles() - started, Ordering::Relaxed);
+        let first_different = match (result, old) {
+            (Ok(a), Ok(b)) if a == b => {
+                inflate_stats::OLD_BYTES.fetch_add(b as u64, Ordering::Relaxed);
+                if a < out.len() {
+                    inflate_stats::SHORT.fetch_add(1, Ordering::Relaxed);
+                }
+                out[..a].iter().zip(&side[..a]).position(|(x, y)| x != y)
+            }
+            (Err(a), Err(b)) if a == b => {
+                inflate_stats::FAILED.fetch_add(1, Ordering::Relaxed);
+                None
+            }
+            _ => Some(usize::MAX),
+        };
+        inflate_stats::AUDITED.fetch_add(1, Ordering::Relaxed);
+        inflate_stats::AUDITED_ALL.fetch_add(1, Ordering::Relaxed);
+        if let Some(at) = first_different {
+            inflate_stats::DIFFERENT.fetch_add(1, Ordering::Relaxed);
+            let n = inflate_stats::DIFFERENT_ALL.fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 16 || n.is_power_of_two() {
+                tracing::warn!(
+                    n,
+                    source = source.len(),
+                    destination = out.len(),
+                    libdeflate = ?result,
+                    zlib_rs = ?old,
+                    first_different_byte = (at != usize::MAX).then_some(at),
+                    "dstorage: audit: libdeflate and zlib-rs inflated a stream differently"
+                );
+            }
+        }
+    });
+}
+
+/// This thread's processor time so far, in the processor's time-stamp
+/// counts (`QueryThreadCycleTime`): time on a processor only, not the time
+/// a below-normal worker stands preempted.
+fn thread_cycles() -> u64 {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn QueryThreadCycleTime(thread: isize, cycles: *mut u64) -> i32;
+        fn GetCurrentThread() -> isize;
+    }
+    let mut cycles = 0;
+    // SAFETY: this thread's pseudo handle and a place for the count.
+    unsafe { QueryThreadCycleTime(GetCurrentThread(), &mut cycles) };
+    cycles
+}
+
+/// Time-stamp counts a millisecond, measured over the time between two
+/// inflate lines (the first line uses the time since the process started
+/// counting here).
+fn counts_per_ms() -> f64 {
+    static LAST: Mutex<Option<(std::time::Instant, u64)>> = Mutex::new(None);
+    // SAFETY: reading the time-stamp counter has no preconditions on x86-64.
+    let now = (std::time::Instant::now(), unsafe { core::arch::x86_64::_rdtsc() });
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let rate = match *last {
+        Some((t, c)) if now.0 > t => (now.1 - c) as f64 / (now.0 - t).as_secs_f64() / 1e3,
+        _ => 0.0,
+    };
+    *last = Some(now);
+    rate
+}
+
+/// The inflate line beside the 5-second summary (`requests` in `seconds`).
+fn inflate_line(requests: u64, seconds: f64) {
+    use inflate_stats as s;
+    let take = |a: &AtomicU64| a.swap(0, Ordering::Relaxed);
+    let (streams, bytes, ns) = (take(&s::STREAMS), take(&s::BYTES), take(&s::NS));
+    let (buffers, buffer_bytes) = (take(&s::BUFFERS), take(&s::BUFFER_BYTES));
+    let (audited, different, short, failed) = (take(&s::AUDITED), take(&s::DIFFERENT), take(&s::SHORT), take(&s::FAILED));
+    let (old_ns, old_bytes) = (take(&s::OLD_NS), take(&s::OLD_BYTES));
+    // (Counts, not nanoseconds: processor milliseconds by the measured rate.)
+    let rate = counts_per_ms();
+    let ms_per_mb = |counts: u64, bytes: u64| if bytes == 0 || rate == 0.0 { 0.0 } else { counts as f64 / rate / (bytes as f64 / 1e6) };
+    let audit = if fast() == Fast::Audit {
+        format!(
+            "; audit: {audited} blocks compared ({} since the start), {different} different ({} since the start), \
+             {short} shorter than their destination, {failed} failed in both; zlib-rs beside it {:.3} ms per MB",
+            s::AUDITED_ALL.load(Ordering::Relaxed),
+            s::DIFFERENT_ALL.load(Ordering::Relaxed),
+            ms_per_mb(old_ns, old_bytes)
+        )
+    } else {
+        String::new()
+    };
+    tracing::info!(
+        "dstorage: inflate (VICTORY_DSTORAGE_FAST={}) last {seconds:.1} s: {streams} streams, {:.1} MB out ({:.1} MB/s), \
+         {:.3} processor-ms per MB (thread cycle time); buffers made for requests {buffers} ({:.3} per request, {:.1} MB){audit}",
+        match fast() {
+            Fast::Off => "0",
+            Fast::On => "1",
+            Fast::Audit => "audit",
+        },
+        bytes as f64 / 1e6,
+        bytes as f64 / 1e6 / seconds.max(1e-9),
+        ms_per_mb(ns, bytes),
+        buffers as f64 / requests.max(1) as f64,
+        buffer_bytes as f64 / 1e6,
+    );
+}
+
+/// [`inflate`] by zlib-rs's streaming inflater, as before.
+fn inflate_zlib_rs(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     thread_local! {
         static INFLATE: std::cell::RefCell<zlib_rs::Inflate> =
             std::cell::RefCell::new(zlib_rs::Inflate::new(true, 15));
@@ -1969,7 +2585,14 @@ fn bcpack_tables() -> Result<&'static Tables, HRESULT> {
 /// The tables VIctory ships with.
 #[cfg(not(test))]
 fn load_bcpack_tables() -> Result<Tables, String> {
-    Tables::builtin().map_err(|e| format!("the built-in BCPack tables: {e}"))
+    let tables = Tables::builtin().map_err(|e| format!("the built-in BCPack tables: {e}"))?;
+    tracing::info!(
+        reading = tables.bc7_reading(),
+        "dstorage: BCPack BC7 dictionary indices read the {} way (VICTORY_BCPACK_BC7=new: all 32 words, pixel 0 first, as larp 7aecddd; \
+         otherwise the first word skipped, as before)",
+        tables.bc7_reading()
+    );
+    Ok(tables)
 }
 
 /// Tests decode streams made against tables of their own, from this folder.
@@ -2030,11 +2653,56 @@ fn scratch<R>(buffer: &'static std::thread::LocalKey<RefCell<Vec<u8>>>, len: usi
     buffer.with(|cell| match cell.try_borrow_mut() {
         Ok(mut kept) if len <= SCRATCH_KEPT => {
             if kept.len() < len {
+                if kept.capacity() < len {
+                    buffer_made(len);
+                }
                 kept.resize(len, 0);
             }
-            f(&mut kept[..len])
+            let done = f(&mut kept[..len]);
+            // With `VICTORY_DSTORAGE_SCRATCH_KEEP_MB`: a buffer grown past it
+            // is let go after the request.
+            let most = scratch_keep();
+            if most != 0 && kept.capacity() > most {
+                let bytes = kept.capacity();
+                *kept = Vec::new();
+                if SCRATCH_LET_GO.fetch_add(1, Ordering::Relaxed) == 0 {
+                    tracing::info!(
+                        "dstorage: a worker's scratch buffer of {} KiB let go after its request (VICTORY_DSTORAGE_SCRATCH_KEEP_MB={}); \
+                         later ones are not logged",
+                        bytes >> 10,
+                        most >> 20
+                    );
+                }
+            }
+            done
         }
-        _ => f(&mut vec![0; len]),
+        _ => {
+            buffer_made(len);
+            f(&mut vec![0; len])
+        }
+    })
+}
+
+/// Workers' scratch buffers let go after a request ([`scratch_keep`]),
+/// since the start.
+static SCRATCH_LET_GO: AtomicU64 = AtomicU64::new(0);
+
+/// The most bytes of a worker's scratch buffer kept between requests
+/// (`VICTORY_DSTORAGE_SCRATCH_KEEP_MB`; 0, the default: as before, each kept
+/// at the size it grew to, up to the 16 MiB of the largest request that
+/// uses one). Each worker has two (a file's bytes and zlib's output for
+/// BCPack), so up to 32 MiB a worker stays allocated once a big request has
+/// been through it. With N, one grown past N MiB is let go after its
+/// request. Read once.
+fn scratch_keep() -> usize {
+    static MOST: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        let mb = std::env::var("VICTORY_DSTORAGE_SCRATCH_KEEP_MB").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0);
+        tracing::info!(
+            "dstorage: workers' scratch buffers (VICTORY_DSTORAGE_SCRATCH_KEEP_MB={mb}): {}",
+            if mb == 0 { "kept at the size they grew to, up to 16 MiB each, as before".to_string() } else { format!("let go after a request once over {mb} MiB") }
+        );
+        mb << 20
     })
 }
 
@@ -2136,12 +2804,15 @@ fn into_destination(
         #[cfg(feature = "diagnostics")]
         victory_gpu::title_memory_landed(request.destination as usize, len);
         // Again now that the bytes are there: a texture looked at in between
-        // was uploaded without them (`xmem::pages_written`).
+        // was uploaded without them (`xmem::pages_written`). Told as
+        // DirectStorage's (`VICTORY_SYNC_TELL_COUNT`, `VICTORY_SYNC_TELL`).
+        let telling = victory_gpu::title_memory_telling(request.destination as usize, len);
         if super::xmem::stream_notice() {
             victory_gpu::kernel_will_write(request.destination as usize, len);
         } else {
             victory_gpu::title_memory_written(request.destination as usize, len, false);
         }
+        drop(telling);
         return filled;
     }
     let offset = (request.page_offset & 0xffff) as usize;
@@ -2185,8 +2856,19 @@ fn into_pages(
         super::xmem::pages_written(pages, offset, len);
         return filled;
     }
-    let mut data = vec![0; len];
-    let n = fill(&mut data)?;
+    // A buffer made for the request, or the worker's kept one (`VICTORY_DSTORAGE_FAST`).
+    request_buffer(len, |data| into_pages_through(pages, offset, len, data, fill))
+}
+
+/// [`into_pages`] through `data` (`len` bytes), for pages that are not one run.
+fn into_pages_through(
+    pages: &[usize],
+    offset: usize,
+    len: usize,
+    data: &mut [u8],
+    mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
+) -> Result<(), HRESULT> {
+    let n = fill(data)?;
     // A page the title has just made, or a view the host refuses for a moment (commit
     // or address space short while a load maps many at once), can come right a little
     // later: tried again before the request fails (`VICTORY_DSTORAGE_RETRIES`, default 12,
@@ -2782,6 +3464,8 @@ mod tests {
             since: None,
             oldest: false,
             longest: None,
+            charged: (0, 0),
+            staged_peak: 0,
         }
     }
 
@@ -2980,6 +3664,35 @@ mod tests {
         assert!(l.start().is_none());
         l.finish(&second, Ok(()));
         assert!(l.start().is_some());
+    }
+
+    /// `VICTORY_STORAGE_GATE_BOUNCE=1` charges zlib-then-BCPack requests
+    /// their inflated bytes too, from a file or from memory; nothing else
+    /// changes. The summary's peak and charged bytes follow the starts.
+    #[test]
+    fn the_gate_can_charge_zlib_output_for_bcpack() {
+        let mut base = request(0, std::ptr::null_mut(), 64 << 20, std::ptr::null(), 0, 8 << 20);
+        base.intermediate_size = 24 << 20;
+        let size = |options, intermediate| staging_bytes_with(&Request { options, ..base }, intermediate);
+        for intermediate in [false, true] {
+            let extra = if intermediate { 24 << 20 } else { 0 };
+            assert_eq!(size(0, intermediate), 0, "a plain file read lands in place");
+            assert_eq!(size(MEMORY_SOURCE, intermediate), 0);
+            assert_eq!(size(ZLIB, intermediate), 8 << 20);
+            assert_eq!(size(7 << 1, intermediate), 8 << 20);
+            assert_eq!(size(PAGE_DESTINATION, intermediate), 8 << 20);
+            assert_eq!(size(ZLIB | 7 << 1, intermediate), (8 << 20) + extra);
+            assert_eq!(size(MEMORY_SOURCE | ZLIB | 7 << 1, intermediate), extra);
+        }
+        let mut l = lanes(200);
+        l.lanes.insert(0, Lane::new(0, 64));
+        read(&mut l, 0, ZLIB, 60);
+        read(&mut l, 0, ZLIB, 70);
+        l.submit(0, false);
+        let first = l.start().unwrap();
+        l.start().unwrap();
+        l.finish(&first, Ok(()));
+        assert_eq!((l.staged, l.staged_peak, l.charged.0), (70, 130, 130));
     }
 
     #[test]
@@ -3204,6 +3917,14 @@ mod tests {
 
     #[test]
     fn zlib_inflate_handles_short_exact_empty_and_bad_streams() {
+        for inflate in [inflate as Inflater, inflate_zlib_rs, inflate_libdeflate] {
+            short_exact_empty_and_bad(inflate);
+        }
+    }
+
+    type Inflater = fn(&[u8], &mut [u8]) -> Result<usize, HRESULT>;
+
+    fn short_exact_empty_and_bad(inflate: Inflater) {
         let plain = pattern(65_537);
         let packed = compress_zlib(&plain);
 
@@ -3259,6 +3980,203 @@ mod tests {
         assert_eq!(out, plain);
     }
 
+    /// Data shaped like the title's streams (made here, none of the title's
+    /// own): vertex-like floats, index-like runs, block-compressed texture-like
+    /// words, text, zeros and incompressible bytes, at `size`.
+    fn shaped(kind: usize, size: usize, seed: u64) -> Vec<u8> {
+        let mut state = seed | 1;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut data = vec![0u8; size];
+        match kind {
+            0 => {
+                for (k, c) in data.chunks_mut(4).enumerate() {
+                    let f = ((k % 97) as f32 * 0.37 + (next() % 8) as f32 * 0.001).to_le_bytes();
+                    c.copy_from_slice(&f[..c.len()]);
+                }
+            }
+            1 => {
+                for (k, c) in data.chunks_mut(2).enumerate() {
+                    let x = ((k / 3) as u16).wrapping_add((next() % 4) as u16).to_le_bytes();
+                    c.copy_from_slice(&x[..c.len()]);
+                }
+            }
+            2 => {
+                for c in data.chunks_mut(8) {
+                    let x = (next() & 0x0f0f_0f0f_ffff_00ff).to_le_bytes();
+                    c.copy_from_slice(&x[..c.len()]);
+                }
+            }
+            3 => {
+                let words: [&[u8]; 6] = [b"vertex ", b"index ", b"texture ", b"<mip level=", b"\"/>\n", b"0.000 "];
+                let mut at = 0;
+                while at < size {
+                    let w = words[(next() % 6) as usize];
+                    let n = w.len().min(size - at);
+                    data[at..at + n].copy_from_slice(&w[..n]);
+                    at += n;
+                }
+            }
+            4 => {}
+            // Incompressible: the encoder stores most of it.
+            _ => data.iter_mut().for_each(|b| *b = next() as u8),
+        }
+        data
+    }
+
+    /// Streams of several encoders and levels (zlib-rs 0 to 9, libdeflate 1
+    /// and 12) for `plain`.
+    fn streams(plain: &[u8]) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        for level in [0, 1, 6, 9] {
+            let mut buf = vec![0u8; zlib_rs::compress_bound(plain.len())];
+            let (packed, rc) = zlib_rs::compress_slice(&mut buf, plain, zlib_rs::DeflateConfig::new(level));
+            assert_eq!(rc, zlib_rs::ReturnCode::Ok);
+            out.push(packed.to_vec());
+        }
+        for level in [1, 12] {
+            let mut c = libdeflater::Compressor::new(libdeflater::CompressionLvl::new(level).unwrap());
+            let mut buf = vec![0u8; c.zlib_compress_bound(plain.len())];
+            let n = c.zlib_compress(plain, &mut buf).unwrap();
+            buf.truncate(n);
+            out.push(buf);
+        }
+        out
+    }
+
+    /// libdeflate inflates every stream as zlib-rs does: the same answer and
+    /// the same bytes, into a destination that fits exactly, one that is
+    /// larger, and one a byte short; with bytes after the stream.
+    #[test]
+    fn libdeflate_inflates_as_zlib_rs() {
+        let mut compared = 0;
+        for size in [0, 1, 255, 4096, 65_536, 65_537, 300_000, (1 << 20) + 3] {
+            for kind in 0..6 {
+                let plain = shaped(kind, size, (size * 31 + kind) as u64);
+                for packed in streams(&plain) {
+                    let mut tail = packed.clone();
+                    tail.extend_from_slice(&[0x5a; 13]);
+                    for source in [&packed, &tail] {
+                        for room in [size, size + 100, size.saturating_sub(1)] {
+                            let (mut a, mut b) = (vec![0x11u8; room], vec![0x22u8; room]);
+                            let old = inflate_zlib_rs(source, &mut a);
+                            let new = inflate_libdeflate(source, &mut b);
+                            assert_eq!(new, old, "size {size} kind {kind} room {room}");
+                            if let Ok(n) = old {
+                                assert_eq!(n, size);
+                                assert!(a[..n] == b[..n] && b[..n] == plain[..], "size {size} kind {kind}");
+                            } else {
+                                assert!(room < size, "size {size} kind {kind} room {room}");
+                            }
+                            compared += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(compared > 1000);
+    }
+
+    /// A stream cut anywhere, or with a byte changed, fails in both
+    /// inflaters alike (both `INVALID_DATA`, or both the same bytes when a
+    /// changed byte still makes a valid stream).
+    #[test]
+    fn libdeflate_fails_as_zlib_rs() {
+        for (kind, size) in [(0, 70_000), (3, 20_000), (5, 5_000), (2, 1_000)] {
+            let plain = shaped(kind, size, 7 + kind as u64);
+            for packed in streams(&plain) {
+                let mut out = (vec![0u8; size], vec![0u8; size]);
+                // Every cut of short streams, a spread of them in long ones,
+                // and always the last eight bytes (the Adler-32 trailer).
+                let step = (packed.len() / 300).max(1);
+                let cuts = (0..packed.len()).step_by(step).chain(packed.len().saturating_sub(8)..packed.len());
+                for cut in cuts {
+                    let old = inflate_zlib_rs(&packed[..cut], &mut out.0);
+                    let new = inflate_libdeflate(&packed[..cut], &mut out.1);
+                    assert_eq!(old, Err(INVALID_DATA), "cut {cut} of {}", packed.len());
+                    assert_eq!(new, old, "cut {cut} of {}", packed.len());
+                }
+                // A byte changed: in the header, the first block, the middle and the trailer.
+                for at in [0, 1, 2, 3, packed.len() / 2, packed.len() - 4, packed.len() - 1] {
+                    for flip in [0x01, 0x80, 0xff] {
+                        let mut bad = packed.clone();
+                        bad[at] ^= flip;
+                        let old = inflate_zlib_rs(&bad, &mut out.0);
+                        let new = inflate_libdeflate(&bad, &mut out.1);
+                        assert_eq!(new, old, "byte {at} ^ {flip:#x} of {}", packed.len());
+                        if let Ok(n) = old {
+                            assert_eq!(out.0[..n], out.1[..n]);
+                        }
+                    }
+                }
+            }
+        }
+        // A preset dictionary (FDICT) is refused by both.
+        let mut dict = compress_zlib(b"abc");
+        let flg = (dict[1] & 0xc0) | 0x20;
+        let check = (31 - (u16::from(dict[0]) * 256 + u16::from(flg)) % 31) % 31;
+        dict[1] = flg | check as u8;
+        assert_eq!(u16::from_be_bytes([dict[0], dict[1]]) % 31, 0);
+        let mut out = [0u8; 16];
+        assert_eq!(inflate_zlib_rs(&dict, &mut out), Err(INVALID_DATA));
+        assert_eq!(inflate_libdeflate(&dict, &mut out), Err(INVALID_DATA));
+    }
+
+    /// `VICTORY_DSTORAGE_FAST`: on unless `0` (on by default since r32i).
+    #[test]
+    fn the_fast_path_is_on_unless_0() {
+        assert_eq!(fast_of(None), Fast::On);
+        assert_eq!(fast_of(Some("1")), Fast::On);
+        assert_eq!(fast_of(Some(" 0 ")), Fast::Off);
+        assert_eq!(fast_of(Some("audit")), Fast::Audit);
+    }
+
+    /// The audit counts a block whose bytes agree as compared, one whose
+    /// bytes or answer differ as different too.
+    #[test]
+    fn the_audit_counts_differences() {
+        let plain = shaped(0, 50_000, 3);
+        let packed = compress_zlib(&plain);
+        let mut out = vec![0u8; plain.len()];
+        let result = inflate_libdeflate(&packed, &mut out);
+        let (audited, different) = (inflate_stats::AUDITED_ALL.load(Ordering::Relaxed), inflate_stats::DIFFERENT_ALL.load(Ordering::Relaxed));
+        audit_inflate(&packed, &out, result);
+        assert!(inflate_stats::AUDITED_ALL.load(Ordering::Relaxed) > audited);
+        assert_eq!(inflate_stats::DIFFERENT_ALL.load(Ordering::Relaxed), different);
+        out[40_000] ^= 1;
+        audit_inflate(&packed, &out, result);
+        assert_eq!(inflate_stats::DIFFERENT_ALL.load(Ordering::Relaxed), different + 1);
+        out[40_000] ^= 1;
+        audit_inflate(&packed, &out, Err(INVALID_DATA));
+        assert_eq!(inflate_stats::DIFFERENT_ALL.load(Ordering::Relaxed), different + 2);
+    }
+
+    /// A destination written through a buffer gets the same bytes whether
+    /// the buffer is made for it or is a kept one holding older bytes.
+    #[test]
+    fn kept_destination_buffers_hold_only_what_is_written() {
+        thread_local! {
+            static KEPT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+        }
+        scratch(&KEPT, 1 << 20, |b| b.fill(0xee));
+        let plain = shaped(2, 200_000, 9);
+        let packed = compress_zlib(&plain);
+        let fresh = request_buffer(plain.len(), |data| {
+            let n = inflate_libdeflate(&packed, data).unwrap();
+            data[..n].to_vec()
+        });
+        let kept = scratch(&KEPT, plain.len(), |data| {
+            let n = inflate_libdeflate(&packed, data).unwrap();
+            data[..n].to_vec()
+        });
+        assert_eq!(fresh, plain);
+        assert_eq!(kept, plain);
+    }
+
     /// The source buffer a thread keeps comes back for the next request,
     /// at any size up to what it keeps; past that, or while in use, a fresh
     /// one stands in.
@@ -3301,6 +4219,9 @@ mod tests {
             let src = std::fs::read(&path).unwrap();
             let mut out = vec![0u8; len];
             assert_eq!(inflate(&src, &mut out), Ok(len), "{}", path.display());
+            let mut fast = vec![0u8; len];
+            assert_eq!(inflate_libdeflate(&src, &mut fast), Ok(len), "{}", path.display());
+            assert!(fast == out, "{}", path.display());
             samples.push((src, len));
         }
         assert!(!samples.is_empty());
@@ -3309,7 +4230,7 @@ mod tests {
         thread_local! {
             static KEPT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
         }
-        let mut best = [0f64; 3];
+        let mut best = [0f64; 4];
         for _ in 0..(64 << 20) / out + 3 {
             for (k, best) in best.iter_mut().enumerate() {
                 let started = Instant::now();
@@ -3325,23 +4246,28 @@ mod tests {
                             bytes.copy_from_slice(src);
                             let _ = inflate(&bytes, out);
                         }
-                        _ => scratch(&KEPT, src.len(), |bytes| {
+                        2 => scratch(&KEPT, src.len(), |bytes| {
                             bytes.copy_from_slice(src);
                             let _ = inflate(bytes, out);
                         }),
+                        // libdeflate (`VICTORY_DSTORAGE_FAST`).
+                        _ => {
+                            let _ = inflate_libdeflate(std::hint::black_box(src), out);
+                        }
                     }
                 }
                 *best = best.max(out as f64 / started.elapsed().as_secs_f64() / 1e6);
             }
         }
         println!(
-            "zlib: {} streams, {:.1} MB in, {:.1} MB out; MB out/s on one thread: inflating {:.0}, with a source buffer per request {:.0}, with the kept one {:.0}",
+            "zlib: {} streams, {:.1} MB in, {:.1} MB out; MB out/s on one thread: inflating {:.0}, with a source buffer per request {:.0}, with the kept one {:.0}; libdeflate {:.0}",
             samples.len(),
             src as f64 / 1e6,
             out as f64 / 1e6,
             best[0],
             best[1],
-            best[2]
+            best[2],
+            best[3]
         );
     }
 }

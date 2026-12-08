@@ -258,8 +258,11 @@ pub(crate) fn settle() {
             Some((own, _)) if part == Part::Lane => own,
             _ => &helpers,
         };
+        // (No sets, where the processors are all alike and the thread asked
+        // with `alike_note`: any processor.)
+        let at = if sets.is_empty() && alike_note() { null } else { sets.as_ptr() };
         // SAFETY: a handle kept open, and the system's own set ids.
-        unsafe { SetThreadSelectedCpuSets(thread as _, sets.as_ptr(), sets.len() as u32) };
+        unsafe { SetThreadSelectedCpuSets(thread as _, at, sets.len() as u32) };
         // (A thread beside the frame keeps what it has.)
         if part != Part::Beside {
             // SAFETY: as above.
@@ -321,8 +324,9 @@ fn ask(what: &str, from: u32) {
         // change while the title runs, and `settle` follows it)
         (fast_sets(&sets, false), sets.len())
     });
-    // All alike (or nothing known): nothing to ask for.
-    if fast.is_empty() {
+    // All alike (or nothing known): nothing to ask for. With `alike_note`
+    // the thread is still told its priority.
+    if fast.is_empty() && !alike_note() {
         return;
     }
     // SAFETY: our own thread; the handle stays open.
@@ -331,9 +335,45 @@ fn ask(what: &str, from: u32) {
         tracing::warn!(what, error = %std::io::Error::last_os_error(), "the thread could not be kept on the fast cores");
         return;
     }
-    ASKED.lock().unwrap_or_else(|e| e.into_inner()).push((thread as usize, part_of(what)));
+    let part = part_of(what);
+    ASKED.lock().unwrap_or_else(|e| e.into_inner()).push((thread as usize, part));
     settle();
-    tracing::info!(what, fast = fast.len(), of, "the thread is kept on the fast cores (VICTORY_FAST_CORES=0: not)");
+    if fast.is_empty() {
+        let priority = if part == Part::Beside { "left as it is".to_string() } else { priority_of(part, lane_priority()).to_string() };
+        tracing::info!(
+            what,
+            of,
+            priority = %priority,
+            "the processors are all alike: the thread is told its priority only, any processor (VICTORY_CORES_ALIKE_NOTE=1, \
+             VICTORY_LANE_PRIORITY)"
+        );
+    } else {
+        tracing::info!(what, fast = fast.len(), of, "the thread is kept on the fast cores (VICTORY_FAST_CORES=0: not)");
+    }
+}
+
+/// Whether a thread that asks for the fast cores is still told its priority
+/// where the processors are all alike (`VICTORY_CORES_ALIKE_NOTE=1`; off:
+/// as before, such a thread asks nothing, and `VICTORY_LANE_PRIORITY` does
+/// nothing there). After `origin` pull request 9: on a processor whose cores
+/// are all alike (a 14-core Xeon E5 v4) the submitting thread and its
+/// helpers stayed under the title's job workers, which run at "highest".
+/// Read once.
+fn alike_note() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_CORES_ALIKE_NOTE").is_some_and(|v| v == "1");
+        tracing::info!(
+            "where the processors are all alike (VICTORY_CORES_ALIKE_NOTE={}): {}",
+            u8::from(on),
+            if on {
+                "our threads that ask for the fast cores are told their priority, on any processor"
+            } else {
+                "our threads ask nothing, as before"
+            }
+        );
+        on
+    })
 }
 
 /// Whether the title's threads run on any processor (`VICTORY_TITLE_FREE=1`;
@@ -409,6 +449,73 @@ fn list_other() -> bool {
     *ON.get_or_init(|| crate::switch::on("VICTORY_LIST_OTHER"))
 }
 
+/// Whether the list translators run "below normal" (`VICTORY_LIST_BELOW=1`;
+/// off: as [`list_priority`] says, normal by default). Round 21a, the Chapter 3
+/// scene: in a long frame the twelve translators held 373 ms in spans, the
+/// threads the submitting thread waits for in batches (the victory-under,
+/// -records and -views pools, at normal as well) were off the processor for
+/// much of their 7.2, 3.7 and 15.7 ms of waits there; below normal the
+/// translators give way to them. Over [`list_priority`].
+fn list_below() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_LIST_BELOW");
+        if on {
+            tracing::info!("the list translators run below normal (VICTORY_LIST_BELOW=1)");
+        }
+        on
+    })
+}
+
+/// The translators' priority (Windows' numbers: -1 below normal, 0 normal,
+/// 1 above).
+fn list_priority_of(below: bool, raised: bool) -> i32 {
+    if below { -1 } else { i32::from(raised) }
+}
+
+/// Whether the threads of the pools the submitting thread (and the send
+/// stage, and a list's close) wait for a batch of, the victory-under,
+/// -records and -views threads, and the prelude helper, run "above normal"
+/// (`VICTORY_LANE_POOLS=1`; off: as before, normal where the processors are
+/// all alike, and what [`keep_many_on_fast_cores`] gives otherwise).
+///
+/// Round 21a, the Chapter 3 scene (9800X3D, all cores alike, so no helper of
+/// ours is given a priority): in a long frame the submitting thread was in
+/// jobs 41.8 ms and on a processor for 20.9 of them; of the rest, 7.2 ms
+/// waiting for a batch on the victory-under threads (2.7 in a short frame),
+/// 3.7 for a list's close waiting for the heap's views (0.03), 1.4 for the
+/// prelude helper; the send stage 15.7 ms for the heaps' records (0.05). In
+/// those frames the title's job workers ("highest") and our twelve
+/// translators (normal) want more processors than there are.
+pub(crate) fn lane_pools() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_LANE_POOLS");
+        tracing::info!(
+            "the threads of the pools the submitting thread waits for (victory-under, -records, -views) and the prelude helper \
+             (VICTORY_LANE_POOLS={}): {}",
+            u8::from(on),
+            if on { "above normal" } else { "as before" }
+        );
+        on
+    })
+}
+
+/// The calling thread, one of those [`lane_pools`] names, runs above normal
+/// if that is on.
+pub(crate) fn pool_thread(what: &str) {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
+    if !lane_pools() {
+        return;
+    }
+    // SAFETY: this thread's own priority.
+    if unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) } != 0 {
+        tracing::info!(what, "the thread runs above normal (VICTORY_LANE_POOLS=1)");
+    } else {
+        tracing::warn!(what, error = %std::io::Error::last_os_error(), "VICTORY_LANE_POOLS: the thread's priority was not set");
+    }
+}
+
 /// The processor sets a list translator is told (none: any).
 fn list_sets(sets: &[(u32, u8, u8)], fast: &[u32], other: bool, stage: u32) -> Vec<u32> {
     match other {
@@ -441,7 +548,7 @@ fn lists_settle() {
     use windows_sys::Win32::System::Threading::{SetThreadPriority, SetThreadSelectedCpuSets};
     // (With both off nothing was asked of the system before, nor is now.)
     static ASKED_FOR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if !(list_priority() || list_other() || stage() >= 3 || ASKED_FOR.load(std::sync::atomic::Ordering::Relaxed)) {
+    if !(list_priority() || list_below() || list_other() || stage() >= 3 || ASKED_FOR.load(std::sync::atomic::Ordering::Relaxed)) {
         return;
     }
     ASKED_FOR.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -451,7 +558,7 @@ fn lists_settle() {
         // SAFETY: a handle kept open, and the system's own set ids (none: all).
         unsafe {
             SetThreadSelectedCpuSets(thread as _, if own.is_empty() { std::ptr::null() } else { own.as_ptr() }, own.len() as u32);
-            SetThreadPriority(thread as _, i32::from(list_priority()));
+            SetThreadPriority(thread as _, list_priority_of(list_below(), list_priority()));
         }
     }
 }
@@ -513,6 +620,7 @@ fn title_place(t: &TitleThread, n: usize, all: usize, free: bool) -> bool {
 /// The title names the processors `thread` runs on. Gives what it named
 /// before (or the system's set, the first time); `None`: the system refused
 /// (its last error stands).
+#[allow(clippy::not_unsafe_ptr_arg_deref, reason = "`thread` is a thread handle given to the system, never dereferenced")]
 pub fn title_names_processors(
     thread: *mut std::ffi::c_void,
     named: windows_sys::Win32::System::SystemInformation::GROUP_AFFINITY,
@@ -563,6 +671,7 @@ pub fn title_names_processors(
 }
 
 /// The processors the title named for `thread`, if it did.
+#[allow(clippy::not_unsafe_ptr_arg_deref, reason = "`thread` is a thread handle given to the system, never dereferenced")]
 pub fn title_named_processors(
     thread: *mut std::ffi::c_void,
 ) -> Option<windows_sys::Win32::System::SystemInformation::GROUP_AFFINITY> {
@@ -602,6 +711,26 @@ mod tests {
         assert!(fast_by_class(&[]).is_empty());
         assert!(!cpu_sets().is_empty());
         std::thread::spawn(|| keep_on_fast_cores("test")).join().unwrap();
+    }
+
+    /// `VICTORY_LIST_BELOW` is over `VICTORY_LIST_PRIORITY`; a pool thread
+    /// with `VICTORY_LANE_POOLS` off is left as it is.
+    #[test]
+    fn the_translators_priority() {
+        assert_eq!(list_priority_of(false, false), 0);
+        assert_eq!(list_priority_of(false, true), 1);
+        assert_eq!(list_priority_of(true, true), -1);
+        assert_eq!(list_priority_of(true, false), -1);
+        if !lane_pools() {
+            std::thread::spawn(|| {
+                pool_thread("test");
+                use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority};
+                // SAFETY: this thread's own priority.
+                assert_eq!(unsafe { GetThreadPriority(GetCurrentThread()) }, 0);
+            })
+            .join()
+            .unwrap();
+        }
     }
 
     #[test]

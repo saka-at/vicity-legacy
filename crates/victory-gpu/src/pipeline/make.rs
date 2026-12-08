@@ -20,6 +20,17 @@
 //! pipelines they were dropped; that run had no lamps and no diffuse light to
 //! its end (run textures-d2, the first after a new translation; Belobug
 //! 18e57db8 found the same).
+//!
+//! What a drop loses differs by pipeline ([`Class`]): an ordinary draw is
+//! drawn again next frame, a dispatch's results and a one-time table stay
+//! lost or stale. Drops and waits are counted by class always ([`TALLY`], a
+//! line every 10 s while they change, and at exit). With
+//! `VICTORY_PIPELINE_LASTING_WAIT=1` the dispatches and lasting draws wait
+//! for their pipeline past the budget ([`wait_lasting`]); with
+//! `VICTORY_PIPELINE_HOLD=1` the title waits where it has built its render
+//! phases until the queue is empty ([`hold_until_made`]). Both after GIMZZY
+//! larp 2.0.0 (GPL-3.0-or-later; study `gimzzy-pipelines-fable-1206.md`, 6,
+//! items 1 and 2), written anew here.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
@@ -43,6 +54,14 @@ pub(crate) struct Pending {
     used: AtomicBool,
     /// A pass over the screen ([`GraphicsState::screen_pass`]).
     screen: bool,
+    /// Its [`Class`] once looked at (`u8::MAX`: not yet).
+    class: AtomicU8,
+    /// Queued before the other requested ones ([`Queue::ahead`]): a lasting
+    /// wait is under way for it.
+    ahead: AtomicBool,
+    /// Milliseconds the lasting waits for it took in all; past
+    /// [`LASTING_BOUND`] it is not waited for that way again.
+    lasting_ms: AtomicU64,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -68,11 +87,27 @@ impl Pending {
             made: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
+            class: AtomicU8::new(u8::MAX),
+            ahead: AtomicBool::new(false),
+            lasting_ms: AtomicU64::new(0),
         }
     }
 
     pub(super) fn key(&self) -> &str {
         &self.key
+    }
+
+    /// What dropping a draw or dispatch with it loses ([`class_of`]), looked
+    /// at on its first use that finds it not made.
+    fn class(&self) -> Class {
+        if let Some(class) = Class::ALL.get(usize::from(self.class.load(Ordering::Relaxed))) {
+            return *class;
+        }
+        let shaders: Vec<(&str, &str, &[u8])> =
+            self.shaders.iter().map(|s| (s.stage, s.hash.as_str(), s.container.as_slice())).collect();
+        let class = class_of(&shaders, self.screen);
+        self.class.store(class as u8, Ordering::Relaxed);
+        class
     }
 
     fn make(&self) {
@@ -317,6 +352,7 @@ fn lost(slot: usize) {
         let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
         done.notify_all();
     }
+    FINISHED.fetch_add(1, Ordering::Relaxed);
     if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
         drained();
     }
@@ -386,8 +422,8 @@ pub(crate) fn waiting() -> u64 {
     WAITING.load(Ordering::Relaxed)
 }
 
-/// The host pipeline if it is made (or is made within the frame's budget);
-/// queues it on first use.
+/// The host pipeline if it is made (or is made within the frame's budget,
+/// or for a lasting class within [`LASTING_BOUND`]); queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     // A still-pending pipeline was requested by the title too. Prewarm it
     // on the next launch, even if this run never got to use it.
@@ -395,10 +431,316 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         super::library::note_used(&p.key);
     }
     if p.made.get().is_none() {
+        let class = p.class();
+        let lasting = waits_lasting(class, lasting_wait(), p.lasting_ms.load(Ordering::Relaxed));
+        if lasting {
+            p.ahead.store(true, Ordering::Relaxed);
+        }
         start(p, REQUESTED);
-        wait(p, crate::frame::current());
+        let began = Instant::now();
+        if lasting {
+            wait_lasting(p, crate::frame::current());
+        } else {
+            wait(p, crate::frame::current());
+        }
+        TALLY.add(class, began.elapsed(), p.made.get().is_none());
     }
     p.made.get()?.as_ref()
+}
+
+/// What dropping a draw or dispatch loses, by its pipeline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Class {
+    /// An ordinary draw: drawn again next frame.
+    Draw = 0,
+    /// A dispatch: later passes and frames read what it writes.
+    Compute = 1,
+    /// A draw whose target outlives the frame: a pass over the screen, one
+    /// of the title's one-time tables and bakes, or a pixel pass of its
+    /// culling chain.
+    Lasting = 2,
+}
+
+impl Class {
+    const ALL: [Class; 3] = [Class::Draw, Class::Compute, Class::Lasting];
+
+    fn name(self) -> &'static str {
+        match self {
+            Class::Draw => "draw",
+            Class::Compute => "compute",
+            Class::Lasting => "lasting",
+        }
+    }
+}
+
+/// The class of a pipeline of `shaders` (stage, hash as logged, container),
+/// a pass over the screen or not. A pipeline of one compute shader is
+/// [`Class::Compute`]; lasting are the passes over the screen (the title
+/// fills its lighting tables with them once), the pixel shaders of
+/// `crate::draw::BAKE_PIXEL_SHADERS` and `ONE_TIME_PIXEL_SHADERS` (dropped
+/// once, their targets stay zero for the run: black skin, dark interiors)
+/// and a pixel pass of the culling chain ([`in_cull_chain`]).
+fn class_of(shaders: &[(&str, &str, &[u8])], screen: bool) -> Class {
+    if let [(stage, ..)] = shaders
+        && *stage == "compute"
+    {
+        return Class::Compute;
+    }
+    let once = |hash: &str| {
+        crate::draw::BAKE_PIXEL_SHADERS.contains(&hash) || crate::draw::ONE_TIME_PIXEL_SHADERS.contains(&hash)
+    };
+    let lasting = shaders
+        .iter()
+        .any(|&(stage, hash, container)| once(hash) || (stage == "pixel" && in_cull_chain(&super::program_name(container))));
+    if screen || lasting { Class::Lasting } else { Class::Draw }
+}
+
+/// Whether the program named `name` ([`super::program_name`]: no group, no
+/// hash) is a link of the title's culling on the card: the depth pyramid,
+/// the resets of the culling's counts, the culls. One of them dropped leaves
+/// the indirect draws with another frame's counts and objects flicker.
+/// (The names are those of GIMZZY larp 2.0.0's `cullfirst.rs`, after DILIH;
+/// GPL-3.0-or-later.)
+fn in_cull_chain(name: &str) -> bool {
+    const PARTS: [&str; 10] = [
+        "DepthPyramid",
+        "DownsampleMinDepth",
+        "HiZ",
+        "Hiz",
+        "BatchCull",
+        "CullMeshlets",
+        "CulledMeshlet",
+        "BatchCSCull",
+        "BatchNoCull",
+        "CullMaskPass",
+    ];
+    name == "CS_Visibility" || PARTS.iter().any(|part| name.contains(part))
+}
+
+/// `VICTORY_PIPELINE_LASTING_WAIT=1` (`on`, `true`; off by default): the
+/// dispatches and lasting draws ([`Class`]) wait for their pipeline past the
+/// frame's budget ([`wait_lasting`]), the launcher's FAST budget of 50 ms
+/// included; ordinary draws keep the budget.
+pub(crate) fn lasting_wait() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = switch_asked(std::env::var("VICTORY_PIPELINE_LASTING_WAIT").ok().as_deref());
+        if on {
+            tracing::info!(
+                bound_s = LASTING_BOUND.as_secs(),
+                "pipelines: dispatches, one-time tables, the culling chain and passes over the screen wait for their pipeline \
+                 past the frame's budget (VICTORY_PIPELINE_LASTING_WAIT)"
+            );
+        }
+        on
+    })
+}
+
+/// An opt-in switch's value: `1`, `on` or `true` turn it on.
+fn switch_asked(value: Option<&str>) -> bool {
+    matches!(value.map(str::trim), Some("1" | "on" | "true"))
+}
+
+/// Whether a first use of a pipeline of `class` waits the lasting way: the
+/// switch on, not an ordinary draw, and not waited for that long already.
+fn waits_lasting(class: Class, switch: bool, waited_ms: u64) -> bool {
+    switch && class != Class::Draw && u128::from(waited_ms) < LASTING_BOUND.as_millis()
+}
+
+/// The most the lasting waits for one pipeline take in all: one that has
+/// not come by then (a compile that never ends) has its work dropped and
+/// waits the ordinary way from then on. Below the title's 30 s watchdog
+/// when one wait takes it all and the watchdog is not fed.
+const LASTING_BOUND: Duration = Duration::from_secs(25);
+
+/// Without the title's watchdog fed ([`feed_watchdog_at`]): the most the
+/// lasting waits of one frame take together.
+const LASTING_FRAME_UNFED: Duration = Duration::from_secs(20);
+
+/// Lasting waits under way (the watchdog is fed meanwhile, [`keeper`]).
+static IN_LASTING: AtomicU64 = AtomicU64::new(0);
+
+/// Waits for `p`, of a lasting class, until it is made or the rest of
+/// [`LASTING_BOUND`] has passed (and, with the title's watchdog not fed,
+/// the frame's [`LASTING_FRAME_UNFED`]). The frame's budget is not used.
+fn wait_lasting(p: &Pending, frame: u64) {
+    keeper();
+    let fed = HEARTBEAT.load(Ordering::Relaxed) != 0;
+    let rest = LASTING_BOUND.saturating_sub(Duration::from_millis(p.lasting_ms.load(Ordering::Relaxed)));
+    // The frame's part when the watchdog is not fed: taken whole, what was
+    // not used given back.
+    static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
+    let limit = if fed {
+        rest
+    } else {
+        let mut spent = SPENT.lock().unwrap_or_else(|e| e.into_inner());
+        if spent.0 != frame {
+            *spent = (frame, Duration::ZERO);
+        }
+        let take = rest.min(LASTING_FRAME_UNFED.saturating_sub(spent.1));
+        spent.1 += take;
+        take
+    };
+    let waiting = crate::timeline::span("pipeline: a lasting first use waits for its host pipeline");
+    IN_LASTING.fetch_add(1, Ordering::Relaxed);
+    let started = Instant::now();
+    let (lock, done) = &DONE;
+    let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while p.made.get().is_none() {
+        let left = limit.saturating_sub(started.elapsed());
+        if left.is_zero() {
+            break;
+        }
+        held = done.wait_timeout(held, left.min(Duration::from_secs(1))).unwrap_or_else(|e| e.into_inner()).0;
+    }
+    drop(held);
+    IN_LASTING.fetch_sub(1, Ordering::Relaxed);
+    waiting.end();
+    let waited = started.elapsed().min(limit);
+    if !fed {
+        let mut spent = SPENT.lock().unwrap_or_else(|e| e.into_inner());
+        if spent.0 == frame {
+            spent.1 = spent.1.saturating_sub(limit - waited);
+        }
+    }
+    let total = p.lasting_ms.fetch_add(waited.as_millis() as u64, Ordering::Relaxed) + waited.as_millis() as u64;
+    let made = p.made.get().is_some();
+    if !made && u128::from(total) >= LASTING_BOUND.as_millis() {
+        tracing::warn!(
+            s = total / 1000,
+            being_made = WAITING.load(Ordering::Relaxed),
+            shaders = ?p.shaders,
+            "pipelines: a lasting wait gave up, its work is dropped and its pipeline waited for as an ordinary draw's from \
+             now on (VICTORY_PIPELINE_LASTING_WAIT)"
+        );
+    } else if waited >= Duration::from_secs(2) {
+        tracing::info!(
+            ms = waited.as_millis() as u64,
+            made,
+            fed,
+            shaders = ?p.shaders,
+            "pipelines: a lasting first use waited for its pipeline (VICTORY_PIPELINE_LASTING_WAIT)"
+        );
+    }
+}
+
+/// Per [`Class`]: first uses that found the pipeline not made (each waited,
+/// if only for nothing), those of them dropped (still not made after it),
+/// and the microseconds waited. Counted with or without the switches; only
+/// a use of a pipeline not made yet comes here.
+struct Tally([[AtomicU64; 3]; 3]);
+
+impl Tally {
+    const fn new() -> Tally {
+        Tally([const { [const { AtomicU64::new(0) }; 3] }; 3])
+    }
+
+    fn add(&self, class: Class, waited: Duration, dropped: bool) {
+        let counts = &self.0[class as usize];
+        counts[0].fetch_add(1, Ordering::Relaxed);
+        if dropped {
+            counts[1].fetch_add(1, Ordering::Relaxed);
+        }
+        counts[2].fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
+    }
+
+    fn get(&self) -> [[u64; 3]; 3] {
+        self.0.each_ref().map(|counts| counts.each_ref().map(|n| n.load(Ordering::Relaxed)))
+    }
+}
+
+static TALLY: Tally = Tally::new();
+
+/// The counts as the log says them: `draw waits=W drops=D wait_ms=M |
+/// compute ... | lasting ...`.
+fn tally_text(counts: &[[u64; 3]; 3]) -> String {
+    let classes: Vec<String> = Class::ALL
+        .iter()
+        .map(|&class| {
+            let [waits, drops, us] = counts[class as usize];
+            format!("{} waits={waits} drops={drops} wait_ms={}", class.name(), us / 1000)
+        })
+        .collect();
+    classes.join(" | ")
+}
+
+/// The whole line: `pipeline drops <when>: <counts> | lasting_wait=on|off hold=on|off`.
+fn tally_line(when: &str, counts: &[[u64; 3]; 3]) -> String {
+    let on = |on: bool| if on { "on" } else { "off" };
+    format!(
+        "pipeline drops {when}: {} | lasting_wait={} hold={}",
+        tally_text(counts),
+        on(lasting_wait()),
+        on(hold_on())
+    )
+}
+
+/// The counts since the start, said once at the run's end.
+pub(crate) fn tally_at_exit() {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| tracing::info!("{}", tally_line("at exit", &TALLY.get())));
+}
+
+/// The title's watchdog heartbeat (an 8-byte value in its data), 0 while
+/// not known: the watchdog ends the title when it stays the same for 30 s.
+static HEARTBEAT: AtomicUsize = AtomicUsize::new(0);
+
+/// The heartbeat of the title's watchdog is at `at` (its code compared by
+/// `victory_loader::pipeline_hold::heartbeat`): fed while a lasting wait or
+/// the hold is under way.
+pub(crate) fn feed_watchdog_at(at: usize) {
+    HEARTBEAT.store(at, Ordering::Relaxed);
+    keeper();
+    tracing::info!(
+        "pipelines: the title's watchdog is fed while a lasting wait or the hold is under way \
+         (VICTORY_PIPELINE_LASTING_WAIT, VICTORY_PIPELINE_HOLD)"
+    );
+}
+
+/// Half seconds a lasting wait or the hold was under way: progress for our
+/// own hang watch, which would take a held title for a hung one.
+static WAIT_TICKS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn wait_ticks() -> u64 {
+    WAIT_TICKS.load(Ordering::Relaxed)
+}
+
+/// Starts, once, the thread that every half second feeds the title's
+/// watchdog while a lasting wait or the hold is under way, and every 10 s
+/// says the drop counts if they changed.
+fn keeper() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let spawned = std::thread::Builder::new().name("victory-pipeline-keeper".into()).spawn(|| {
+            let mut said = [[0u64; 3]; 3];
+            let mut ticks = 0u64;
+            loop {
+                std::thread::sleep(Duration::from_millis(500));
+                ticks += 1;
+                if IN_LASTING.load(Ordering::Relaxed) != 0 || HOLDING.load(Ordering::Relaxed) {
+                    WAIT_TICKS.fetch_add(1, Ordering::Relaxed);
+                    let at = HEARTBEAT.load(Ordering::Relaxed);
+                    if at != 0 {
+                        // SAFETY: the heartbeat of this build of the title,
+                        // an aligned 8-byte value in its data (compared by
+                        // the loader); the title only stores times there
+                        // and its watchdog compares them.
+                        unsafe { (*(at as *const AtomicU64)).fetch_add(1, Ordering::Relaxed) };
+                    }
+                }
+                if ticks.is_multiple_of(20) {
+                    let now = TALLY.get();
+                    if now != said {
+                        said = now;
+                        tracing::info!("{}", tally_line("(since start)", &now));
+                    }
+                }
+            }
+        });
+        if let Err(e) = spawned {
+            tracing::warn!(error = %e, "pipelines: no thread to count drops and feed the title's watchdog");
+        }
+    });
 }
 
 /// Makes `p` on this thread if it is not made yet (waiting for a worker
@@ -529,6 +871,9 @@ struct Queue {
     /// being made ([`slow_limit`]).
     slow: VecDeque<Arc<Pending>>,
     slow_now: usize,
+    /// Requested ones a lasting wait is under way for ([`Pending::ahead`]):
+    /// before the ordinary draws' (a cold run requests thousands of those).
+    ahead: VecDeque<Arc<Pending>>,
     requested: VecDeque<Arc<Pending>>,
 }
 
@@ -539,6 +884,7 @@ impl Queue {
             early: VecDeque::new(),
             slow: VecDeque::new(),
             slow_now: 0,
+            ahead: VecDeque::new(),
             requested: VecDeque::new(),
         }
     }
@@ -557,6 +903,8 @@ impl Queue {
         p.queue_state.store(priority, Ordering::Relaxed);
         if priority == REQUESTED && p.screen && screens_first() {
             self.screen.push_back(p.clone());
+        } else if priority == REQUESTED && p.ahead.load(Ordering::Relaxed) {
+            self.ahead.push_back(p.clone());
         } else if priority == REQUESTED {
             self.requested.push_back(p.clone());
         } else if slow {
@@ -574,7 +922,7 @@ impl Queue {
         };
         let mut p = self.screen.pop_front();
         if p.is_none() && !screens_only {
-            p = self.requested.pop_front().or_else(|| unclaimed(&mut self.early));
+            p = self.ahead.pop_front().or_else(|| self.requested.pop_front()).or_else(|| unclaimed(&mut self.early));
             if p.is_none() && self.slow_now < slow_limit {
                 p = unclaimed(&mut self.slow);
                 if let Some(p) = &p {
@@ -621,7 +969,10 @@ const SCREEN_WORKERS: usize = 2;
 fn next(screens_only: bool) -> Arc<Pending> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        if let Some(p) = queue.pop(screens_only, slow_limit()) {
+        // While the title is held nothing else wants the processors: every
+        // worker may take the long ones.
+        let slow = if HOLDING.load(Ordering::Relaxed) { usize::MAX } else { slow_limit() };
+        if let Some(p) = queue.pop(screens_only, slow) {
             return p;
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
@@ -652,6 +1003,7 @@ fn workers() -> bool {
         tracing::info!(workers, "pipeline workers");
         let screens = if screens_first() { SCREEN_WORKERS } else { 0 };
         guard_start();
+        keeper();
         for i in 0..workers + screens {
             if spawn_worker(i >= workers) {
                 running = true;
@@ -692,6 +1044,7 @@ fn spawn_worker(screens_only: bool) -> bool {
                     queue.slow_now -= 1;
                     AVAILABLE.notify_all();
                 }
+                FINISHED.fetch_add(1, Ordering::Relaxed);
                 if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
                     drained();
                 } else {
@@ -724,6 +1077,102 @@ fn drained() {
         tracing::info!("{}", super::library::paths_line());
     }
     super::library::save(false);
+}
+
+/// Pipelines the workers took off the queue, made or not (the hold's
+/// progress).
+static FINISHED: AtomicU64 = AtomicU64::new(0);
+
+/// `VICTORY_PIPELINE_HOLD=1` (`on`, `true`; off by default): the title is
+/// held where it has built its render phases until the queue is empty
+/// ([`hold_until_made`]).
+pub(crate) fn hold_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| switch_asked(std::env::var("VICTORY_PIPELINE_HOLD").ok().as_deref()))
+}
+
+/// Whether the title stands in [`hold_until_made`].
+static HOLDING: AtomicBool = AtomicBool::new(false);
+
+/// The hold gives up with this many or fewer left and none finished for
+/// [`STUCK_AFTER`] (a compile that never ends; GIMZZY larp's guard), and
+/// whatever is left with none finished for [`NOTHING_AFTER`] (every worker
+/// stuck).
+const STUCK_LEFT: u64 = 16;
+const STUCK_AFTER: Duration = Duration::from_secs(90);
+const NOTHING_AFTER: Duration = Duration::from_secs(300);
+
+/// Whether the hold gives up with `left` queued and none finished for
+/// `quiet`.
+fn stuck(left: u64, quiet: Duration) -> bool {
+    (left <= STUCK_LEFT && quiet >= STUCK_AFTER) || quiet >= NOTHING_AFTER
+}
+
+/// Returns when no pipeline is queued or being made (or the queue is
+/// [`stuck`]). Called on the title's thread right after its
+/// `frame_render_phases_create` built the render phases (the loader's
+/// detour, `victory_loader::pipeline_hold`): their constructors create the
+/// title's second batch of pipelines, and there it waits for its own
+/// pipeline jobs, which under us are over at once. Only what our queue holds
+/// is waited for: the pipelines started early (`early-pipelines.txt`) and
+/// those draws asked for. Says the count left every 5 s; the title's
+/// watchdog is fed meanwhile ([`keeper`]).
+pub(crate) fn hold_until_made() {
+    if !hold_on() {
+        return;
+    }
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    let call = CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+    keeper();
+    let began = Instant::now();
+    let queued = WAITING.load(Ordering::Relaxed);
+    let finished_before = FINISHED.load(Ordering::Relaxed);
+    HOLDING.store(true, Ordering::Relaxed);
+    {
+        // The workers asleep for the limit on long ones look again.
+        let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        AVAILABLE.notify_all();
+    }
+    let mut last = (finished_before, Instant::now());
+    let mut told = Instant::now();
+    let mut gave_up = false;
+    loop {
+        let left = WAITING.load(Ordering::Relaxed);
+        if left == 0 {
+            break;
+        }
+        let finished = FINISHED.load(Ordering::Relaxed);
+        if finished != last.0 {
+            last = (finished, Instant::now());
+        } else if stuck(left, last.1.elapsed()) {
+            tracing::warn!(
+                left,
+                quiet_s = last.1.elapsed().as_secs(),
+                "pipelines: stuck, none finished for a while; the title goes on without them (VICTORY_PIPELINE_HOLD)"
+            );
+            gave_up = true;
+            break;
+        }
+        if told.elapsed() >= Duration::from_secs(5) {
+            told = Instant::now();
+            tracing::info!(
+                "pipelines: {left} left (the title held at its render phases for {} s, {} made since; VICTORY_PIPELINE_HOLD)",
+                began.elapsed().as_secs(),
+                finished - finished_before
+            );
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    HOLDING.store(false, Ordering::Relaxed);
+    tracing::info!(
+        call,
+        queued_at_start = queued,
+        made = FINISHED.load(Ordering::Relaxed) - finished_before,
+        ms = began.elapsed().as_millis() as u64,
+        gave_up,
+        fed = HEARTBEAT.load(Ordering::Relaxed) != 0,
+        "pipelines: the title's render phases are built; it was held until the queue was empty (VICTORY_PIPELINE_HOLD)"
+    );
 }
 
 #[cfg(test)]
@@ -819,6 +1268,144 @@ mod tests {
         assert!(queue.pop(false, 1).is_none());
         queue.slow_now -= 1;
         assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &longer));
+        assert!(queue.pop(false, 1).is_none());
+    }
+
+    /// Which pipelines are lasting: dispatches, passes over the screen, the
+    /// one-time tables and bakes by hash, the culling chain's pixel passes by
+    /// name; every other draw is ordinary.
+    #[test]
+    fn the_class_follows_the_stages_hashes_and_names() {
+        let named = b"\0x:PS_DownsampleMinDepth_0123abcd_Wrapped\0".as_slice();
+        let plain = b"\0x:PS_Hair_0123abcd_Wrapped\0".as_slice();
+        assert_eq!(class_of(&[("compute", "0000000000000000", plain)], false), Class::Compute);
+        assert_eq!(class_of(&[("compute", "0000000000000000", named)], false), Class::Compute);
+        assert_eq!(class_of(&[("vertex", "1", plain), ("pixel", "2", plain)], false), Class::Draw);
+        assert_eq!(class_of(&[("vertex", "1", plain), ("pixel", "2", plain)], true), Class::Lasting);
+        assert_eq!(class_of(&[("vertex", "1", plain), ("pixel", "2", named)], false), Class::Lasting);
+        // A name of the chain counts in a pixel shader only.
+        assert_eq!(class_of(&[("vertex", "1", named), ("pixel", "2", plain)], false), Class::Draw);
+        assert_eq!(class_of(&[("mesh", "1", named), ("pixel", "2", plain)], false), Class::Draw);
+        // The bakes and the one-time tables, by hash.
+        for hash in crate::draw::BAKE_PIXEL_SHADERS.iter().chain(&crate::draw::ONE_TIME_PIXEL_SHADERS) {
+            assert_eq!(class_of(&[("vertex", "1", plain), ("pixel", hash, plain)], false), Class::Lasting, "{hash}");
+        }
+        assert_eq!(crate::draw::ONE_TIME_PIXEL_SHADERS.len(), 8);
+        // No pipeline at all (a shader that did not come) is an ordinary one.
+        assert_eq!(class_of(&[], false), Class::Draw);
+        // A pipeline looks once, and keeps it.
+        let compute = Arc::new(Pending::new(vec![super::super::shader("compute", b"x:CS_Thing_0123abcd_Wrapped")], None));
+        assert_eq!(compute.class(), Class::Compute);
+        assert_eq!(compute.class.load(Ordering::Relaxed), Class::Compute as u8);
+        let mut screen = Pending::new(Vec::new(), None);
+        screen.screen = true;
+        assert_eq!(screen.class(), Class::Lasting);
+    }
+
+    #[test]
+    fn the_culling_chain_is_known_by_name() {
+        for name in [
+            "CS_InitDepthPyramid3x3",
+            "CS_DepthPyramid4",
+            "PS_DownsampleMinDepth",
+            "CS_InitBatchCullDispatchArgs",
+            "CS_InitTotalCulledMeshlets",
+            "CS_AllocBatchCSCullOutput",
+            "CS_BatchCullMeshlets_Prev",
+            "CS_Tree_BatchCull",
+            "CS_Visibility",
+            "CS_CullMaskPass",
+            "PS_HiZ",
+        ] {
+            assert!(in_cull_chain(name), "{name}");
+        }
+        for name in ["CS_LodBlend", "PS_Visibility2", "CS_Tonemap", "unnamed"] {
+            assert!(!in_cull_chain(name), "{name}");
+        }
+        assert_eq!(super::super::program_name(b"\0g:CS_Tree_BatchCull_0123abcd_Wrapped\0"), "CS_Tree_BatchCull");
+    }
+
+    /// Only with the switch, only the lasting classes, and only until a
+    /// pipeline has had its 25 s.
+    #[test]
+    fn lasting_waits_need_the_switch_and_end() {
+        assert!(!waits_lasting(Class::Compute, false, 0));
+        assert!(!waits_lasting(Class::Draw, true, 0));
+        assert!(waits_lasting(Class::Compute, true, 0));
+        assert!(waits_lasting(Class::Lasting, true, 24_999));
+        assert!(!waits_lasting(Class::Lasting, true, 25_000));
+        assert!(switch_asked(Some("1")) && switch_asked(Some(" on ")) && switch_asked(Some("true")));
+        assert!(!switch_asked(None) && !switch_asked(Some("0")) && !switch_asked(Some("off")) && !switch_asked(Some("")));
+    }
+
+    /// A lasting wait ends when a worker has made the pipeline, not at a
+    /// budget, and is not counted as a drop.
+    #[test]
+    fn a_lasting_wait_ends_when_the_pipeline_is_made() {
+        let p = Arc::new(Pending::new(Vec::new(), None));
+        let maker = p.clone();
+        let worker = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            let _ = maker.made.set(None);
+            let (lock, done) = &DONE;
+            let _held = lock.lock().unwrap();
+            done.notify_all();
+        });
+        let started = Instant::now();
+        wait_lasting(&p, u64::MAX - 7);
+        assert!(p.made.get().is_some());
+        assert!(started.elapsed() >= Duration::from_millis(250));
+        assert!(started.elapsed() < Duration::from_secs(15));
+        assert!(p.lasting_ms.load(Ordering::Relaxed) < 15_000);
+        worker.join().unwrap();
+    }
+
+    /// The hold gives up with 16 or fewer left and none finished for 90 s,
+    /// or with any number left and none finished for 300 s.
+    #[test]
+    fn the_hold_gives_up_only_when_stuck() {
+        assert!(!stuck(16, Duration::from_secs(89)));
+        assert!(stuck(16, Duration::from_secs(90)));
+        assert!(stuck(1, Duration::from_secs(120)));
+        assert!(!stuck(17, Duration::from_secs(90)));
+        assert!(!stuck(5000, Duration::from_secs(299)));
+        assert!(stuck(5000, Duration::from_secs(300)));
+        assert!(!stuck(0, Duration::from_secs(10)));
+    }
+
+    /// Waits, drops and time by class, and the text the log greps for.
+    #[test]
+    fn drops_and_waits_are_counted_by_class() {
+        let tally = Tally::new();
+        tally.add(Class::Draw, Duration::from_millis(50), true);
+        tally.add(Class::Draw, Duration::from_millis(20), false);
+        tally.add(Class::Compute, Duration::from_micros(2500), false);
+        tally.add(Class::Lasting, Duration::from_secs(3), true);
+        let counts = tally.get();
+        assert_eq!(counts, [[2, 1, 70_000], [1, 0, 2_500], [1, 1, 3_000_000]]);
+        assert_eq!(
+            tally_text(&counts),
+            "draw waits=2 drops=1 wait_ms=70 | compute waits=1 drops=0 wait_ms=2 | lasting waits=1 drops=1 wait_ms=3000"
+        );
+        assert!(tally_line("at exit", &counts).starts_with("pipeline drops at exit: draw waits=2 drops=1 wait_ms=70 | "));
+        assert!(tally_line("at exit", &counts).contains(" | lasting_wait="));
+    }
+
+    /// A requested pipeline a lasting wait is under way for goes before the
+    /// other requested ones (after the passes over the screen).
+    #[test]
+    fn lasting_ones_go_before_the_other_requested() {
+        let new = |ahead: bool| {
+            let p = Pending::new(Vec::new(), None);
+            p.ahead.store(ahead, Ordering::Relaxed);
+            Arc::new(p)
+        };
+        let (draw, lasting) = (new(false), new(true));
+        let mut queue = Queue::new();
+        assert_eq!(queue.push_as(&draw, REQUESTED, false), Some(true));
+        assert_eq!(queue.push_as(&lasting, REQUESTED, false), Some(true));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &lasting));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &draw));
         assert!(queue.pop(false, 1).is_none());
     }
 

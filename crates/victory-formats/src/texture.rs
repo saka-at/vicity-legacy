@@ -1103,6 +1103,102 @@ mod tests {
         }
     }
 
+    /// Tile and detile give the same copies as the element oracle
+    /// (`Layout::offset`) on random layouts: every mode with tables, all element sizes, block
+    /// compression, odd extents, mip chains into the tail, array slices,
+    /// 3D, odd row and depth pitches, both directions, and the streamed
+    /// buffer that holds only a mip and the smaller ones.
+    #[test]
+    fn random_layouts_copy_like_the_element_oracle() {
+        let modes = [
+            Swizzle::SW_256B_S,
+            Swizzle::SW_256B_D,
+            Swizzle::SW_4KB_S,
+            Swizzle::SW_4KB_D,
+            Swizzle::SW_64KB_S,
+            Swizzle::SW_64KB_D,
+            Swizzle::SW_64KB_S_T,
+            Swizzle::SW_64KB_D_T,
+            Swizzle::SW_4KB_S_X,
+            Swizzle::SW_4KB_D_X,
+            Swizzle::SW_4KB_R_X,
+            Swizzle::SW_64KB_Z_X,
+            Swizzle::SW_64KB_S_X,
+            Swizzle::SW_64KB_D_X,
+            Swizzle::SW_64KB_R_X,
+        ];
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = |bound: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % u64::from(bound)) as u32
+        };
+        let (mut layouts, mut copies, mut streamed) = (0, 0, 0);
+        let mut tails = 0;
+        for round in 0..600 {
+            let swizzle = modes[round % modes.len()];
+            let n = 1 << next(5);
+            let three_d = next(4) == 0;
+            let block = if n >= 8 && next(3) == 0 { 4 } else { 1 };
+            let widest = [9, 70, 300][next(3) as usize];
+            let (width, height, mips) = (1 + next(widest), 1 + next(40), 1 + next(9));
+            let depth = if three_d { 1 + next(6) } else { 1 + next(3) };
+            let d = Desc {
+                dimension: if three_d { Dimension::Tex3d } else { Dimension::Tex2d },
+                depth,
+                block,
+                ..desc(width, height, mips, n, swizzle)
+            };
+            let Ok(l) = Layout::new(&d) else { continue };
+            if !l.addressable() || d.swizzle == Swizzle::LINEAR {
+                continue;
+            }
+            layouts += 1;
+            let n = n as usize;
+            let tiled: Vec<u8> = (0..l.size).map(|i| (i.wrapping_mul(0x9e37_79b9) >> 24) as u8 ^ round as u8).collect();
+            let slices = if three_d { 1 } else { d.depth };
+            for slice in 0..slices {
+                for (mip, m) in l.mips.iter().enumerate() {
+                    let mip = mip as u32;
+                    tails += usize::from(m.tail.is_some_and(|t| t.x != 0));
+                    let bytes = m.width as usize * n;
+                    let pitch = bytes + next(5) as usize;
+                    let plane = (m.height as usize - 1) * pitch + bytes + next(3) as usize;
+                    let len = (m.depth as usize - 1) * plane + (m.height as usize - 1) * pitch + bytes;
+                    let mut expected = vec![0xcc; len];
+                    let mut expected_tiled = vec![0xbb; tiled.len()];
+                    for z in 0..m.depth {
+                        for y in 0..m.height {
+                            for x in 0..m.width {
+                                let at = l.offset(mip, x, y, slice + z).unwrap() as usize;
+                                let to = z as usize * plane + y as usize * pitch + x as usize * n;
+                                expected[to..][..n].copy_from_slice(&tiled[at..][..n]);
+                                expected_tiled[at..][..n].copy_from_slice(&tiled[at..][..n]);
+                            }
+                        }
+                    }
+                    let what = format!("{d:?} mip {mip} slice {slice} pitch {pitch} plane {plane}");
+                    let mut linear = vec![0xcc; len];
+                    l.detile(&tiled, mip, slice, &mut linear, pitch, plane).unwrap();
+                    assert_eq!(linear, expected, "detile {what}");
+                    let mut retiled = vec![0xbb; tiled.len()];
+                    l.tile(&mut retiled, mip, slice, &expected, pitch, plane).unwrap();
+                    assert_eq!(retiled, expected_tiled, "tile {what}");
+                    copies += 1;
+                    let part = l.bytes_from(mip) as usize;
+                    if part < tiled.len() {
+                        let mut linear = vec![0xcc; len];
+                        l.detile(&tiled[..part], mip, slice, &mut linear, pitch, plane).unwrap();
+                        assert_eq!(linear, expected, "streamed detile {what}");
+                        streamed += 1;
+                    }
+                }
+            }
+        }
+        assert!(layouts > 150 && copies > 1000 && streamed > 50 && tails > 50, "{layouts} {copies} {streamed} {tails}");
+    }
+
     #[test]
     fn tiled_chunks_match_element_offsets_with_odd_row_pitches() {
         for swizzle in [

@@ -150,6 +150,17 @@ pub(super) trait Work: Send {
     fn stands(&self) -> usize {
         STOOD_OTHER
     }
+    /// Whether the line wants to be told which entry it begins to stand at
+    /// ([`Work::stood_begin`]); if not, nothing is looked for.
+    fn stood_told() -> bool {
+        false
+    }
+    /// The line begins to stand, nothing free to run, with `ask` the first of
+    /// the queues' first entries that are lists not yet translated
+    /// ([`STOOD_LISTS`]); the line's lock is not held.
+    fn stood_begin(_ask: &Self::Ask) {}
+    /// It stood `us` microseconds since [`Work::stood_begin`].
+    fn stood_end(_us: u64) {}
 }
 
 /// Since the last frame-rate line: microseconds our thread stood with
@@ -319,6 +330,45 @@ impl<W: Work> Lane<W> {
         }
     }
 
+    /// The title's wait at its present ([`present`]): as [`Lane::wait_presents`],
+    /// or, with `ahead` ([`release_ahead`]), until the oldest present beyond
+    /// `most` is being done or has at most `ahead` submissions in front of it
+    /// in the line.
+    pub(super) fn wait_presents_ahead(&self, most: usize, ahead: Option<usize>) {
+        let Some(ahead) = ahead else {
+            return self.wait_presents(most);
+        };
+        let mut state = self.lock();
+        while state.presents > most && !Self::released(&state, most, ahead) {
+            state = self.moved.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        if state.presents > most {
+            RELEASED_AHEAD.fetch_add(1, Relaxed);
+        }
+    }
+
+    /// Whether the presents beyond `most` (one, the oldest) let the title go
+    /// on: it is being done (out of the line, not yet counted off), or at most
+    /// `ahead` submissions stand in front of it.
+    fn released(state: &State<W>, most: usize, ahead: usize) -> bool {
+        if state.presents > most + 1 {
+            return false;
+        }
+        let lined = state.items.iter().filter(|e| e.what.shows()).count();
+        if lined < state.presents {
+            // (One is being done.)
+            return true;
+        }
+        let mut runs = 0;
+        for e in &state.items {
+            if e.what.shows() {
+                return runs <= ahead;
+            }
+            runs += usize::from(e.what.runs());
+        }
+        true
+    }
+
     /// Waits until at most `most` submissions are in the line, or what is
     /// left of it stands at something.
     pub(super) fn wait_runs(&self, most: usize) {
@@ -347,6 +397,40 @@ impl<W: Work> Lane<W> {
                     }
                     (why, Instant::now())
                 });
+                // (`crate::list::thin`'s look at late lists: the first queue's
+                // first entry that is lists not translated, told with the
+                // lock let go of; what comes in meanwhile is looked at below.)
+                let blocker = match standing {
+                    Some((STOOD_LISTS, _)) if W::stood_told() => {
+                        let mut seen: Vec<usize> = Vec::new();
+                        let mut first = None;
+                        for e in &state.items {
+                            if !seen.contains(&e.queue) {
+                                seen.push(e.queue);
+                                if e.what.stands() == STOOD_LISTS {
+                                    first = e.what.ask();
+                                    break;
+                                }
+                            }
+                        }
+                        first
+                    }
+                    _ => None,
+                };
+                if let Some(ask) = &blocker {
+                    drop(state);
+                    W::stood_begin(ask);
+                    state = self.lock();
+                }
+                // (`VICTORY_SUBMIT_STAGES`: standing is a stage of the lane.)
+                let _stood = crate::stages::open(match standing.map(|s| s.0) {
+                    Some(STOOD_EMPTY) => "the line: stood with nothing in it",
+                    Some(STOOD_LISTS) => "the line: stood at lists not yet translated",
+                    Some(STOOD_FENCE) => "the line: stood at a queue's fence",
+                    Some(STOOD_VALUE) => "the line: stood at a value in memory",
+                    Some(_) => "the line: stood at something else",
+                    None => "the line: stood, asked to look again",
+                });
                 while state.asked == state.served {
                     if state.items.is_empty() {
                         state = self.work.wait(state).unwrap_or_else(|e| e.into_inner());
@@ -362,11 +446,18 @@ impl<W: Work> Lane<W> {
                     }
                 }
                 if let Some((why, since)) = standing {
-                    STOOD[why].fetch_add(since.elapsed().as_micros() as u64, Relaxed);
+                    let us = since.elapsed().as_micros() as u64;
+                    STOOD[why].fetch_add(us, Relaxed);
+                    if blocker.is_some() {
+                        W::stood_end(us);
+                    }
                 }
                 (state.asked, state.next)
             };
+            // (The jobs are stages of their own; this is what is between them.)
+            let looking = crate::stages::open("the line: looking at it, between jobs");
             self.look(limit);
+            drop(looking);
             let mut state = self.lock();
             state.served = state.served.max(asked);
             drop(state);
@@ -778,6 +869,20 @@ impl Work for Job {
         }
     }
 
+    fn stood_told() -> bool {
+        crate::list::thin::stood_told()
+    }
+
+    fn stood_begin(ask: &Ask) {
+        if let Ask::Lists(recordings) = ask {
+            crate::list::thin::stood_begin(recordings);
+        }
+    }
+
+    fn stood_end(us: u64) {
+        crate::list::thin::stood_end(us);
+    }
+
     fn met(ask: &Ask) -> bool {
         match ask {
             &Ask::Wait(fence, value) => crate::fence::completed(fence as This) >= value,
@@ -977,6 +1082,9 @@ impl Work for Job {
             // (A folded one is unfolded, never done.)
             Job::Wait(..) | Job::Value(..) | Job::Lists(..) => {}
             Job::Run(queue, lists, order) => {
+                if crate::frame_end::watched() {
+                    crate::frame_end::lane_submission(false);
+                }
                 crate::host::title_queue_kind(super::queue(queue as This).kind);
                 #[cfg(feature = "diagnostics")]
                 crate::capture::op(queue, || format!("RUN submission of {} lists (its thread's)", order.len()));
@@ -987,6 +1095,9 @@ impl Work for Job {
                 QUEUED.fetch_sub(1, Relaxed);
             }
             Job::Joined(queue, lists, order, parts, signals) => {
+                if crate::frame_end::watched() {
+                    crate::frame_end::lane_submission(!signals.is_empty());
+                }
                 crate::host::title_queue_kind(if JOIN_MIXED.take() { 1 } else { super::queue(queue as This).kind });
                 #[cfg(feature = "diagnostics")]
                 crate::capture::op(queue, || {
@@ -998,15 +1109,20 @@ impl Work for Job {
                 }
                 // (A part that had no list is one all the same.)
                 QUEUED.fetch_sub(1 + parts.len() as u64, Relaxed);
+                // (Signals taken along are never frame-end ones:
+                // `crate::frame_end::lane_submission`.)
                 for (fence, value) in signals {
                     if !crate::host::late_signal(fence, value) {
-                        crate::fence::set(fence as This, value);
+                        crate::frame_end::set(fence, value);
                     }
                 }
             }
             Job::Signal(fence, value) => {
-                if !crate::host::late_signal(fence, value) {
-                    crate::fence::set(fence as This, value);
+                // A frame-end signal (`VICTORY_FRAME_END_FENCE`) is done
+                // there; the others as before.
+                let done = crate::frame_end::watched() && crate::frame_end::lane_signal(fence, value);
+                if !done && !crate::host::late_signal(fence, value) {
+                    crate::frame_end::set(fence, value);
                 }
             }
             Job::Present(texture, overlay, shown) => {
@@ -1021,6 +1137,9 @@ impl Work for Job {
                     super::show_planes(&texture.texture, state, over, shown);
                 }
                 QUEUED.fetch_sub(1, Relaxed);
+                if crate::frame_end::watched() {
+                    crate::frame_end::lane_present();
+                }
             }
         }
         // (The mark was this submission's alone.)
@@ -1152,6 +1271,35 @@ fn frames_most() -> usize {
 fn number(name: &str) -> Option<usize> {
     std::env::var(name).ok()?.trim().parse().ok()
 }
+
+/// Whether the title waiting at its present goes on before the present ahead
+/// of it ([`frames_most`]) is done (`VICTORY_PRESENT_RELEASE=<n>`; unset: once
+/// it is done, as before): once that present is being done or has at most `n`
+/// submissions in front of it in the line (0: when we take it). Less than the
+/// whole frame `VICTORY_SUBMIT_FRAMES=2` gives: the title begins its next frame
+/// while we finish the one before (the present's own list and Present, or its
+/// last `n` submissions), so that our line, and the card, run dry less often;
+/// never with two presents ahead of its own. Diagnostics builds can switch it
+/// during a run (`VICTORY_AB`; on: the variable's `n` or 0). With `n` = 2,
+/// measured inside runs (MiniVI `405926d`, `VICTORY_AB`, 10 s phases in a busy
+/// area, two runs): the frame's p90 4.2 +- 1.4 ms shorter, its median
+/// 1.0 +- 0.6, the title 2.8 ms a frame less at its presents, the time from its
+/// present call to ours shown no longer. Off by default here: the title's
+/// present may then see our list and Present done a little after it would
+/// otherwise, so an in-game A/B is needed before this is played with.
+fn release_ahead() -> Option<usize> {
+    static AHEAD: OnceLock<Option<usize>> = OnceLock::new();
+    let ahead = *AHEAD.get_or_init(|| number("VICTORY_PRESENT_RELEASE"));
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_PRESENT_RELEASE") {
+        return on.then(|| ahead.unwrap_or(0));
+    }
+    ahead
+}
+
+/// Since the last frame line: presents of the title let go before the present
+/// ahead of theirs was done ([`release_ahead`]).
+static RELEASED_AHEAD: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
     /// This is the thread that does what is in the line.
@@ -1365,8 +1513,11 @@ fn jobs_of(this: This, lists: &[This], prep: Option<std::sync::Arc<crate::host::
 pub(super) fn signal(this: This, fence: This, value: u64) {
     let fence = fence as usize;
     LANE.push_behind(this as usize, false, Job::Signal(fence, value), || {
+        if crate::frame_end::watched() {
+            crate::frame_end::at_call();
+        }
         if !crate::host::late_signal(fence, value) {
-            crate::fence::set(fence as This, value);
+            crate::frame_end::set(fence, value);
         }
     });
 }
@@ -1388,11 +1539,19 @@ pub(super) fn present(
 ) {
     QUEUED.fetch_add(1, Relaxed);
     STATS[PRESENTS].fetch_add(1, Relaxed);
+    crate::stages::title_presented();
     LANE.push(this as usize, [Job::Present(texture, overlay, shown)]);
     let began = Instant::now();
     let _waiting = crate::timeline::span("a present waits for the one before it to be sent");
-    LANE.wait_presents(frames_most());
+    LANE.wait_presents_ahead(frames_most(), release_ahead());
     STATS[AT_PRESENT].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+}
+
+/// For the long-frame line (`crate::host`): the microseconds of [`STOOD`]
+/// with nothing in the line and at lists not yet translated, as they stand
+/// (the frame-rate line takes them back to 0; the caller keeps the last).
+pub(super) fn stood() -> [u64; 2] {
+    [STOOD[STOOD_EMPTY].load(Relaxed), STOOD[STOOD_LISTS].load(Relaxed)]
 }
 
 /// For the frame-rate line.
@@ -1402,7 +1561,8 @@ pub(super) fn line(frames: f64) {
     tracing::info!(
         "submissions prepared by a thread of ours, per frame (VICTORY_ASYNC_SUBMIT): {:.1} in {:.1} presents, {:.1} in the line \
          when one was added (at most {:.0}); that thread worked {:.1} ms; threads of the title waited {:.1} ms for room in the \
-         line, {:.1} ms at presents, {:.1} ms in {:.1} drains; waits not met at a present {:.2}; {:.1} of the \
+         line, {:.1} ms at presents ({:.2} let go before the present ahead was done, VICTORY_PRESENT_RELEASE={}), \
+         {:.1} ms in {:.1} drains; waits not met at a present {:.2}; {:.1} of the \
          submissions were prepared together with the one before them (VICTORY_JOIN_PARTS)",
         s[RUNS] / frames,
         s[PRESENTS] / frames,
@@ -1411,6 +1571,8 @@ pub(super) fn line(frames: f64) {
         ms(BUSY),
         ms(ROOM),
         ms(AT_PRESENT),
+        RELEASED_AHEAD.swap(0, Relaxed) as f64 / frames,
+        release_ahead().map_or_else(|| "unset".to_string(), |n| n.to_string()),
         ms(DRAINING),
         s[DRAINS] / frames,
         s[FORCED] / frames,
@@ -1934,5 +2096,33 @@ mod tests {
         assert!(!lane.has_wait(1));
         assert_eq!(PREP_FLOORS.take(), [1]);
         assert_eq!(*log.lock().unwrap(), ["other_queue", "behind_wait"]);
+    }
+
+    /// `VICTORY_PRESENT_RELEASE`: the title waiting at its present goes on
+    /// once the present ahead of it has at most so many submissions in front
+    /// of it, or is being done; never with two presents ahead of its own.
+    #[test]
+    fn the_title_is_let_go_as_the_present_ahead_comes_near() {
+        let lane: Lane<T> = Lane::new();
+        let log: Log = Default::default();
+        lane.push(1, [T::Run("a", log.clone()), T::Run("b", log.clone()), T::Present("one", log.clone())]);
+        lane.push(1, [T::Run("c", log.clone()), T::Present("two", log.clone())]);
+        let released = |ahead| Lane::<T>::released(&lane.lock(), 1, ahead);
+        // Two submissions in front of the present ahead.
+        assert!(!released(0) && !released(1) && released(2));
+        // One left; then none.
+        lane.lock().items.pop_front();
+        assert!(!released(0) && released(1));
+        lane.lock().items.pop_front();
+        assert!(released(0));
+        // Taken out to be done: not counted off yet.
+        lane.lock().items.pop_front();
+        assert_eq!(lane.lock().presents, 2);
+        assert!(released(0));
+        // With it let go, the wait returns at once (nothing serves this line).
+        lane.wait_presents_ahead(1, Some(0));
+        // A third present: the one ahead is not the title's last but one.
+        lane.push(1, [T::Present("three", log.clone())]);
+        assert!(!released(5));
     }
 }

@@ -186,9 +186,21 @@ pub(crate) fn hang_after(value: Option<&str>) -> Option<Duration> {
     (seconds > 0.0).then(|| Duration::try_from_secs_f64(seconds).ok()).flatten()
 }
 
+/// What says more of a hang, after its dump ([`report_hangs_with`]).
+static HANG_REPORT: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// Sets what the hang watch calls after a hang dump and its line (the host
+/// renderer's fences and what is in the air, `victory_gpu::hang_report`).
+/// It runs on the watch's thread and must not wait for what the stuck
+/// threads may hold.
+pub fn report_hangs_with(report: fn()) {
+    let _ = HANG_REPORT.set(report);
+}
+
 /// Starts a thread that writes a `hang` dump (and says so in the crash log)
 /// when `progress` (the frames begun) stops moving for `VICTORY_HANG_DUMP`
-/// seconds. Does nothing when dumps are off.
+/// seconds, then calls what [`report_hangs_with`] set. Does nothing when
+/// dumps are off.
 pub fn watch_for_hangs(progress: fn() -> u64) {
     let Some(after) = hang_after(std::env::var("VICTORY_HANG_DUMP").ok().as_deref()) else {
         return;
@@ -219,6 +231,9 @@ pub fn watch_for_hangs(progress: fn() -> u64) {
             };
             tracing::warn!("{text}");
             crate::crash::log_crash(&text);
+            if let Some(report) = HANG_REPORT.get() {
+                report();
+            }
         }
     });
     if let Err(e) = spawned {
@@ -274,26 +289,70 @@ mod tests {
         assert!(!stall.tick(8, s(200)));
     }
 
+    /// Threads the next test's child parks while it dumps itself.
+    const PARKED: usize = 3;
+
+    /// In a child process of the next test: writes a dump of itself into
+    /// `VICTORY_DUMP_CHILD_DIR` with [`PARKED`] threads of its own waiting.
+    /// A dump of the own process suspends every other thread and can then
+    /// wait for a lock one of them holds (the heap's, the loader's): with
+    /// the other tests running beside it that hung the test binary, so here
+    /// nothing else runs.
+    #[test]
+    fn dump_child() {
+        let Some(dir) = std::env::var_os("VICTORY_DUMP_CHILD_DIR") else {
+            return;
+        };
+        let ready = std::sync::Arc::new(std::sync::Barrier::new(PARKED + 1));
+        let release = std::sync::Arc::new(std::sync::Barrier::new(PARKED + 1));
+        let parked: Vec<_> = (0..PARKED)
+            .map(|_| {
+                let (ready, release) = (ready.clone(), release.clone());
+                std::thread::spawn(move || {
+                    ready.wait();
+                    release.wait();
+                })
+            })
+            .collect();
+        ready.wait();
+        // Let the harness's main thread settle into its wait for this test.
+        std::thread::sleep(Duration::from_millis(100));
+        // SAFETY: no exception.
+        let path = unsafe { write_to(dir.as_ref(), "test", Kind::Normal, std::ptr::null()) };
+        release.wait();
+        for thread in parked {
+            thread.join().unwrap();
+        }
+        path.expect("dump written");
+    }
+
     #[test]
     fn a_dump_of_this_process_is_written_with_its_threads() {
         let dir = tempfile::tempdir().unwrap();
-        let blocked = std::sync::Arc::new(std::sync::Barrier::new(2));
-        let other = blocked.clone();
-        let waiter = std::thread::spawn(move || other.wait());
-        // SAFETY: no exception.
-        let path = unsafe { write_to(dir.path(), "test", Kind::Normal, std::ptr::null()) }
-            .expect("dump written");
-        blocked.wait();
-        waiter.join().unwrap();
-        assert!(path.file_name().unwrap().to_string_lossy().ends_with("-test.dmp"));
-        let bytes = std::fs::read(&path).unwrap();
-        assert_eq!(&bytes[..4], b"MDMP");
-        // The stream directory names a thread list (stream type 3).
-        let streams = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
-        let at = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
-        let types: Vec<u32> = (0..streams)
-            .map(|i| u32::from_le_bytes(bytes[at + 12 * i..at + 12 * i + 4].try_into().unwrap()))
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "minidump::tests::dump_child", "--nocapture"])
+            .env("VICTORY_DUMP_CHILD_DIR", dir.path())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+        let dumps: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
             .collect();
-        assert!(types.contains(&3), "{types:?}");
+        assert_eq!(dumps.len(), 1, "{dumps:?}");
+        let path = &dumps[0];
+        assert!(path.file_name().unwrap().to_string_lossy().ends_with("-test.dmp"));
+        let bytes = std::fs::read(path).unwrap();
+        assert_eq!(&bytes[..4], b"MDMP");
+        let u32_at = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+        // The stream directory names a thread list (stream type 3)...
+        let streams = u32_at(8) as usize;
+        let at = u32_at(12) as usize;
+        let types: Vec<u32> = (0..streams).map(|i| u32_at(at + 12 * i)).collect();
+        let list = types.iter().position(|&t| t == 3);
+        assert!(list.is_some(), "{types:?}");
+        // ...with the dumping thread and the parked ones in it.
+        let threads = u32_at(u32_at(at + 12 * list.unwrap() + 8) as usize) as usize;
+        assert!(threads > PARKED, "{threads} threads");
     }
 }

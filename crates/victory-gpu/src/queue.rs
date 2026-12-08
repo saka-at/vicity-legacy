@@ -416,7 +416,13 @@ pub(crate) fn release_held(all: bool) {
                     // for, if anything was.
                     Held::Signal(fence, value) => {
                         if !crate::host::late_signal(fence, value) {
-                            crate::fence::set(fence as This, value);
+                            // (With frame-end spacing, behind any value
+                            // held, in order: `crate::frame_end::pacing`.)
+                            if crate::frame_end::pacing() {
+                                crate::frame_end::set(fence, value);
+                            } else {
+                                crate::fence::set(fence as This, value);
+                            }
                         }
                     }
                 }
@@ -466,12 +472,21 @@ pub(crate) fn queued() -> u64 {
     behind::queued()
 }
 
+/// For the long-frame line: microseconds the line's thread stood with nothing
+/// in the line and at lists not yet translated, as they stand (0 without the
+/// line).
+#[cfg(windows)]
+pub(crate) fn stood_counts() -> [u64; 2] {
+    behind::stood()
+}
+
 /// For the frame-rate line.
 #[cfg(windows)]
 pub(crate) fn behind_line(frames: f64) {
     if behind::on() {
         crate::list::thin::line(frames);
         behind::line(frames);
+        crate::frame_end::line(frames);
     }
 }
 
@@ -569,9 +584,17 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     if lists.is_null() {
         return;
     }
+    // Compacted sizes the builds in these lists asked go into their slots
+    // now, before this returns to the title (`VICTORY_BVH_SIZE_ANSWER_AT`;
+    // one atomic load when none wait).
+    // SAFETY: the title passes `count` lists.
+    crate::bvh_sizes::submitted(unsafe { std::slice::from_raw_parts(lists, count as usize) });
     let _called = crate::timeline::span("the title's ExecuteCommandLists");
+    crate::stages::title_submitted();
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::timeline::title_thread();
+    #[cfg(windows)]
+    title_thread_is(0);
     #[cfg(windows)]
     if let Some(host) = crate::host::host() {
         // SAFETY: the title passes `count` lists.
@@ -964,6 +987,29 @@ fn system_timestamp() -> u64 {
 /// Frames presented so far.
 static FRAMES: AtomicU64 = AtomicU64::new(0);
 
+/// The title's threads a profile names (`victory_loader::profile_on_schedule`):
+/// the one that last submitted to a queue of ours, the one that last
+/// presented (0: none yet). Not counted otherwise.
+#[cfg(windows)]
+static TITLE_THREADS: [std::sync::atomic::AtomicU32; 2] = [const { std::sync::atomic::AtomicU32::new(0) }; 2];
+
+/// This thread is the title's that submits (`0`) or presents (`1`) now.
+#[cfg(windows)]
+fn title_thread_is(what: usize) {
+    // SAFETY: no preconditions.
+    let id = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+    if TITLE_THREADS[what].load(Ordering::Relaxed) != id {
+        TITLE_THREADS[what].store(id, Ordering::Relaxed);
+    }
+}
+
+/// [`TITLE_THREADS`]: the thread that last submitted, the one that last
+/// presented.
+#[cfg(windows)]
+pub(crate) fn title_threads() -> [u32; 2] {
+    [0, 1].map(|i| TITLE_THREADS[i].load(Ordering::Relaxed))
+}
+
 /// The title's presents so far (its next is this plus one).
 #[cfg(windows)]
 pub(crate) fn title_presents() -> u64 {
@@ -992,6 +1038,8 @@ extern "system" fn present(
     let called = crate::timeline::span("the title's Present");
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::timeline::title_thread();
+    #[cfg(windows)]
+    title_thread_is(1);
     // Submissions sent to the card and not waited for are settled first,
     // and what that frees runs in its own order, before anything is forced.
     #[cfg(windows)]

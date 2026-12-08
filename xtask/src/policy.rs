@@ -12,6 +12,8 @@ use anyhow::{Context, Result, bail};
 
 // (The translator's one file is 570 KiB of source.)
 const MAX_FILE_SIZE: usize = 640 * 1024;
+/// Rust sources may grow larger (owner's decision, 2026-12-04); every other check still applies.
+const MAX_RS_FILE_SIZE: usize = 1024 * 1024;
 const MAX_ENCODED_RUN: usize = 512;
 
 const ALLOWED_EXTENSIONS: &[&str] = &[
@@ -45,6 +47,18 @@ const EXCEPTIONS: &[(&str, &str)] = &[
     (
         "bin/fidelityfx-2.4.0/amd_fidelityfx_framegeneration_dx12.dll",
         "AMD's signed FidelityFX SDK 2.4.0 redistributable (MIT), not from the game: FSR frame generation (owner's decision, 2026-11-28)",
+    ),
+    (
+        "apps/victory/assets/logo.png",
+        "the Vicity app icon, our own drawing (scripts/vicity-logo.ps1), not from the game: embedded as the launcher's window icon (owner's request, 2026-12-06)",
+    ),
+    (
+        "apps/victory/assets/logo.ico",
+        "the Vicity app icon at 16 to 256 px, our own drawing (scripts/vicity-logo.ps1), not from the game: for the executables (owner's request, 2026-12-06)",
+    ),
+    (
+        "apps/victory/assets/vicity-logo.svg",
+        "the Vicity app icon's vector source, our own drawing, not from the game (owner's request, 2026-12-06)",
     ),
 ];
 
@@ -169,9 +183,14 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
     if !allowed {
         problems.push("file type not on the allowlist".to_owned());
     }
-    if content.len() > MAX_FILE_SIZE {
+    let max_size = if ext.as_deref() == Some("rs") {
+        MAX_RS_FILE_SIZE
+    } else {
+        MAX_FILE_SIZE
+    };
+    if content.len() > max_size {
         problems.push(format!(
-            "{} bytes exceeds the {MAX_FILE_SIZE}-byte limit",
+            "{} bytes exceeds the {max_size}-byte limit",
             content.len()
         ));
     }

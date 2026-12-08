@@ -42,18 +42,24 @@ the game. They ship by this fork's owner's decision (2026-11-28) so that
 exact path in `xtask/src/policy.rs`. The repository's licence does not
 cover them.
 
+`apps/victory/assets/logo.png`, `logo.ico` and `vicity-logo.svg`: the
+Vicity app icon, our own drawing (made by `scripts/vicity-logo.ps1`), not
+from the game. They are binary or of a type the allowlist does not take,
+so they are listed by exact path in `xtask/src/policy.rs` (owner's request,
+2026-12-06).
+
 ## Where data lives
 
 Outside the repository, configured in `victory.toml`: `game_dir` (the
 user's dump), `test_titles`, and `cache_dir` for everything derived
-(default `%LOCALAPPDATA%\revictory\cache`).
+(default `%LOCALAPPDATA%\vicity\cache`).
 
 ## Enforcement
 
 1. `.gitignore` keeps common data types out of `git status`.
 2. `cargo xtask policy` (run by the pre-commit hook; install with
    `cargo xtask install-hooks`) is an allowlist: files must have an allowed
-   type, be under 640 KiB, contain no binary data or known binary
+   type, be under 640 KiB (1 MiB for `.rs`), contain no binary data or known binary
    signatures, and hold no long hex/base64 runs. Exceptions need an entry
    with a reason in `xtask/src/policy.rs`.
 3. At runtime, everything that writes derived data calls

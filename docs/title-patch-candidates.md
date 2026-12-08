@@ -324,6 +324,21 @@ learn which levels the console build actually runs at before choosing values.
 Per the user's call (2026-11-27), no lower preset is wired into `play.ps1`: this is a tool for
 measured A/B runs, not a default.
 
+Detail members (2026-12-06, `FIELDS`): the same switch also takes seven members that
+`settings.xml` holds, with their own types and ranges: `asyncComputeEnabled` (bool, coll+0xa0,
+one byte), `grassLod` (float +0xc8, 0.25-1.5), `lodScale` (float +0xd4, 0.5-1.5),
+`smallCullThreshold` (float +0x10c, 0-4), `vehicleHDCount` (int +0x18c, 0-8),
+`waterReflectionResX/Y` (int +0x1a0/+0x1a4, 128-2048 / 64-1024). Names may be written with
+underscores (`lod_scale`). Offsets and types from the parser metadata: advancedGraphics is the
+0x148-byte structure whose header is at `+0x6c38590` (80 member offsets), its 80 records (0x2c
+bytes, enums 0x37) lie in member order before it, named by joaat hash; the walk puts every enum
+of the table in C at its known place. The apply function reads `lodScale` and
+`smallCullThreshold` with `vmovss xmm0, [rsi+0d4h]` / `[rsi+10ch]` (`+0x224360e`, `+0x2243655`).
+The stubs keep the title's own value of a member before replacing it, and a thread logs "quality:
+the title's lodScale 1 -> 0.85 (ours)"; the settings probe logs the live values ("title
+settings: the live detail fields"). Unlike the enums, these would be written into `settings.xml`
+if the title saved its settings during the run.
+
 ## F. scalingMode is a post-upscale resolution scale (not tried)
 
 `+0x1de4030` (render size, a settings listener) makes the upscaler's output size `+0x99fecf8/c` =

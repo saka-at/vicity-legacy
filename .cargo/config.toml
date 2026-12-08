@@ -1,2 +1,7 @@
 [alias]
 xtask = "run --quiet --package xtask --"
+
+[env]
+# libdeflate 1.27 (victory-hle's `libdeflater`) uses C11 atomics, which MSVC's
+# cl only accepts with /std:c11.
+CFLAGS_x86_64_pc_windows_msvc = "/std:c11"

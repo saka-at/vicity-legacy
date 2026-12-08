@@ -3,7 +3,10 @@
 //! Every command reads the user's own files and writes only to stdout or to
 //! the user's cache directory (outside the repository).
 
+#[cfg(windows)]
+mod adapters;
 mod census;
+mod gate;
 mod inspect;
 #[cfg(windows)]
 mod launcher;
@@ -36,6 +39,8 @@ struct Cli {
 #[derive(Subcommand)]
 #[allow(clippy::large_enum_variant)]
 enum Command {
+    /// Print the shared folder for settings, caches and title data.
+    DataRoot,
     /// Summarise one PE image: headers, sections, imports, TLS, build id.
     Inspect {
         file: PathBuf,
@@ -82,6 +87,10 @@ enum Command {
         #[arg(long)]
         ops: Option<PathBuf>,
     },
+    /// Compare emitted DXIL from two victory executables on a local shader file.
+    TranslateAb(translate::ab::Compare),
+    /// Emit machine-readable translation outcomes for translate-ab.
+    TranslatePass(translate::ab::Pass),
     /// Run every shader found (containers, SGD5 files) through the
     /// translator and report what it cannot handle yet.
     ///
@@ -213,6 +222,86 @@ enum Command {
     },
     /// Show the resolved configuration and check it.
     Config,
+    /// Judge one run's log: PASS, FAIL or ERROR with the reasons, and the
+    /// numbers (docs/gate.md). Exit code: 0 PASS, 2 FAIL, 3 ERROR.
+    GateReport {
+        log: PathBuf,
+        /// Also write the summary as JSON here (outside the repository).
+        #[arg(long)]
+        json: Option<PathBuf>,
+        /// Seconds in gameplay a run needs to pass.
+        #[arg(long, default_value_t = gate::MIN_PLAY_S)]
+        min_play_s: f64,
+        /// Minimum fifth-percentile FPS across measured gameplay windows.
+        #[arg(long)]
+        min_p5_fps: Option<f64>,
+        /// Seconds of gameplay left out of the frame statistics (warm-up).
+        #[arg(long, default_value_t = 0.0)]
+        skip_s: f64,
+        /// The longest a run may go without a frame line in gameplay.
+        #[arg(long, default_value_t = gate::MAX_FRAME_GAP_S)]
+        max_gap_s: f64,
+        /// Do not fail a run whose end the gate did not ask for (a log of
+        /// play.ps1 or the launcher).
+        #[arg(long)]
+        allow_unrequested_exit: bool,
+        /// Do not fail a run the gate's memory stop ended.
+        #[arg(long)]
+        allow_memory_stop: bool,
+    },
+    /// Compare gate summaries in A/B pairs (a1 b1 a2 b2 ...): refuses runs
+    /// that differ in more than the one intended thing. Exit code 2 when
+    /// refused.
+    GateCompare {
+        #[arg(required = true)]
+        summaries: Vec<PathBuf>,
+        /// What A and B are meant to differ in: `build` and/or setting
+        /// names, comma-separated (default: any one difference other than
+        /// the frame cap, VICTORY_FRAME_INTERVAL_MS, which must be named).
+        #[arg(long)]
+        intended: Option<String>,
+        /// Compare FAIL runs too.
+        #[arg(long)]
+        allow_fail: bool,
+        /// Compare even when refused (the reasons become warnings).
+        #[arg(long)]
+        force: bool,
+        /// Also write the comparison as JSON here (outside the repository).
+        #[arg(long)]
+        json: Option<PathBuf>,
+        /// Compare runs that rendered on different adapters (the summary's
+        /// adapter.name) without forcing everything else.
+        #[arg(long)]
+        allow_other_adapters: bool,
+    },
+    /// List the graphics adapters (index, name, ids, dedicated memory,
+    /// software or not, outputs), the one the layer would render on with
+    /// this environment (`VICTORY_D3D12_ADAPTER`) and the one that owns the
+    /// desktop's primary output. Makes no D3D12 device (docs/gate.md).
+    #[cfg(windows)]
+    Adapters {
+        /// Print JSON instead (scripts/gate.ps1's pre-flight reads it).
+        #[arg(long)]
+        json: bool,
+    },
+    /// The launcher's window (what `victory` without arguments shows), with
+    /// a preset chosen; or a preset started at once, or printed.
+    #[cfg(windows)]
+    Launcher {
+        /// A preset: its name (a file in %LOCALAPPDATA%\vicity\presets,
+        /// with or without .txt, or the `name=` of one there) or a file's
+        /// path.
+        #[arg(long)]
+        preset: Option<String>,
+        /// Start it at once, as the Start button does (the window shows the
+        /// progress and the checks as usual).
+        #[arg(long)]
+        start: bool,
+        /// Print the runtime build, its arguments and every VICTORY_
+        /// setting the game would get, sorted, and exit.
+        #[arg(long, conflicts_with = "start")]
+        print: bool,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -235,18 +324,24 @@ fn parse_jobs(value: &str) -> Result<usize, &'static str> {
 }
 
 fn main() -> Result<()> {
-    victory_core::logging::init("info");
-    // The audio recorder `run` starts for `VICTORY_AUDIO_CAPTURE`.
-    #[cfg(all(windows, feature = "diagnostics"))]
-    if victory_hle::modules::audio::capture::child() {
-        return Ok(());
-    }
-    // Started without arguments, as from Explorer: the launcher.
+    // Both Explorer and the Windows audio recorder start without arguments.
     #[cfg(windows)]
     if std::env::args_os().len() <= 1 {
+        victory_core::logging::init("info");
+        if victory_hle::modules::audio::capture::child() {
+            return Ok(());
+        }
         return launcher::run();
     }
     let cli = Cli::parse();
+    match cli.command {
+        // A path query must not create the configured log file before migration.
+        Command::DataRoot => victory_core::logging::init_stderr("warn"),
+        // Opening VICTORY_LOG_FILE for runtime logging would truncate the report input
+        // if both paths name the same file.
+        Command::GateReport { .. } => {}
+        _ => victory_core::logging::init("info"),
+    }
     match cli.command {
         Command::Inspect {
             file,
@@ -265,6 +360,8 @@ fn main() -> Result<()> {
             disasm,
             ops,
         } => shader::run(paths, verbose || disasm, disasm, ops),
+        Command::TranslateAb(options) => options.run(),
+        Command::TranslatePass(options) => options.run(),
         Command::Translate {
             paths,
             validate,
@@ -310,7 +407,39 @@ fn main() -> Result<()> {
         #[cfg(all(windows, feature = "diagnostics"))]
         Command::Replay(options) => replay::run(options),
         Command::RpfScan { archive, out, find, all, labels } => rpf_scan::run(&archive, &out, &find, all, labels),
+        Command::DataRoot => { println!("{}", victory_core::config::user_root()?.display()); Ok(()) }
         Command::Config => show_config(),
+        Command::GateReport {
+            log,
+            json,
+            min_play_s,
+            min_p5_fps,
+            skip_s,
+            max_gap_s,
+            allow_unrequested_exit,
+            allow_memory_stop,
+        } => {
+            anyhow::ensure!(min_p5_fps.is_none_or(|v| v.is_finite() && v > 0.0), "--min-p5-fps requires a positive finite number");
+            let thresholds = gate::Thresholds {
+                min_p5_fps,
+                min_play_s,
+                skip_s,
+                max_gap_s,
+                require_gate_stop: !allow_unrequested_exit,
+                fail_on_memory_stop: !allow_memory_stop,
+            };
+            let code = gate::run_report(&log, json.as_deref(), &thresholds)?;
+            std::process::exit(code)
+        }
+        Command::GateCompare { summaries, intended, allow_fail, force, json, allow_other_adapters } => {
+            let options = gate::CompareOptions { intended, allow_fail, force, allow_other_adapters };
+            let code = gate::run_compare(&summaries, json.as_deref(), &options)?;
+            std::process::exit(code)
+        }
+        #[cfg(windows)]
+        Command::Adapters { json } => adapters::run(json),
+        #[cfg(windows)]
+        Command::Launcher { preset, start, print } => launcher::command(preset, start, print),
     }
 }
 
