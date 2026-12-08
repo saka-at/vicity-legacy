@@ -7103,6 +7103,14 @@ fn element_size(desc: &D3D12_SHADER_RESOURCE_VIEW_DESC) -> u64 {
     }
 }
 
+/// Where a buffer view's first element begins: `first` elements of
+/// `element` bytes past `base`. `None` past the end of the address space,
+/// as [`raw_window`] and [`buffer_view_ok`] count: the title's heap holds
+/// views with any first element, and such a view is left null.
+fn first_byte(base: u64, first: u64, element: u64) -> Option<u64> {
+    first.checked_mul(element)?.checked_add(base)
+}
+
 /// The title memory a buffer shader or unordered access view reads: its
 /// address and length.
 pub(crate) fn buffer_range(view: &View) -> Option<(u64, u64)> {
@@ -7130,7 +7138,7 @@ pub(crate) fn buffer_range(view: &View) -> Option<(u64, u64)> {
     // SAFETY: a buffer view's union member.
     let buffer = unsafe { desc.Anonymous.Buffer };
     Some((
-        base + buffer.FirstElement * element,
+        first_byte(base, buffer.FirstElement, element)?,
         u64::from(buffer.NumElements) * element,
     ))
 }
@@ -7366,7 +7374,7 @@ fn unordered_range(base: u64, words: &[u32; 10]) -> Option<(u64, u64)> {
         crate::resource::element(desc.Format.0 as u32)?.0
     };
     Some((
-        base + buffer.FirstElement * element,
+        first_byte(base, buffer.FirstElement, element)?,
         u64::from(buffer.NumElements) * element,
     ))
 }
@@ -7543,7 +7551,7 @@ fn buffer_srv(
         let unit = element_size(&desc);
         // SAFETY: a buffer view's union member.
         let own = unsafe { &mut desc.Anonymous.Buffer };
-        let start = address + own.FirstElement * unit;
+        let start = first_byte(address, own.FirstElement, unit)?;
         let kind = (own.StructureByteStride, own.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0, desc.Format.0 as u32);
         match view_home(found, start, u64::from(own.NumElements) * unit, kind) {
             // Its own bytes: it begins where they do.
@@ -7593,7 +7601,7 @@ fn buffer_srv_on(
             );
             return None;
         }
-        buffer.FirstElement += offset / element;
+        buffer.FirstElement = buffer.FirstElement.checked_add(offset / element)?;
     }
     let (first, count, stride) = (buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride);
     let raw = buffer.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
@@ -7676,7 +7684,7 @@ fn buffer_uav(
         };
         // SAFETY: a buffer view's union member.
         let own = unsafe { &mut desc.Anonymous.Buffer };
-        let start = address + own.FirstElement * unit;
+        let start = first_byte(address, own.FirstElement, unit)?;
         let kind = (own.StructureByteStride, own.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0, desc.Format.0 as u32);
         match view_home(found, start, u64::from(own.NumElements) * unit, kind) {
             // Its own bytes: it begins where they do.
@@ -7728,7 +7736,7 @@ fn buffer_uav_on(
             once!(offset, element, "unordered buffer view not on an element of its host copy");
             return None;
         }
-        buffer.FirstElement += offset / element;
+        buffer.FirstElement = buffer.FirstElement.checked_add(offset / element)?;
     }
     buffer.CounterOffsetInBytes = 0;
     let (first, count, stride) = (buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride);
@@ -10003,6 +10011,88 @@ mod tests {
         assert!(!buffer_view_ok(DXGI_FORMAT_R32_TYPELESS, 0, 0, 0, true, 4096));
         // a structured view the host takes as it is
         assert!(buffer_view_ok(DXGI_FORMAT_UNKNOWN, 1, 10, 12, false, 4096));
+    }
+
+    /// A buffer view placed in title memory at `address`, of a buffer of
+    /// four 456-byte elements, from element `first`: a raw shader view of
+    /// dwords (`raw`), else a structured one, or (`unordered`) a structured
+    /// unordered access view.
+    fn placed_buffer_view(address: u64, unordered: bool, raw: bool, first: u64) -> View {
+        let resource: [u32; 14] = [1, 0, 0, 0, 4 * 456, 0, 1, 1 | 1 << 16, 0, 1, 0, 1, 0, 0];
+        let (low, high) = (first as u32, (first >> 32) as u32);
+        let words = match (unordered, raw) {
+            // format, buffer, first element, elements, stride, counter, flags
+            (true, _) => [0, 1, low, high, 3, 456, 0, 0, 0, 0],
+            // format, buffer, mapping, -, first element, elements, stride, flags
+            (false, true) => [39, 1, 5768, 0, low, high, 32, 0, 1, 0],
+            (false, false) => [0, 1, 5768, 0, low, high, 3, 456, 0, 0],
+        };
+        let mut desc = [0u32; 16];
+        desc[..10].copy_from_slice(&words);
+        (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+        View::Placed(unordered, resource, desc)
+    }
+
+    /// A buffer view whose first element lies past the end of the address
+    /// space (the title's heap holds views with any first element) reads no
+    /// title memory; one in range reads where it did.
+    #[test]
+    fn buffer_views_past_the_address_space_read_nothing() {
+        assert_eq!(first_byte(0x1000, 8, 20), Some(0x10a0));
+        assert_eq!(first_byte(0x1000, 0, 0), Some(0x1000));
+        assert_eq!(first_byte(0x1000, u64::MAX / 4, 8), None, "the elements' bytes");
+        assert_eq!(first_byte(u64::MAX - 8, 1, 16), None, "past the base");
+        let at = 0x10_0000;
+        let cases = [(false, true, 4, 32 * 4), (false, false, 456, 3 * 456), (true, false, 456, 3 * 456)];
+        for (unordered, raw, element, bytes) in cases {
+            let view = placed_buffer_view(at, unordered, raw, 1);
+            assert_eq!(buffer_range(&view), Some((at + element, bytes)));
+            assert_eq!(view_address(&view), Some(at + element));
+            for first in [u64::MAX / 2, u64::MAX / element + 1] {
+                let view = placed_buffer_view(at, unordered, raw, first);
+                assert_eq!(buffer_range(&view), None, "{unordered} {raw} {first:#x}");
+                assert_eq!(view_address(&view), None);
+                assert!(buffer_copy(&view).is_none());
+            }
+            // Its first element's bytes fit, but not past the base.
+            let view = placed_buffer_view(u64::MAX - element + 1, unordered, raw, 1);
+            assert_eq!(buffer_range(&view), None, "{unordered} {raw} at the end");
+        }
+    }
+
+    /// Such a view of memory that is there is made null (and the device
+    /// stays), a shader and an unordered access view alike.
+    #[test]
+    fn a_buffer_view_past_the_address_space_is_made_null() {
+        let Some(host) = host() else {
+            return; // no host GPU here
+        };
+        // Kept for good: the host copies made of it stay, and may be brought
+        // up to date from it by later tests.
+        let memory: &'static [u64] = Box::leak(vec![0u64; 1 << 13].into_boxed_slice());
+        let start = (memory.as_ptr() as u64).next_multiple_of(4096);
+        // SAFETY: a plain CPU-side heap of one view.
+        let cpu: ID3D12DescriptorHeap = unsafe {
+            host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 1,
+                ..Default::default()
+            })
+        }
+        .unwrap();
+        // SAFETY: a live heap.
+        let at = unsafe { cpu.GetCPUDescriptorHandleForHeapStart() };
+        for (unordered, raw) in [(false, true), (false, false), (true, false)] {
+            let element = if raw { 4 } else { 456 };
+            for first in [u64::MAX / 2, u64::MAX / element + 1, (u64::MAX - start) / element + 1] {
+                let view = placed_buffer_view(start, unordered, raw, first);
+                assert!(make(&view, at).is_none(), "{unordered} {raw} {first:#x}");
+            }
+        }
+        let view = placed_buffer_view(start, false, true, 0);
+        assert!(make(&view, at).is_some_and(|made| made.is_some()), "in range");
+        // SAFETY: a plain device query.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
     }
 
     /// The raw twin of a view shows the same bytes: typed and structured ones
