@@ -10848,7 +10848,7 @@ impl HostList {
     /// ([`indirects`]).
     /// `at`: where the title's arguments and count lie (0: none), for an
     /// indirect execution.
-    pub(crate) fn ran_indirect(&self, pipeline: usize, name: &str, kind: u32, count: u32, user: &[u32], at: [u64; 2]) {
+    pub(crate) fn ran_indirect(&self, pipeline: usize, name: &str, kind: u32, count: u32, user: &[u32], at: [indirects::At; 2]) {
         if crumbs() {
             let mut all = self.indirects.lock().unwrap_or_else(|e| e.into_inner());
             all.note(pipeline, name, kind, count, user);
@@ -15602,9 +15602,9 @@ fn indirects_around(history: &[D3D12_AUTO_BREADCRUMB_OP], done: usize, all: &ind
         // Where its arguments (and count) lie, and what card-owns-all made
         // of that memory.
         if !direct {
-            for (whose, va) in ["arguments", "count"].into_iter().zip(all.at(nth)) {
-                if va != 0 {
-                    text.push_str(&format!(", its {whose} at {va:#x}{}", crate::cardall::about(va)));
+            for (whose, at) in ["arguments", "count"].into_iter().zip(all.at(nth)) {
+                if at.0 != 0 {
+                    text.push_str(&format!(", its {whose} at {:#x}{}", at.0, crate::cardall::about(at)));
                 }
             }
         }

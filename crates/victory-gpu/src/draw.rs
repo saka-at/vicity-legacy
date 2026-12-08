@@ -5330,7 +5330,7 @@ impl State {
                         #[cfg(feature = "diagnostics")]
                         list.note_op(|| self.op_text(format!("mesh {x}"), false));
                         self.mesh_scissor(list, true);
-                        list.ran_indirect(p.pso.as_raw() as usize, &p.name, crate::host::indirects::DIRECT, x, &self.user, [0; 2]);
+                        list.ran_indirect(p.pso.as_raw() as usize, &p.name, crate::host::indirects::DIRECT, x, &self.user, [(0, 0, 0, 0); 2]);
                         // (The host takes 65,535 groups in a dimension: more is
                         // undefined there.)
                         if x > 65_535 {
@@ -8010,7 +8010,12 @@ impl State {
         if crate::host::crumbs() {
             let rays = p.stages.first().is_some_and(|s| s.translated().host.ray_queries.lifted() > 0);
             let name = if rays { std::borrow::Cow::Owned(format!("{} (ray queries)", p.name)) } else { std::borrow::Cow::Borrowed(p.name.as_str()) };
-            list.ran_indirect(p.pso.as_raw() as usize, &name, kind, max, &self.user, [arguments, count.unwrap_or(0)]);
+            let at = |s: &std::sync::Arc<crate::shadow::Shadow>, va: u64| {
+                let (start, size) = s.span();
+                (va, s.id(), start, size)
+            };
+            let counted = counter.as_ref().map_or((0, 0, 0, 0), |(s, va)| at(s, *va));
+            list.ran_indirect(p.pso.as_raw() as usize, &name, kind, max, &self.user, [at(&args, arguments), counted]);
         }
         #[cfg(feature = "diagnostics")]
         crate::flashrec::executed(

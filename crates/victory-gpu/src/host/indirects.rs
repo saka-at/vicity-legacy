@@ -20,6 +20,11 @@ pub(crate) const DIRECT: u32 = u32::MAX;
 /// Words of user data kept of each execution.
 pub(crate) const WORDS: usize = 16;
 
+/// Where an indirect execution's arguments (or count) lie: the title's
+/// address, and the host copy it read them out of (number, first address,
+/// bytes).
+pub(crate) type At = (u64, u64, u64, u64);
+
 /// One indirect execution.
 #[derive(Clone, Copy)]
 pub(crate) struct Ran {
@@ -28,8 +33,9 @@ pub(crate) struct Ran {
     count: u32,
     words: [u32; WORDS],
     used: u8,
-    /// Where the title's arguments and count lie (0: none, not told).
-    at: [u64; 2],
+    /// Where the title's arguments and count lie ([`At`]; 0: none, not
+    /// told).
+    at: [At; 2],
 }
 
 #[derive(Default)]
@@ -57,7 +63,7 @@ impl Indirects {
         let used = user.len().min(WORDS);
         let mut words = [0; WORDS];
         words[..used].copy_from_slice(&user[..used]);
-        let ran = Ran { pipeline, kind, count, words, used: used as u8, at: [0; 2] };
+        let ran = Ran { pipeline, kind, count, words, used: used as u8, at: [(0, 0, 0, 0); 2] };
         if kind == DIRECT {
             self.meshes.push(ran);
         } else {
@@ -67,7 +73,7 @@ impl Indirects {
 
     /// Where the title's arguments (and count, or 0) of the last indirect
     /// execution noted lie.
-    pub(crate) fn note_at(&mut self, at: [u64; 2]) {
+    pub(crate) fn note_at(&mut self, at: [At; 2]) {
         if let Some(last) = self.ran.last_mut() {
             last.at = at;
         }
@@ -75,8 +81,8 @@ impl Indirects {
 
     /// Where the `nth` indirect execution's arguments and count lie (0: not
     /// told).
-    pub(crate) fn at(&self, nth: usize) -> [u64; 2] {
-        self.ran.get(nth).map_or([0; 2], |r| r.at)
+    pub(crate) fn at(&self, nth: usize) -> [At; 2] {
+        self.ran.get(nth).map_or([(0, 0, 0, 0); 2], |r| r.at)
     }
 
     pub(crate) fn clear(&mut self) {

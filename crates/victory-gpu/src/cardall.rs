@@ -1831,22 +1831,24 @@ fn why_text(why: usize) -> &'static str {
 }
 
 /// For the report of a lost device (`VICTORY_DRED=1`): of title memory at
-/// `va` (an indirect execution's arguments), what the rule holds of it now,
-/// the copy a lookup finds there, and what happened to it lately. The
-/// state's lock only if free.
-pub(crate) fn about(va: u64) -> String {
+/// `va` (an indirect execution's arguments), read out of copy `read` at
+/// `start` (`bytes`), what the rule holds of it now, the title buffer's copy
+/// a lookup finds there now, and what happened to it lately. The state's
+/// lock only if free.
+pub(crate) fn about((va, read, start, bytes): crate::host::indirects::At) -> String {
     use std::fmt::Write;
     let mut text = String::new();
     if !on() {
         return text;
     }
-    let found = crate::shadow::peek(va, 4);
-    match &found {
+    let _ = write!(text, " (read out of copy {read} {start:#x}+{bytes:#x}");
+    match crate::shadow::peek(va, 4) {
+        Some(c) if c.id() == read => text.push_str(", the title buffer's copy there now"),
         Some(c) => {
-            let (start, size) = c.span();
-            let _ = write!(text, " (in the copy {start:#x}+{size:#x}, copy {}", c.id());
+            let (s, n) = c.span();
+            let _ = write!(text, "; the title buffer's copy there now is another: copy {} {s:#x}+{n:#x}", c.id());
         }
-        None => text.push_str(" (no title buffer's copy"),
+        None => text.push_str("; no title buffer's copy there now"),
     }
     match STATE.try_lock() {
         Ok(state) => {
@@ -1857,7 +1859,8 @@ pub(crate) fn about(va: u64) -> String {
                     let span = alive.as_ref().map(|c| c.span());
                     let _ = write!(
                         text,
-                        "; owned now {a:#x}..{b:#x} by copy {id}{}{}",
+                        "; owned now {a:#x}..{b:#x} by {}copy {id}{}{}",
+                        if id == read { "that " } else { "ANOTHER " },
                         span.map_or_else(|| " (gone)".to_owned(), |(s, n)| format!(" {s:#x}+{n:#x}")),
                         if alive.is_some_and(|c| crate::shadow::others_over(&c, a, b)) { ", another copy over it" } else { "" }
                     );
