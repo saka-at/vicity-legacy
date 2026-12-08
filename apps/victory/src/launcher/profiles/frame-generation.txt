@@ -1,5 +1,5 @@
 name=Frame generation
-note=Adds an intermediate picture between game frames. Measured setup uses a 60 fps game cap.
+note=Adds a picture between game frames. Keeps the measured 60 fps cap; select 30 for a 30-to-60 target.
 log=0
 rt=hardware
 cap=60

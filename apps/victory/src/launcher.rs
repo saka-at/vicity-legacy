@@ -999,7 +999,13 @@ fn keep_controls(c: &Controls) -> Result<()> {
 
 /// What was kept; the game next to us where none was chosen or it is gone.
 fn kept() -> Choices {
-    let mut c = Choices::read(&read("launcher.txt"), &read("overlay.txt"));
+    let launcher = read("launcher.txt");
+    let overlay = read("overlay.txt");
+    let mut c = if launcher.is_empty() && overlay.is_empty() {
+        presets::builtin(0).choices
+    } else {
+        Choices::read(&launcher, &overlay)
+    };
     resolve_game(&mut c, &here());
     c
 }
