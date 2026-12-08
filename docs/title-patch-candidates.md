@@ -206,6 +206,11 @@ jobs.
   job the pushing thread ran then or had just finished), are kept in a ring per thread. The
   first `n` world joins (return +0x67b779) over 12 ms are written, from 30 ms before their entry
   to 2 ms after their end, to `join-timeline.txt` beside the log; then the recording stops.
+- `VICTORY_JOB_WAKE_UNIT=<1|2|4|8>` (`job_trace.rs`): the pool signal +0x4da4200 is called with
+  the pool's pending weight and asks its wake loop for `ceil(pending / 16)` busy workers, so a
+  pool whose running jobs already cover that leaves its sleeping workers asleep while jobs wait.
+  The switch makes it one worker per that much weight (`add esi, 0fh ; shr esi, 4` at +0x4da420b
+  rewritten, the function's bytes compared first). Off: the title's 16.
 
 Job trace, measured (2026-12-08; club with every job timed, city drive with every 16th, 97 %
 moving):

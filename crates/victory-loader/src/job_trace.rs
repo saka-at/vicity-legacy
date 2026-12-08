@@ -821,6 +821,62 @@ pub unsafe fn apply_asked(base: usize, size: usize, frames: fn() -> u64) -> bool
     true
 }
 
+/// The pool signal `+0x4da4200(pool, pending)` (`Job_PoolSignalPending`), called with the
+/// pool's pending weight after a push: `push rsi ; push rdi ; sub rsp, 28h ; mov esi, edx ;
+/// mov rdi, rcx ; add esi, 0fh ; shr esi, 4 ; mov edx, esi ; call` the wake +0x4da4240, which
+/// wakes idle workers until `ceil(pending / 16)` are busy.
+pub const SIGNAL: Site = Site {
+    at: 0x4da_4200,
+    what: "the job pool signal",
+    bytes: &[0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0x89, 0xd6, 0x48, 0x89, 0xcf, 0x83, 0xc6, 0x0f, 0xc1, 0xee, 0x04, 0x89, 0xf2, 0xe8],
+};
+/// Where in [`SIGNAL`] the `add esi, 0fh ; shr esi, 4` is.
+pub const SIGNAL_UNIT_AT: usize = 0x0b;
+
+/// `VICTORY_JOB_WAKE_UNIT`: the pending weight per worker the signal asks for, 1, 2, 4 or 8;
+/// else (16 is the title's own) none.
+pub fn wake_unit_from(v: Option<&str>) -> Option<u32> {
+    v?.trim().parse::<u32>().ok().filter(|u| [1, 2, 4, 8].contains(u))
+}
+
+/// `add esi, unit - 1 ; shr esi, log2(unit)`: one worker per `unit` of pending weight.
+pub fn wake_unit_code(unit: u32) -> [u8; 6] {
+    [0x83, 0xc6, (unit - 1) as u8, 0xc1, 0xee, unit.trailing_zeros() as u8]
+}
+
+/// Reads `VICTORY_JOB_WAKE_UNIT` and, if set, makes the title's pool signal ask for one
+/// worker per that much pending weight instead of per 16 (its bytes compared first). A line
+/// says what was done.
+///
+/// # Safety
+/// The image of `size` bytes at `base` stays mapped and none of its code runs yet.
+#[cfg(windows)]
+pub unsafe fn apply_wake_unit(base: usize, size: usize) -> bool {
+    let Some(unit) = wake_unit_from(std::env::var("VICTORY_JOB_WAKE_UNIT").ok().as_deref()) else {
+        return false;
+    };
+    let site = &SIGNAL;
+    if site.at + site.bytes.len() > size {
+        return false;
+    }
+    // SAFETY: inside the mapped image (checked above).
+    let live = unsafe { std::slice::from_raw_parts((base + site.at) as *const u8, site.bytes.len()) };
+    if live != site.bytes {
+        tracing::warn!(at = format_args!("{:#x}", site.at), "job wake unit (VICTORY_JOB_WAKE_UNIT): not placed, the title's bytes at title+at ({}) are not the ones expected; the title's wake is left as it is", site.what);
+        return false;
+    }
+    // SAFETY: two whole instructions of the title's code (compared), nothing runs it yet.
+    if let Err(why) = unsafe { crate::constant_ring::write_code(base + site.at + SIGNAL_UNIT_AT, &wake_unit_code(unit)) } {
+        tracing::warn!(why, "job wake unit (VICTORY_JOB_WAKE_UNIT): not placed");
+        return false;
+    }
+    tracing::info!(
+        "job wake unit (VICTORY_JOB_WAKE_UNIT={unit}): the title's pool signal (title+{:#x}, compared) asks for one worker per {unit} of pending weight instead of per 16, so idle workers are woken while jobs wait",
+        site.at + SIGNAL_UNIT_AT
+    );
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -892,6 +948,19 @@ mod tests {
         assert_eq!(code[call], 0xe8);
         assert_eq!(0x2000 + call as i64 + 5 + i64::from(i32::from_le_bytes(code[call + 1..call + 5].try_into().unwrap())), 0x9000);
         assert_eq!(0x2000 + code.len() as i64 + i64::from(i32::from_le_bytes(code[code.len() - 4..].try_into().unwrap())), 0x6009);
+    }
+
+    #[test]
+    fn wake_unit_switch_and_code() {
+        assert_eq!(wake_unit_from(None), None);
+        assert_eq!(wake_unit_from(Some("4")), Some(4));
+        assert_eq!(wake_unit_from(Some("16")), None, "the title's own");
+        assert_eq!(wake_unit_from(Some("3")), None);
+        assert_eq!(&SIGNAL.bytes[SIGNAL_UNIT_AT..SIGNAL_UNIT_AT + 6], &wake_unit_code(16), "the title's add 0fh, shr 4");
+        assert_eq!(wake_unit_code(1), [0x83, 0xc6, 0x00, 0xc1, 0xee, 0x00]);
+        assert_eq!(wake_unit_code(4), [0x83, 0xc6, 0x03, 0xc1, 0xee, 0x02]);
+        // `mov edx, esi ; call` the wake behind it.
+        assert_eq!(&SIGNAL.bytes[SIGNAL_UNIT_AT + 6..], &[0x89, 0xf2, 0xe8]);
     }
 
     #[test]

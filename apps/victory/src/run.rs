@@ -505,6 +505,12 @@ pub fn run(
         if unsafe { victory_loader::job_trace::apply_asked(image.base(), size, victory_hle::frames_begun) } {
             println!("job trace: placed (VICTORY_JOB_TRACE)");
         }
+        // The title's pool signal waking one worker per VICTORY_JOB_WAKE_UNIT of
+        // pending weight instead of 16 (off and nothing changed without it).
+        // SAFETY: as above.
+        if unsafe { victory_loader::job_trace::apply_wake_unit(image.base(), size) } {
+            println!("job wake unit: placed (VICTORY_JOB_WAKE_UNIT)");
+        }
     }
     // The Cheats tab needs a call-in on the threads with the game's task
     // queues (VICTORY_TITLE_QUEUE_HOOK, on unless 0): its task-queue
