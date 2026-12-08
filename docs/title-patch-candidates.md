@@ -168,6 +168,33 @@ once it is 2 **milliseconds** old. Nothing to gain.
 phase with `Sleep(1)`) are used by +0x11fa50 / +0x11f920 (phases 1-4: the suspend/resume path),
 not every frame.
 
+## 10. Task-graph joins and the job pools' wake (report and switch, off)
+
+`crates/victory-loader/src/join_report.rs`. `TaskGraph_WaitAndReset` (+0x5098940, 15 callers; the
+world join at +0x67b774 is on the main thread) waits on the graph's event when its count +0x48 is
+not 0, then stores 0 there at +0x5098990. Pools (+0x71bfd00, 0x40 each; made by +0x582cab0 and
++0x1ad0d60 as in 7): worker records +0 (busy +0x10, event +0x18), queues +8 (0x6008 bytes a level,
+push and pop cursors at +0 and +4), workers +0x14, levels +0x18, spill pool +0x28, the pool idle
+workers take from +0x30. A worker clears its busy flag before it parks (+0x221c398);
+`Job_PoolWakeWorkers(pool, ask)` (+0x4da4240) sets the flag of up to `min(ask, workers) - busy`
+parked workers and signals them; the title calls it (through +0x4da4200) on whatever thread pushes
+jobs.
+
+- `VICTORY_JOIN_REPORT=1`: the join's entry and end call ours (the function, the wake loop and the
+  layout's places compared first). Each main-thread join that waits is timed and the pools read at
+  its entry; a "late start" is a pool with jobs queued while a worker's busy flag was clear. A
+  `join report` line every 10 s and at exit: joins and ms parked a frame, joins over 4/8/12/20 ms
+  and how many began late (by pool), whether any worker of pools 0 and 1 was idle, the pools'
+  state at the entry of joins over 12 ms, the hook's own time a frame, and every minute the joins
+  by call site.
+- `VICTORY_JOIN_WAKE=1` (reports too): at such a join's entry, pools 0 and 1 with jobs queued and a
+  worker idle call the title's own wake loop with `min(busy + queued, workers)`, pool 0's excess
+  to its spill pool, as the title's signal does.
+- `VICTORY_KEEP_PRIORITY_BOOST=1` (`victory-hle` kernel module): the title's
+  `SetProcessPriorityBoost(GetCurrentProcess(), TRUE)` (from +0x21b5cf7) is answered done instead
+  of passed on, so Windows keeps boosting every thread of the process when it wakes. Without the
+  switch it is passed on as before; the call is logged either way.
+
 ## Already done elsewhere (for reference)
 
 Frame rate (`frame_rate.rs`), output size/render scale (`resolution.rs`), constant buffers on 256
