@@ -202,6 +202,32 @@ jobs.
   bits of the askers (0x3f: per-worker scope and mode, 0x7c0: the pool's index and context).
   The 25 costliest per pool are logged at exit.
 
+Job trace, measured (2026-12-08; club with every job timed, city drive with every 16th, 97 %
+moving):
+
+| | club | drive |
+|---|---|---|
+| pool 0: jobs / ms of jobs a frame / busy | 8,669 / 107.8 / 49 % | 8,638 / 129.8 / 46 % |
+| pool 1 | 1,617 / 33.6 / 25 % | 1,082 / 35.3 / 20 % |
+| pool 3 (1 worker) | 29 / 12.7 / 46 % | 37 / 21.1 / 60 % |
+
+Pool 0's time is mostly in four functions:
+- +0x2570310 (31-34 %): a generic node runner. It calls the owner's functor at +0x30 between
+  the owner's +0xa8 object's slots +0x20 and +0x28, sets TLS +0xfe8, and calls +0x78 when the
+  owner's count reaches 0. Many kinds of work run through it.
+- +0x256fa70 (16-19 %).
+- +0x4eaa040 (14-16 %): passes its own pool and level bytes on to +0x5063cc0, so its children
+  stay in the pool.
+- +0x48b4670 (7-9 %).
+
+Pool 1's workers run the same functions (+0x2570310, +0x256fa70, +0x4eaa040, +0x48b4670) plus
++0x23e00f0. There they ask whether the pool is 1 and only read the scope, where pool 0 also sets
+and clears it. The title runs these functions in both pools, along a pool 1 path of their own.
+Only 19 % (drive) to 25 % (club) of pool 0's job time is in functions that asked for no
+per-worker state, mostly small jobs of the +0x48b... family. Pool 0 is busy about half the time
+on average; its saturation is a burst at the world join. Pool 3's one worker spends 2.2 ms a job
+in +0x537f810 (14 ms a frame in the drive).
+
 Measured (2026-12-08, `VICTORY_TITLE_PRIORITIES=jobs`): the main thread makes 8 joins a frame that
 wait and is parked in them 16.1-16.4 ms a frame in the club (about 35 fps) and 20.5-21.7 ms in the
 city drive (about 29 fps); about a third of those joins begin with a pool's job queued while one of

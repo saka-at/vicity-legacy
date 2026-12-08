@@ -584,7 +584,7 @@ mod tests {
         // The head as the TLS pass leaves it, `call thunk ; nop4` (the thunk at 0x9000): called
         // from the stub, then back behind the nine bytes.
         let mut redirected = vec![0xe8];
-        redirected.extend(((0x9000 - (0x6000 + 5)) as i32).to_le_bytes());
+        redirected.extend((0x9000i32 - (0x6000 + 5)).to_le_bytes());
         redirected.extend([0x0f, 0x1f, 0x40, 0x00]);
         let code = get_stub(0x2000, 0x6000, &redirected, 0x1122_3344_5566_7788).unwrap();
         let call = code.len() - 10;
