@@ -22,6 +22,10 @@ use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
 mod hid;
+#[cfg(any(test, windows))]
+mod touchpad;
+#[cfg(windows)]
+pub use hid::map_motion;
 /// Recording, replay, timed scripts and auto-advance (`VICTORY_INPUT_*`).
 mod script;
 /// Which keys and mouse buttons press what on the stand-in pad
@@ -444,9 +448,14 @@ const _: () = assert!(size_of::<KeyState>() == 12 && size_of::<PadState>() == 28
 /// Host input, or a fake in tests.
 trait Source: Send {
     /// The pad in host slot `slot`, `None` when the slot is empty.
-    fn pad(&mut self, slot: usize) -> Option<PadState>;
+    fn pad(&mut self, slot: usize, observe: bool) -> Option<PadState>;
+    /// A valid diagnostic key sequence is still scheduled in this sample.
+    fn scripted_keys_pending(&self) -> bool {
+        false
+    }
+
     /// Keys held down; none while the title's window lacks focus.
-    fn keys(&mut self) -> Vec<KeyState>;
+    fn poll_keys(&mut self, one_pad: bool, stand_in: bool, captured: bool) -> Vec<KeyState>;
     /// Motor speeds: low frequency (left), high frequency (right).
     fn rumble(&mut self, slot: usize, low: u16, high: u16);
     /// The mouse's part of the stand-in pad. When `active` is false (the
@@ -802,18 +811,23 @@ impl Hub {
     /// cursor go.
     fn poll(&self) {
         let captured = overlay_captured();
-        let (pads, keys, mouse) = {
+        let (pads, keys, mouse, _scripted_keys) = {
             let mut source = lock(&self.source);
             let pads: [_; PADS] =
-                std::array::from_fn(|slot| source.pad(slot).map(|pad| if captured { PadState::default() } else { pad }));
-            let keys = if captured { Vec::new() } else { source.keys() };
+                std::array::from_fn(|slot| source.pad(slot, true).map(|pad| if captured { PadState::default() } else { pad }));
             let stand_in_active = self.one_pad || pads.iter().all(Option::is_none);
+            let keys = source.poll_keys(self.one_pad, stand_in_active, captured);
             let mouse = source.mouse(stand_in_active && !captured);
-            (pads, keys, mouse)
+            (pads, keys, mouse, source.scripted_keys_pending())
         };
-        let events = self
-            .state()
-            .poll(&self.devices, self.one_pad, pads, keys, mouse, captured);
+        let mut state = self.state();
+        let events = state.poll(&self.devices, self.one_pad, pads, keys, mouse, captured);
+        #[cfg(windows)]
+        if victory_loader::map_touch::installed() {
+            let driving = state.script.as_ref().is_some_and(|s| s.driving);
+            hid::capture_map_touch(captured || !host::focused() || driving || _scripted_keys);
+        }
+        drop(state);
         self.deliver(events);
     }
 
@@ -939,7 +953,34 @@ impl State {
 }
 
 #[cfg(windows)]
+fn prompt_rows(controls: &Controls) -> Vec<victory_gpu::overlay::prompts::Prompt> {
+    [("a", "Cross"), ("y", "Triangle"), ("lt", "L2"), ("rt", "R2")]
+        .into_iter()
+        .map(|(name, playstation)| {
+            let i = Controls::index(name).expect("known on-foot action");
+            let binding = &controls::BINDINGS[i];
+            let keys = controls.names(i).first().copied().unwrap_or("Unbound");
+            victory_gpu::overlay::prompts::Prompt { action: binding.action, keys, xbox: binding.pad, playstation }
+        })
+        .collect()
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn prompt_rows_follow_primary_and_unbound_controls() {
+    let (controls, warnings) = Controls::parse("a=Mouse5,Space\ny=");
+    assert!(warnings.is_empty());
+    let rows = prompt_rows(&controls);
+    assert_eq!((rows[0].action, rows[0].keys), ("Jump / Climb", "Mouse5"));
+    assert_eq!((rows[1].action, rows[1].keys), ("Interact / Enter vehicle", "Unbound"));
+}
+
+#[cfg(windows)]
 fn host() -> Box<dyn Source> {
+    use victory_gpu::overlay::prompts;
+    if prompts::enabled() {
+        prompts::ACTIONS.get_or_init(|| prompt_rows(controls()));
+    }
     Box::new(host::Host::default())
 }
 
@@ -947,10 +988,10 @@ fn host() -> Box<dyn Source> {
 fn host() -> Box<dyn Source> {
     struct Nothing;
     impl Source for Nothing {
-        fn pad(&mut self, _: usize) -> Option<PadState> {
+        fn pad(&mut self, _: usize, _: bool) -> Option<PadState> {
             None
         }
-        fn keys(&mut self) -> Vec<KeyState> {
+        fn poll_keys(&mut self, _: bool, _: bool, _: bool) -> Vec<KeyState> {
             Vec::new()
         }
         fn rumble(&mut self, _: usize, _: u16, _: u16) {}
@@ -1392,7 +1433,7 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     if one_pad {
         // The one pad is every host pad.
         for slot in 0..PADS {
-            if source.pad(slot).is_some() {
+            if source.pad(slot, false).is_some() {
                 source.rumble(slot, speed(low), speed(high));
             }
         }
@@ -1543,9 +1584,145 @@ pub(crate) fn module() -> HleModule {
     }
 }
 
+/// Keep each analog direction latched until the axis returns near neutral.
+#[cfg(any(test, windows))]
+#[derive(Default)]
+struct PromptPad {
+    buttons: u32,
+    directions: [i8; 6],
+}
+
+#[cfg(any(test, windows))]
+impl PromptPad {
+    fn activity(&mut self, pad: PadState) -> bool {
+        let mut pressed = pad.buttons & !self.buttons != 0;
+        self.buttons = pad.buttons;
+        let axes = [pad.left_trigger, pad.right_trigger, pad.left_x, pad.left_y, pad.right_x, pad.right_y];
+        for (direction, value) in self.directions.iter_mut().zip(axes) {
+            let next = if value >= 0.40 {
+                1
+            } else if value <= -0.40 {
+                -1
+            } else if value * f32::from(*direction) <= 0.20 {
+                0
+            } else {
+                *direction
+            };
+            pressed |= next != 0 && next != *direction;
+            *direction = next;
+        }
+        pressed
+    }
+}
+
+/// Accumulate net movement over a short interval. Small deliberate steps
+/// can take over, while alternating jitter cancels and old motion expires.
+#[cfg(any(test, windows))]
+#[derive(Default)]
+struct PromptMotion {
+    start: Option<Instant>,
+    x: i32,
+    y: i32,
+}
+
+#[cfg(any(test, windows))]
+impl PromptMotion {
+    fn activity(&mut self, now: Instant, dx: i32, dy: i32) -> bool {
+        if self.start.is_some_and(|start| now.duration_since(start) >= Duration::from_millis(180)) {
+            *self = Self::default();
+        }
+        if dx == 0 && dy == 0 {
+            return false;
+        }
+        self.start.get_or_insert(now);
+        self.x = self.x.saturating_add(dx);
+        self.y = self.y.saturating_add(dy);
+        if self.x.unsigned_abs().max(self.y.unsigned_abs()) >= 12 {
+            *self = Self::default();
+            return true;
+        }
+        false
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn prompt_pad_edges_ignore_hold_release_and_drift() {
+    let mut pad = PromptPad::default();
+    let axis = |left_x| PadState { left_x, ..Default::default() };
+    assert!(!pad.activity(axis(0.1)));
+    assert!(pad.activity(axis(0.42)));
+    assert!(!pad.activity(axis(0.38)));
+    assert!(!pad.activity(axis(0.42)));
+    assert!(pad.activity(axis(-0.7)));
+    assert!(!pad.activity(axis(-0.18)));
+    assert!(pad.activity(axis(-0.43)));
+    let held = PadState { buttons: A, ..Default::default() };
+    assert!(pad.activity(held));
+    assert!(!pad.activity(held));
+    assert!(!pad.activity(PadState::default()));
+}
+
+#[cfg(test)]
+#[test]
+fn prompt_mouse_motion_filters_jitter() {
+    let mut motion = PromptMotion::default();
+    let now = Instant::now();
+    for _ in 0..10 {
+        assert!(!motion.activity(now, 2, -2));
+        assert!(!motion.activity(now, -2, 2));
+    }
+    assert!(!motion.activity(now, 8, 0));
+    let later = now + Duration::from_millis(200);
+    assert!(!motion.activity(later, 4, 0));
+    assert!(motion.activity(later, 8, 0));
+}
+
+#[cfg(any(test, windows))]
+fn prompt_key_press(previous: &mut Vec<u8>, held: &[u8], controls: &Controls, eligible: bool) -> bool {
+    let pressed = eligible && bound_key_edge(previous, held, controls);
+    previous.clear();
+    previous.extend_from_slice(held);
+    pressed
+}
+
+#[cfg(any(test, windows))]
+fn bound_key_edge(previous: &[u8], held: &[u8], controls: &Controls) -> bool {
+    // Alt/Windows chords belong to the desktop. F1/F3 and Escape can close
+    // or change overlay UI before the polling thread sees the key.
+    if held.iter().any(|vk| matches!(*vk, 0xA4 | 0xA5 | 0x5B | 0x5C)) {
+        return false;
+    }
+    held.iter().copied().any(|vk| {
+        !matches!(vk, 0x70 | 0x72 | 0x1B) && !previous.contains(&vk)
+            && prompt_bound(vk, controls)
+    })
+}
+
+#[cfg(any(test, windows))]
+fn prompt_bound(vk: u8, controls: &Controls) -> bool {
+    let generic = (0xA0..=0xA5).contains(&vk).then(|| 0x10 + (vk - 0xA0) / 2);
+    controls.keys.iter().flatten().any(|&bound| bound == vk || Some(bound) == generic)
+}
+
+#[cfg(test)]
+#[test]
+fn prompt_keyboard_resumes_after_capture_without_replaying_held_keys() {
+    let mut previous = Vec::new();
+    let controls = Controls::default();
+    let mut poll = |held: &[u8], eligible| prompt_key_press(&mut previous, held, &controls, eligible);
+    assert!(!poll(b"W", false));
+    assert!(!poll(b"W", true));
+    assert!(!poll(&[], false));
+    assert!(poll(b"W", true));
+    assert!(!poll(&[0xA4, 0x09], true)); // Alt+Tab
+    assert!(!poll(&[0x1B], true)); // Escape closing the overlay
+}
+
 /// Host input: XInput pads, the keyboard while our process has focus.
 #[cfg(windows)]
 mod host {
+    use victory_gpu::overlay::prompts::{self, Style};
     use std::time::{Duration, Instant};
 
     use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
@@ -1605,8 +1782,24 @@ mod host {
         }
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum PadId {
+        XInput(usize),
+        Hid(u64),
+    }
+
     #[derive(Default)]
     pub(super) struct Host {
+        #[cfg(feature = "diagnostics")]
+        scripted_keys: (Vec<u8>, bool),
+        prompt_pad: [PromptPad; PADS],
+        prompt_ids: [Option<PadId>; PADS],
+        prompt_sony: [bool; PADS],
+        prompt_edges: [bool; PADS],
+        prompt_owner: Option<PadId>,
+        prompt_motion: PromptMotion,
+        prompt_keys: Vec<u8>,
+        prompt_buttons: [bool; MOUSE_BUTTONS],
         empty_until: [Option<Instant>; PADS],
         /// Pads XInput does not list (a DualSense, a DualShock 4, other HID
         /// pads), and which of them sits in each slot XInput leaves empty.
@@ -1638,6 +1831,7 @@ mod host {
             if self.mouse_locked == locked {
                 return;
             }
+            self.prompt_motion = PromptMotion::default();
             self.mouse_locked = locked;
             CURSOR_LOCKED.store(locked, Ordering::Release);
             if !locked {
@@ -1698,6 +1892,27 @@ mod host {
     }
 
     impl Host {
+        fn route_pad(&mut self, one_pad: bool, eligible: bool) -> Option<Style> {
+            let connected = (0..PADS).filter(|&i| self.prompt_ids[i].is_some());
+            let first = connected.clone().next();
+            let active = connected.take(if one_pad { PADS } else { 1 })
+                .find(|&slot| eligible && self.prompt_edges[slot]);
+            let owner_valid = self.prompt_owner.is_some() && if one_pad {
+                self.prompt_ids.contains(&self.prompt_owner)
+            } else {
+                first.is_some_and(|i| self.prompt_ids[i] == self.prompt_owner)
+            };
+            if let Some(slot) = active.or(first.filter(|_| !owner_valid)) {
+                self.prompt_owner = self.prompt_ids[slot];
+                self.prompt_motion = PromptMotion::default();
+                Some(if self.prompt_sony[slot] { Style::PlayStation } else { Style::Xbox })
+            } else if first.is_none() && self.prompt_owner.take().is_some() {
+                Some(Style::Keys)
+            } else {
+                None
+            }
+        }
+
         /// An XInput pad in this slot, or `None` while XInput leaves the
         /// slot empty.
         fn xinput(&mut self, slot: usize) -> Option<PadState> {
@@ -1716,40 +1931,72 @@ mod host {
 
         /// The HID pad in this slot: the one it had while that one is still
         /// connected, else the oldest one in no slot yet.
-        fn hid(&mut self, slot: usize) -> Option<PadState> {
+        fn hid(&mut self, slot: usize) -> Option<(PadState, bool)> {
             let connected = self.hid.connected();
-            let kept = self.hid_slots[slot].filter(|id| connected.iter().any(|(c, _)| c == id));
+            let kept = self.hid_slots[slot].filter(|id| connected.iter().any(|(c, _, _)| c == id));
             let id = kept.or_else(|| {
                 connected
                     .iter()
-                    .map(|&(id, _)| id)
+                    .map(|&(id, _, _)| id)
                     .find(|id| !self.hid_slots.contains(&Some(*id)))
             });
+            if slot == 0 && id != self.hid_slots[slot] {
+                self.hid.select_map_pad(id);
+            }
             self.hid_slots[slot] = id;
-            connected.into_iter().find(|&(c, _)| Some(c) == id).map(|(_, pad)| pad)
+            connected.into_iter().find(|&(c, _, _)| Some(c) == id).map(|(_, pad, sony)| (pad, sony))
         }
     }
 
     impl Source for Host {
-        fn pad(&mut self, slot: usize) -> Option<PadState> {
+        #[cfg(feature = "diagnostics")]
+        fn scripted_keys_pending(&self) -> bool {
+            self.scripted_keys.1
+        }
+
+        fn pad(&mut self, slot: usize, observe: bool) -> Option<PadState> {
+            #[cfg(feature = "diagnostics")]
+            if slot == 0 {
+                self.scripted_keys = scripted();
+            }
             #[allow(unused_mut)]
-            let mut pad = match self.xinput(slot) {
+            let (mut pad, sony) = match self.xinput(slot) {
                 Some(pad) => {
                     // An XInput pad takes the slot; a HID pad there moves
                     // to a free one.
+                    if slot == 0 && self.hid_slots[slot].is_some() {
+                        self.hid.select_map_pad(None);
+                    }
                     self.hid_slots[slot] = None;
-                    pad
+                    (pad, false)
                 }
-                None => self.hid(slot)?,
+                None => match self.hid(slot) {
+                    Some(pad) => pad,
+                    None => {
+                        if observe { self.prompt_ids[slot] = None; }
+                        return None;
+                    }
+                },
             };
+            if observe && prompts::automatic() {
+                let id = self.hid_slots[slot].map_or(PadId::XInput(slot), PadId::Hid);
+                let same = self.prompt_ids[slot] == Some(id);
+                if !same {
+                    self.prompt_pad[slot] = PromptPad::default();
+                }
+                self.prompt_edges[slot] = self.prompt_pad[slot].activity(pad) && same;
+                self.prompt_ids[slot] = Some(id);
+                self.prompt_sony[slot] = sony;
+            }
             // The scripted keys (`VICTORY_KEYS`) also press the first
             // pad's inputs, by the controls: with a real pad connected the
             // stand-in is not there, and a title that listens to the pad
             // (the title's start screen) saw nothing.
             #[cfg(feature = "diagnostics")]
             if slot == 0 {
-                let keys: Vec<KeyState> =
-                    scripted().into_iter().map(|virtual_key| KeyState { virtual_key, ..Default::default() }).collect();
+                let keys: Vec<KeyState> = self.scripted_keys.0.iter().copied()
+                    .map(|virtual_key| KeyState { virtual_key, ..Default::default() })
+                    .collect();
                 if !keys.is_empty() {
                     pad = merged(pad, fallback(&keys, &MouseState::default()));
                 }
@@ -1757,26 +2004,46 @@ mod host {
             Some(pad)
         }
 
-        fn keys(&mut self) -> Vec<KeyState> {
+        fn poll_keys(&mut self, one_pad: bool, stand_in: bool, captured: bool) -> Vec<KeyState> {
+            let auto = prompts::automatic();
+            if captured && !auto {
+                return Vec::new();
+            }
+            let foreground = focused();
+            let eligible = foreground && !captured;
             #[cfg(feature = "diagnostics")]
-            let mut down = scripted();
+            let mut down = if captured { Vec::new() } else { self.scripted_keys.0.clone() };
             #[cfg(not(feature = "diagnostics"))]
             let mut down = Vec::new();
             // Left/right modifier keys only, as devices report them; no
             // mouse buttons (below 0x08). While the overlay's menu has the
             // input the title gets none anyway; keys held from then on
             // count again once pressed afresh.
-            let open = focused() && !overlay_captured();
-            let held: Vec<u8> = if open {
-                (0x08..=0xFE_u8)
+            let open = eligible && !overlay_captured();
+            if open || auto {
+                // Sample even during suppression so a held key cannot become a new press.
+                static ALL_KEYS: LazyLock<Vec<u8>> = LazyLock::new(|| (0x08..=0xFE).collect());
+                static BOUND_KEYS: LazyLock<Vec<u8>> = LazyLock::new(|| {
+                    ALL_KEYS.iter().copied().filter(|&vk| prompt_bound(vk, controls())).collect()
+                });
+                let observed = if open { &*ALL_KEYS } else { &*BOUND_KEYS };
+                let held: Vec<u8> = observed.iter().copied()
                     .filter(|vk| !(0x10..=0x12).contains(vk) && !controls::is_wheel(*vk) && !down.contains(vk))
                     // SAFETY: plain queries.
                     .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
-                    .collect()
+                    .collect();
+                if auto {
+                    if let Some(style) = self.route_pad(one_pad, open) {
+                        prompts::activity(style);
+                    }
+                    if prompt_key_press(&mut self.prompt_keys, &held, controls(), open && stand_in) {
+                        prompts::activity(Style::Keys);
+                    }
+                }
+                down.extend(self.gate.pass(open, if open { held } else { Vec::new() }));
             } else {
-                Vec::new()
-            };
-            down.extend(self.gate.pass(open, held));
+                down.extend(self.gate.pass(false, Vec::new()));
+            }
             down.into_iter()
                 .map(|vk| KeyState {
                     // SAFETY: plain query.
@@ -1840,6 +2107,9 @@ mod host {
                 input.menu = key_down(0x1B) || settings.keys[controls::MENU_BINDING].iter().any(|&vk| key_down(vk));
             }
             let (grab, buttons) = self.grab.step(&input);
+            let pressed = prompts::automatic() && buttons.iter().zip(self.prompt_buttons).enumerate()
+                .any(|(i, (&now, was))| now && !was && settings.keys.iter().any(|keys| keys.contains(&controls::MOUSE_BUTTONS[i])));
+            self.prompt_buttons = buttons;
             self.apply(grab, title);
             let now = Instant::now();
             let wheel = if input.active && input.lost.is_none() {
@@ -1852,6 +2122,7 @@ mod host {
             let Some((hwnd, client, pos)) = place.filter(|_| self.mouse_locked) else {
                 self.mouse_look.reset();
                 self.mouse_last_poll = None;
+                if pressed { prompts::activity(Style::Keys); }
                 return MouseState { buttons, wheel, ..Default::default() };
             };
 
@@ -1889,10 +2160,31 @@ mod host {
             if !self.mouse_locked {
                 return MouseState { buttons: [false; MOUSE_BUTTONS], wheel, ..Default::default() };
             }
+            if prompts::automatic() && (self.prompt_motion.activity(now, dx, dy) || grab == Grab::Taken || pressed) {
+                prompts::activity(Style::Keys);
+            }
             let (x, y) = self.mouse_look.step(dx, dy, dt, settings.mouse_sens, settings.invert_y);
             let (right_x, right_y) = lift(x, y, settings.mouse_deadzone);
             MouseState { right_x, right_y, buttons, wheel }
         }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn prompt_separate_pads_and_merged_pads_route_different_edges() {
+        let mut host = Host::default();
+        host.prompt_ids[1] = Some(PadId::Hid(7));
+        host.prompt_sony[1] = true;
+        host.prompt_ids[2] = Some(PadId::XInput(2));
+        assert_eq!(host.route_pad(false, true), Some(Style::PlayStation));
+        host.prompt_edges[2] = true;
+        assert_eq!(host.route_pad(false, true), None);
+        assert_eq!(host.route_pad(true, false), None);
+        assert_eq!(host.route_pad(true, true), Some(Style::Xbox));
+        host.prompt_ids[2] = None;
+        assert_eq!(host.route_pad(true, true), Some(Style::PlayStation));
+        host.prompt_ids[1] = None;
+        assert_eq!(host.route_pad(true, true), Some(Style::Keys));
     }
 
     /// Debugging aid: `VICTORY_KEYS=<seconds>:<key>,...` holds each key for
@@ -1901,7 +2193,7 @@ mod host {
     /// (`Enter`, `Esc`, `Back`, `Up`, `LShift`, a letter, ...; no mouse
     /// buttons), which the controls map to the pad.
     #[cfg(feature = "diagnostics")]
-    fn scripted() -> Vec<u8> {
+    fn scripted() -> (Vec<u8>, bool) {
         static SCRIPT: LazyLock<(Instant, Vec<(Duration, Duration, u8)>)> = LazyLock::new(|| {
             let list = std::env::var("VICTORY_KEYS").unwrap_or_default();
             let keys = list.split(',').filter_map(|entry| {
@@ -1918,10 +2210,11 @@ mod host {
         });
         let (start, keys) = &*SCRIPT;
         let now = start.elapsed();
-        keys.iter()
+        let down = keys.iter()
             .filter(|&&(from, to, _)| (from..to).contains(&now))
             .map(|&(_, _, vk)| vk)
-            .collect()
+            .collect();
+        (down, keys.iter().any(|&(from, to, _)| from < to && now < to))
     }
 
     /// The foreground window if it belongs to our process.
@@ -1939,7 +2232,7 @@ mod host {
     }
 
     /// The foreground window is one of ours (the title's or our fallback).
-    fn focused() -> bool {
+    pub(super) fn focused() -> bool {
         foreground_window().is_some()
     }
 
@@ -2034,11 +2327,11 @@ mod tests {
     struct Fake(Arc<Mutex<FakeHost>>);
 
     impl Source for Fake {
-        fn pad(&mut self, slot: usize) -> Option<PadState> {
+        fn pad(&mut self, slot: usize, _: bool) -> Option<PadState> {
             self.0.lock().unwrap().pads[slot]
         }
-        fn keys(&mut self) -> Vec<KeyState> {
-            self.0.lock().unwrap().keys.clone()
+        fn poll_keys(&mut self, _: bool, _: bool, captured: bool) -> Vec<KeyState> {
+            if captured { Vec::new() } else { self.0.lock().unwrap().keys.clone() }
         }
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
             self.0.lock().unwrap().rumble.push((slot, low, high));

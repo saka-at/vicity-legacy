@@ -292,9 +292,11 @@ pub(crate) fn process_line() {
     if (last != 0 && now < last + 30_000) || LAST.compare_exchange(last, now.max(1), Relaxed, Relaxed).is_err() {
         return;
     }
+    let began = std::time::Instant::now();
     let Some([private, working, peak]) = process_counters() else {
         return;
     };
+    let counted = began.elapsed();
     let left = commit_left().unwrap_or(0);
     let card = crate::host::host().and_then(|h| h.video_memory()).map_or(0, |m| m[1]);
     let ram_low = match ram_low_line() {
@@ -306,13 +308,20 @@ pub(crate) fn process_line() {
         ),
         None => String::new(),
     };
+    let split_began = std::time::Instant::now();
+    let split = process_split();
+    let split_took = split_began.elapsed();
+    // (How long the queries took on this thread, the submitting one: the
+    // private working set is counted by walking it.)
     tracing::info!(
-        "process memory: private commit {} MB, working set {} MB (peak {} MB), system commit left {} MB; {}{ram_low}",
+        "process memory: private commit {} MB, working set {} MB (peak {} MB), system commit left {} MB; {}{ram_low}; the counters' query took {:.3} ms, the private working set's {:.3} ms",
         private / MIB,
         working / MIB,
         peak / MIB,
         left / MIB,
-        split_words(working, private, card, process_split())
+        split_words(working, private, card, split),
+        counted.as_secs_f64() * 1000.0,
+        split_took.as_secs_f64() * 1000.0
     );
 }
 

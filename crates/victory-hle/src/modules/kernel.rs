@@ -582,6 +582,61 @@ fn priority_counts(set: &[(u32, i32, i32)]) -> Vec<((i32, i32), usize)> {
     counts.into_iter().collect()
 }
 
+/// `VICTORY_KEEP_PRIORITY_BOOST=1` (off by default): whether the title's
+/// `SetProcessPriorityBoost(process, TRUE)` is answered done instead of
+/// passed on.
+fn keep_priority_boost(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "1")
+}
+
+/// What [`SetProcessPriorityBoost`] answers itself: done, for a call that
+/// would turn the boost off while it is kept; `None`: passed on.
+fn priority_boost_answer(keep: bool, disable: i32) -> Option<i32> {
+    (keep && disable != 0).then_some(1)
+}
+
+/// The title turns Windows' priority boost off for its process (1.0.2.1:
+/// `SetProcessPriorityBoost(GetCurrentProcess(), TRUE)` once at start, from
+/// title+0x21b5cf7): no thread of the process, ours included, is boosted
+/// when it wakes from a wait. Passed on to Windows as before; with
+/// `VICTORY_KEEP_PRIORITY_BOOST=1` a call that turns it off is answered done
+/// and Windows' boost stays. The first calls are said either way.
+pub extern "system" fn SetProcessPriorityBoost(process: *mut c_void, disable: i32) -> i32 {
+    static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let keep = *KEEP.get_or_init(|| keep_priority_boost(std::env::var("VICTORY_KEEP_PRIORITY_BOOST").ok().as_deref()));
+    let answer = priority_boost_answer(keep, disable);
+    if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
+        let caller = return_address_at(2);
+        tracing::info!(
+            ?process,
+            disable,
+            caller = %victory_loader::locate(caller),
+            "the title's SetProcessPriorityBoost: {}",
+            match answer {
+                Some(_) => "answered done, not passed on: Windows' priority boost on wake stays on for every thread (VICTORY_KEEP_PRIORITY_BOOST=1)",
+                None => "passed on to Windows",
+            }
+        );
+    }
+    match answer {
+        Some(done) => done,
+        // SAFETY: the title's own process handle and flag.
+        None => unsafe { windows_sys::Win32::System::Threading::SetProcessPriorityBoost(process, disable) },
+    }
+}
+
+/// The return address `skip` frames up from this function's caller's own
+/// (2: the one that called the caller).
+#[inline(never)]
+fn return_address_at(skip: u32) -> usize {
+    use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
+    let mut frames = [std::ptr::null_mut(); 1];
+    // SAFETY: fills at most one return address.
+    let n = unsafe { RtlCaptureStackBackTrace(skip, 1, frames.as_mut_ptr(), std::ptr::null_mut()) };
+    if n == 1 { frames[0] as usize } else { 0 }
+}
+
 /// Says a title thread held at `given` for `asked`, once for each thread and
 /// value ([`SetThreadPriority`]).
 #[cold]
@@ -747,6 +802,7 @@ pub(crate) fn module() -> HleModule {
             hle_export!(TerminateProcess),
             hle_export!(SetUnhandledExceptionFilter),
             hle_export!(SetThreadPriority),
+            hle_export!(SetProcessPriorityBoost),
             hle_export!(CreateThread),
             hle_export!(SetThreadGroupAffinity),
             hle_export!(GetThreadGroupAffinity),
@@ -963,6 +1019,17 @@ mod host {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_priority_boost_is_kept_only_when_asked() {
+        assert!(!keep_priority_boost(None));
+        assert!(!keep_priority_boost(Some("0")));
+        assert!(!keep_priority_boost(Some("yes")));
+        assert!(keep_priority_boost(Some(" 1 ")));
+        assert_eq!(priority_boost_answer(true, 1), Some(1), "kept: answered done");
+        assert_eq!(priority_boost_answer(false, 1), None, "passed on");
+        assert_eq!(priority_boost_answer(true, 0), None, "turning it on is passed on");
+    }
 
     /// The title's idle and lowest threads run below normal; the others as
     /// it sets them.
