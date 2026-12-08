@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="apps/victory/assets/logo.png" alt="Vicity logo" width="160">
+</p>
+
 # Vicity
 
 *Vicity was formerly ReVIctory. The crate names (`victory-*`), binary name
@@ -14,12 +18,16 @@ A fork of [VIctory](https://github.com/Marvisak/VIctory), a compatibility layer 
 runs an Xbox Series title natively on Windows from files you supply yourself. This
 fork targets AMD RDNA 4 (Radeon RX 9070 XT). Its aim is **ray tracing at 40 to 60 fps
 at 1440p on the Series X settings, never under 30 fps and without visible stutter**.
-The first milestone, an average of 30 fps in every test scene, is reached in the
-lighter scenes and not yet in the heaviest (see [Status](#status)).
+The first milestone, 30 fps or more in every test scene, is reached in the night club,
+Chapter 3 and the opening; the city drive, at 28–30 fps, is the scene still missing
+(see [Status](#status)).
 
 > **This repository contains no game files, code or assets.** You need your own copy
 > of the game. The project is not affiliated with or endorsed by the game's developer
 > or publisher.
+
+Vicity is free and developed in spare time. If it is useful to you, you can
+[support the work via PayPal](https://www.paypal.me/sakacom).
 
 - [Status](#status)
 - [Requirements](#requirements)
@@ -36,40 +44,69 @@ lighter scenes and not yet in the heaviest (see [Status](#status)).
 - [Logs, profiles, captures and troubleshooting](#logs-profiles-captures-and-troubleshooting)
 - [How it works](#how-it-works)
 - [Documentation](#documentation)
+- [Support](#support)
 - [Credits](#credits) · [License](#license)
 
 ---
 
 ## Status
 
-*As of 2026-12-05.* Measured on one PC: Ryzen 7 9800X3D, 32 GB RAM, Radeon RX 9070 XT
-(16 GB), game on an internal NVMe drive, a 60 Hz display. Release build, Series X
-profile, **hardware ray tracing on**, 2560×1440 rendered and shown without upscaling
-unless a row says otherwise, 60 fps cap. Each figure is the median of a 240 s run;
-runs of the same build differ by about ±1 fps.
+*As of 2026-12-08.* Measured on one PC: Ryzen 7 9800X3D, 32 GB RAM, Radeon RX 9070 XT
+(16 GB), 2560×1440 output at 60 Hz. Series X settings, **hardware ray tracing on**,
+FSR 4, 60 fps cap unless a row says otherwise. Each figure is from a run of 100–300 s;
+two runs of the same build differ by about ±0.7 fps.
+
+These figures are measured with what the launcher and the start scripts set by
+default, which since 8 December includes `VICTORY_CARD_OWNS_ALL=1` (the card keeps the
+memory it writes itself) and `VICTORY_TITLE_PRIORITIES=jobs` (the title's job threads
+no longer run above the runtime's).
 
 This describes the `rt-30fps` branch, where the work happens; `main` holds an older
 state of the code.
 
-| Scene | Settings | Frame rate | Frames over 50 ms |
+| Scene | Rendering | Frame rate | Frames over 50 ms |
 |---|---|---|---|
-| Chapter 3, standing | native 1440p | **30–31 fps** | 5–20 % |
-| Chapter 3, standing | FSR 4 Quality | **32.7 fps** | 2–4 % |
-| Chapter 3, walking | native 1440p | 32–33 fps | 10 % |
-| Chapter 3, walking | FSR 4 Quality with frame generation | 33 fps made, about 60 pictures a second shown | |
-| Chapter 3, standing | Series S profile | 32 fps | 0 % |
-| Vice City at night, by the night club (the heaviest scene), standing | native 1440p | **25–27 fps** | 26–37 % |
-| the same | FSR 4 Quality | 28.4 fps | 19 % |
-| the same, played by hand for 30 minutes | native 1440p | median 26.6 fps, slow stretches at 10–22 fps | |
+| Vice City night club (the heaviest scene), standing | FSR 4 Quality | **33–35.7 fps** | 0.2–0.3 % |
+| the same | native 1440p (FSR Native AA) | 30.1 fps (slowest 5 %: 29.6) | 2 % |
+| the same | native 1440p with frame generation | 30.4 fps made, 60 pictures a second shown (98.8 % of pictures up for exactly one refresh) | |
+| Chapter 3, standing | FSR 4 Quality | **38–40 fps** | under 1 % |
+| Chapter 3, standing | native 1440p | 37.8 fps | |
+| Chapter 3, walking | FSR 4 Quality | 42–44 fps (slowest 5 %: 34–36) | |
+| Chapter 3, walking | native 1440p | 39.8 fps (slowest 5 %: 29.7) | |
+| Opening (coffee shop, cuts, chapter 1 cutscene, boat ride), 300 s | FSR 4 Quality | 40.2 fps, slowest 5 % 31.1, no 5-second stretch under 30 | 17 of 9,928 frames |
+| Opening | native 1440p | 36.8 fps | |
+| City drive (the game's own driver in traffic), while moving | FSR 4 Quality | **28–30 fps** (slowest tenth 25–26) | 7–8.5 % of pictures stay up 50 ms |
+| City drive, while moving, balanced detail (see below) | FSR 4 Quality | 30.6–31.1 fps (slowest tenth 27–28) | |
+| City drive, while moving | native 1440p | 28.9 fps | |
+| Any scene with the 30 fps cap and `VICTORY_PRESENT_ALIGN=1` | FSR 4 Quality | 30.0 fps with 149–150 of 150 pictures up for exactly two refreshes (33.3 ms); city drive 29.1 | |
+
+The first milestone, 30 fps or more in every test scene with even frames, is reached
+in the night club, Chapter 3 and the opening. The city drive, at 28–30 fps, is the
+scene still missing; with balanced detail (`VICTORY_TITLE_PATCH=streamHold=on,cascades=3,grassShadows=0`,
+`VICTORY_TITLE_QUALITY=lodScale=0.85`, `VICTORY_TITLE_TEX_POOL_MB=4400`: three instead
+of four sun shadow cascades, no grass shadows, slightly nearer detail steps) it ran at
+30.6–31.1 fps in three drives. 40 fps and more is reached in Chapter 3 walking and in the
+opening at FSR 4 Quality.
+
+Every scene is limited by the processor, not the graphics card: FSR Balanced and
+Performance give no more frames than Quality (night club 32.5 and 31.8 fps against
+34.0). The biggest single gain of 7 December was the title-thread priority mode
+`jobs`: +1.5 to +4 fps in every scene, and the frames over 50 ms fell from 3–5 % to
+0.2–0.7 %.
+
+In the city drive the title loads streamed data again and again: 86 % of what it
+loads was loaded earlier in the same run. This is the open lead for that scene and
+for the late textures there.
 
 | | |
 |---|---|
 | Target | 40–60 fps at 1440p with ray tracing, never under 30 fps, few frames over 50 ms, about 20 GB of RAM |
-| What limits it | In Chapter 3 the processor: about 400 ms of processor time per frame over all threads, 72 ms of it making descriptor tables for each draw. In the city the card: busy about 33 ms a frame at native 1440p |
-| Translator threads | 6 are faster than 10 or 12 on this 8-core processor (26.8 against 25 fps in the city); 4 are 1.5 fps slower but leave only 1–2 % of frames over 50 ms |
+| Working set | The game's working set is 17.0–18.2 GB (7 December) |
+| Translator threads (5 December) | 6 are faster than 10 or 12 on this 8-core processor (26.8 against 25 fps in the city); 4 are 1.5 fps slower but leave only 1–2 % of frames over 50 ms |
+| Series S profile (5 December) | Chapter 3, standing: 32 fps, no frames over 50 ms |
 | Ray tracing | Hardware ray tracing (DXR 1.1 ray queries) in place of the title's own builder and walk: about twice the frame rate of the software path |
 | FSR | FSR 4 or 3.1 upscaling, and frame generation: about 60 pictures a second shown from about 30 made |
-| Memory | Up to 30 GB committed after a long drive in the city (goal: about 20 GB of real RAM); the card's memory at 12.7 of 13.7 GB |
+| Committed memory (5 December) | Up to 30 GB committed after a long drive in the city (goal: about 20 GB of real RAM); the card's memory at 12.7 of 13.7 GB |
 | Streaming | No freezes; textures and models keep up at normal speeds and catch up quickly at high speed |
 | Shaders | Every shader the title uses translates |
 | Audio | Music, effects, TV and phone-call speakers, reverb |
@@ -95,10 +132,20 @@ traced indirect light), no popping objects, the intro movie playing as it should
 
 **Known issues:**
 
-- With ray tracing the frame rate is 30 fps or more only in the lighter scenes; the
-  city at night runs at 25–27 fps with dips below 20.
-- Long and short frames alternate (about 52 and 17 ms), which shows as judder without
-  frame generation.
+- With ray tracing the frame rate is 30 fps or more in the night club, Chapter 3 and
+  the opening, but not in the city drive, which runs at 28–30 fps with FSR 4 Quality
+  (slowest tenth 25–26 fps). Textures and vehicles appear late there and shadows
+  arrive late.
+- At the 60 fps cap frames are still uneven: in the night club about 62 % of pictures
+  stay up for 33 ms, 36 % for 17 ms and 2 % for 50 ms. The 30 fps cap with
+  `VICTORY_PRESENT_ALIGN=1` gives even 33 ms frames; frame generation shows 60
+  pictures a second from 30 made.
+- On the drawbridge in the city the steel grating road can turn black for one to
+  seven seconds just after it comes into view: the traced light does not reach it.
+  Seen in 3 of 11 test drives at the standard title texture pool (3,977 MB), in 3 of
+  3 at 3,600 MB, in 0 of 6 with `VICTORY_TITLE_TEX_POOL_MB=4400`, and in 4 of 7 with
+  that pool and the `streamHold` title patch, which is why the patch is off by
+  default. The cause is being looked for.
 - Committed memory grows to about 30 GB in long sessions; with 32 GB of RAM a large
   page file is needed.
 - A surface can still turn gray for a moment while its texture is swapped. Two fixes
@@ -131,7 +178,7 @@ traced indirect light), no popping objects, the intro movie playing as it should
 1. **Get the code.**
 
    ```powershell
-   git clone https://codeberg.org/saka/vicity -b rt-30fps
+   git clone https://github.com/saka-at/vicity -b rt-30fps
    cd vicity
    copy victory.example.toml victory.toml
    ```
@@ -604,8 +651,9 @@ illumination:
 - **Hardware ray tracing** (the launcher's ray tracing choice "hardware", or
   `VICTORY_HW_RT=1`): the layer builds DXR 1.1 acceleration structures on the card
   from the title's geometry and the translated shaders trace with ray queries. This is
-  what the figures under [Status](#status) were measured with: 25–33 fps at native
-  1440p on an RX 9070 XT, depending on the scene.
+  what the figures under [Status](#status) were measured with: about 28–40 fps on an
+  RX 9070 XT at 1440p, depending on the scene and on whether FSR 4 Quality or native
+  rendering is used.
 - **The title's own structures** (`-RayTracing` alone): the console's acceleration
   structures are rebuilt and walked by the translated shaders
   ([docs/fork-ray-tracing.md](docs/fork-ray-tracing.md),
@@ -729,6 +777,11 @@ offline, DirectStorage, audio) and translates its graphics:
 | [docs/findings.md](docs/findings.md) | What was learned on the RX 7900 XTX fork this one came from |
 | [docs/README-fxceless.md](docs/README-fxceless.md) | Upstream commands and debugging switches |
 | [docs/asset-policy.md](docs/asset-policy.md) | What may and may not be in the repository |
+
+## Support
+
+Vicity is developed in spare time and costs nothing to use. If you want to help with
+the costs, you can do so at <https://www.paypal.me/sakacom>. It is entirely optional.
 
 ## Credits
 
