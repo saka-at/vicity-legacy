@@ -228,3 +228,98 @@ Only a report ending in the completion line covers all selected passes. Keep
 reports and local input files outside version control per the
 [asset policy](asset-policy.md). Design credit goes to Pavan Rikhi
 ([larpcity/larp#2507](https://github.com/larpcity/larp/pull/2507)).
+
+## Experimental native FP16 rounding
+
+`VICTORY_NATIVE_F16_RNE=1` selects the half-grid rounding technique from
+[Luis Larios's Larp PR #2575](https://github.com/larpcity/larp/pull/2575)
+for conversions that already request nearest-even. Vicity's half wave sum
+requests it directly. Ordinary half operations request it with
+`VICTORY_F16_NEAREST=1` when their MODE allows it. Keep the latter setting
+fixed across comparisons. With the default MODE tracking, MODE=3 routes
+ordinary exact conversions and half wave sums to the toward-zero helper.
+The packed instruction `v_cvt_pkrtz_f16_f32` calls that helper directly
+for both halves in every mode.
+
+The experiment defaults off. Version-keyed caches keep their previous
+fingerprint when it is off and use a distinct fingerprint when it is on.
+With `VICTORY_SHADER_KEY=source`, the changed translator source also
+changes the fingerprint on the first build of this revision, even when off.
+
+The f32 add must round before the subtract. Vicity's bitcode writer emits
+BINOP records with two operands and an opcode, without fast-math flags.
+The general binary constant folder requires integer types. DXIL represents
+precise floating add/sub with empty fast-math flags. DXC's
+`DxilModule::IsPrecise` recognizes these flags on binary operators.
+[DXIL precise qualifier](https://github.com/microsoft/DirectXShaderCompiler/blob/1611237534e0bce2512dca1aeaa94911c8d8f848/docs/DXIL.rst#precise-qualifier) ·
+[DxilModule implementation](https://github.com/microsoft/DirectXShaderCompiler/blob/1611237534e0bce2512dca1aeaa94911c8d8f848/lib/DXIL/DxilModule.cpp)
+
+DXC's precise propagation pass attaches `dx.precise` to calls classified as
+`FPMathOperator`. The legacy conversion returns i32 and falls outside that
+class. The validator's local `IsPrecise` reads and validates the metadata
+node for its min-precision operand check. That check serves a different
+purpose from `DxilModule::IsPrecise`'s classification of binary arithmetic.
+[DXC propagation pass](https://github.com/microsoft/DirectXShaderCompiler/blob/1611237534e0bce2512dca1aeaa94911c8d8f848/lib/HLSL/DxilPrecisePropagatePass.cpp) ·
+[FPMathOperator classification](https://github.com/microsoft/DirectXShaderCompiler/blob/1611237534e0bce2512dca1aeaa94911c8d8f848/include/llvm/IR/Operator.h) ·
+[DXIL validator](https://github.com/microsoft/DirectXShaderCompiler/blob/1611237534e0bce2512dca1aeaa94911c8d8f848/lib/DxilValidation/DxilValidation.cpp)
+
+The final conversion uses Vicity's
+existing DXIL legacyF32ToF16 operation on the signed, rounded value. This
+requires no native-half type declarations or additional device feature bits.
+Verify optimized DXIL and the adapter's results: eliminating the add/sub,
+flushing half subnormals, or changing rounding at a tie can change pixels.
+NaNs are passed to the conversion with their original bits so payload handling
+can be compared against the reference on the same driver.
+
+### Windows validation sequence
+
+Run from the checkout with the SDK validator installed. Set the two private
+input paths at the prompts. Keep outputs, captures and title data outside git.
+Use the same driver, title profile and replacement set for each pair.
+
+```powershell
+cargo build --locked --profile diag -p victory --features diagnostics
+cargo test --locked -p victory-shader --lib native_f16_rne_ -- --nocapture
+$env:VICTORY_NATIVE_F16_RNE = '1'
+cargo test --locked -p victory-shader --lib f16_results_round_as_the_mode_register_says -- --nocapture
+cargo test --locked -p victory-shader --lib a_sum_of_halves_over_the_wave_is_the_consoles_tree_bit_for_bit -- --nocapture
+$env:VICTORY_F16_NEAREST = '1'
+$env:VICTORY_ISA_ONLY = 'v_cvt_pkrtz_f16_f32'
+cargo test --locked -p victory-shader --lib single_instructions_give_what_rdna2_gives -- --nocapture
+Remove-Item Env:VICTORY_ISA_ONLY
+$hot = Read-Host 'Private container file for a profiled hot shader'
+$title = Read-Host 'Full path to title executable'
+$bin = '.\target\diag\victory.exe'
+foreach ($mode in '0','1') {
+    $env:VICTORY_NATIVE_F16_RNE = $mode
+    & $bin translate --validate --pipelines --list $hot *> "$env:TEMP\fp16-hot-$mode.log"
+}
+```
+
+Check per-program identities and validator/PSO outcomes. Inspect a changed
+hot shader's optimized DXIL, and compare its output buffer or replay pixels
+bit-for-bit before widening coverage. Record actual adapters exercised,
+including skips. Repeat on AMD wave64 and NVIDIA wave32 hardware.
+
+```powershell
+foreach ($mode in '0','1') {
+    $env:VICTORY_NATIVE_F16_RNE = $mode
+    & $bin translate --validate --pipelines --list *> "$env:TEMP\fp16-corpus-$mode.log"
+}
+```
+
+Compare failures by program and reason. After matching baselines, warm each
+configuration and run the same saved route, camera, lighting and RT settings.
+Compare corresponding frames and frame-time distributions over repeated
+runs. Upstream reported a colour shift with 1,630 replacements plus another
+optimization. If a colour changes, isolate the first differing pass and bisect
+the changed shaders with all other optimizations held fixed.
+
+```powershell
+foreach ($mode in '0','1') {
+    $settings = @{ VICTORY_F16_NEAREST = '1'; VICTORY_NATIVE_F16_RNE = $mode }
+    .\scripts\play.ps1 -HwRtFull -Shaders -More $settings
+    .\scripts\play.ps1 -HwRtFull -WarmAll -More $settings
+    .\scripts\play.ps1 -HwRtFull -Log -Exe $title -More $settings
+}
+```

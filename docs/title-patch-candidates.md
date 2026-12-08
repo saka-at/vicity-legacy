@@ -168,6 +168,49 @@ once it is 2 **milliseconds** old. Nothing to gain.
 phase with `Sleep(1)`) are used by +0x11fa50 / +0x11f920 (phases 1-4: the suspend/resume path),
 not every frame.
 
+## 10. Task-graph joins and the job pools' wake (report and switch, off)
+
+`crates/victory-loader/src/join_report.rs`. `TaskGraph_WaitAndReset` (+0x5098940, 15 callers; the
+world join at +0x67b774 is on the main thread) waits on the graph's event when its count +0x48 is
+not 0, then stores 0 there at +0x5098990. Pools (+0x71bfd00, 0x40 each; made by +0x582cab0 and
++0x1ad0d60 as in 7): worker records +0 (busy +0x10, event +0x18), queues +8 (0x6008 bytes a level,
+push and pop cursors at +0 and +4), workers +0x14, levels +0x18, spill pool +0x28, the pool idle
+workers take from +0x30. A worker clears its busy flag before it parks (+0x221c398);
+`Job_PoolWakeWorkers(pool, ask)` (+0x4da4240) sets the flag of up to `min(ask, workers) - busy`
+parked workers and signals them; the title calls it (through +0x4da4200) on whatever thread pushes
+jobs.
+
+- `VICTORY_JOIN_REPORT=1`: the join's entry and end call ours (the function, the wake loop and the
+  layout's places compared first). Each main-thread join that waits is timed and the pools read at
+  its entry; a "late start" is a pool with jobs queued while a worker's busy flag was clear. A
+  `join report` line every 10 s and at exit: joins and ms parked a frame, joins over 4/8/12/20 ms
+  and how many began late (by pool), whether any worker of pools 0 and 1 was idle, the pools'
+  state at the entry of joins over 12 ms, the hook's own time a frame, and every minute the joins
+  by call site.
+- `VICTORY_JOIN_WAKE=1` (reports too): at such a join's entry, pools 0 and 1 with jobs queued and a
+  worker idle call the title's own wake loop with `min(busy + queued, workers)`, pool 0's excess
+  to its spill pool, as the title's signal does.
+- `VICTORY_KEEP_PRIORITY_BOOST=1` (`victory-hle` kernel module): the title's
+  `SetProcessPriorityBoost(GetCurrentProcess(), TRUE)` (from +0x21b5cf7) is answered done instead
+  of passed on, so Windows keeps boosting every thread of the process when it wakes. Without the
+  switch it is passed on as before; the call is logged either way.
+
+Measured (2026-12-08, `VICTORY_TITLE_PRIORITIES=jobs`): the main thread makes 8 joins a frame that
+wait and is parked in them 16.1-16.4 ms a frame in the club (about 35 fps) and 20.5-21.7 ms in the
+city drive (about 29 fps); about a third of those joins begin with a pool's job queued while one of
+its workers is idle (4 ms a frame in the club, 4.7 in the drive), but the long ones mostly do not:
+of the drive's joins over 12 ms (0.045 a frame, mostly the world join returning to +0x67b779) 4.8 %
+began late, pool 0 (8 workers) was 7.8 busy with 4.35 queued and pool 1 (5 workers) 1.0 busy. The
+hook costs under 0.01 ms a frame. With the wake (3.2 calls, 5.1 workers woken a frame) the time
+parked did not change (club 16.2-16.4, drive 21.1-22.0 ms) and the frame rate moved within the
+run-to-run spread (club +0.7 and +1.2 fps in two pairs, drive -0.8 and +0.5), so it stays off.
+Keeping the priority boost was no better in the club (34.8 and 34.7 against 35.7 and 34.8 fps)
+nor in the drive (29.0 fps and 354 frames over 50 ms against 29.6 / 257 and 30.0 / 230, the two
+runs without it moving less than 90 % of the time), so it stays off.
+The long joins are pool 0 full while pool 1 idles; letting pool 1's idle workers take from pool 0
+(its +0x30) is the next experiment, after checking which per-worker arrays the worker index
+(TLS +0x530) indexes.
+
 ## Already done elsewhere (for reference)
 
 Frame rate (`frame_rate.rs`), output size/render scale (`resolution.rs`), constant buffers on 256

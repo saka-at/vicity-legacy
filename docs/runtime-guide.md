@@ -163,6 +163,17 @@ key name keeps that binding's default (the log says so). `mouse_sens` is 0.1 to 
 before there was a setting). `mouse_look=0` leaves the cursor alone; the mouse buttons then
 count from clicks in the window.
 
+For an on-foot action reference in the lower right, select **Auto** under **Controls / On-foot action prompts** (`VICTORY_ACTION_PROMPTS=auto`).
+Jump / Climb, Interact, Aim and Shoot follow the last keyboard/mouse or pad
+input. Keys show the first binding in `controls.txt`, or “Unbound”. Recognized
+Sony HID pads use PlayStation labels. XInput and other HID pads use Xbox
+labels. Auto starts from the first connected pad, or keyboard/mouse when no pad
+is present. With `VICTORY_ONE_PAD=0`, the reference follows the first occupied
+host slot while a pad is connected. Set `keys`, `playstation` or `xbox` to hold one style. Without the
+setting the reference is hidden. It uses Vicity’s overlay and hides while its
+F1 menu is open. It lists the on-foot layout even in vehicles and title menus.
+The title continues to draw its own contextual prompts.
+
 ## Script options
 
 `scripts\play.ps1` sets everything the fork is played with. By default it turns on
@@ -244,6 +255,7 @@ extra settings (Advanced tab), not in the shell.
 
 | Setting | What it does |
 |---|---|
+| `VICTORY_DS_TOUCHPAD = 'map'` | Controls / PlayStation controller / Touchpad map gestures. Experimental, off by default. On the 1.0.2.1 outdoor world map, drag one finger to pan or spread/pinch two to zoom around the reticle. Requires a native HID DualSense, Edge or DS4 in GameInput slot 0 (player 1). Input recordings store pad state only, so recording and active scripted input suspend gestures. Lift all fingers before starting a new gesture. Hardware validation pending. |
 | `VICTORY_HAPTICS_GAIN_DB = '8'` | Haptics level in dB (default 8) |
 | `VICTORY_RUMBLE_GAIN = '2'` | Motor level multiplier for HID-read Sony pads (0.5 to 8, default 2) |
 | `VICTORY_DUALSENSE_RUMBLE = '0'` | Leaves the HID pad's motors alone |
@@ -483,6 +495,36 @@ trace (`VICTORY_AMBIENT`, `VICTORY_REFLECT_STANDIN`):
 | The runtime's minidumps (every thread; on a crash, and after 20 s without a frame: `VICTORY_HANG_DUMP`, `VICTORY_DUMP=0\|full`) | `%LOCALAPPDATA%\vicity\data\<title id>\dumps\` |
 | Menu settings | `%LOCALAPPDATA%\vicity\overlay.txt` |
 | Shader and pipeline caches | `cache_dir` in `victory.toml` (default `%LOCALAPPDATA%\vicity\cache`) |
+
+### Support bundle
+
+On Windows, double-click `scripts\support-bundle.cmd` or run
+`.\scripts\support-bundle.ps1`. The command prints the exact path of a fresh ZIP in
+`%LOCALAPPDATA%\vicity\support` (`VICTORY_HOME\support` when that is set). Open the ZIP locally and read every entry before
+choosing what to share. Nothing is uploaded.
+
+The collector takes the latest standard play log and the most recently modified
+`crashes.log` across eight-digit title folders. They may describe different sessions.
+It reads the last 256 KiB of each, dropping the first partial line on truncation.
+Dumps, captures and game files are excluded. For a custom crash directory set
+`-DataDir` to the configured data directory (`VICTORY_DATA_DIR` is honored).
+Pass `-VictoryExe 'D:\path\to\victory.exe'` to include the runtime's SHA-256 build
+fingerprint (also accepts `vicity.exe`, maximum 512 MiB). The executable itself stays
+on disk. Use absolute local drive paths. The collector refuses linked paths and
+repository output. It requires UTF-8 log tails and rejects binary-looking control
+characters, so some otherwise readable logs may be reported as unreadable.
+
+`summary.json` records the schema version, collection time, CPU, physical RAM, Windows
+and graphics adapter/driver details, selected saved overlay settings and log inclusion
+status, source modification times in UTC and truncation flags. Unavailable hardware queries give empty arrays. Saved settings may differ
+from launch overrides. Common Windows, Wine and Linux profile path components are
+masked in log text. Other paths, account names, network addresses, identifiers and
+free-form messages can remain. If needed, extract the ZIP, edit or remove entries,
+then share only the reviewed copies.
+
+The collection and redaction design draws on vanya890's
+[Larp #1284](https://github.com/larpcity/larp/pull/1284) and RussianSanta12's
+[Larp #2576](https://github.com/larpcity/larp/pull/2576).
 
 **Something is wrong:**
 

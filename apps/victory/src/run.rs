@@ -486,6 +486,20 @@ pub fn run(
         let placed = unsafe { victory_loader::tick_hook::apply_asked(image.base(), size, true, hook as usize) };
         victory_hle::antilag::tick_hook_placed(placed.is_some_and(|p| p.is_ok()));
     }
+    // The title's task-graph joins on its main thread (VICTORY_JOIN_REPORT=1,
+    // VICTORY_JOIN_WAKE=1; off and nothing hooked without them): timed, with
+    // the job pools read at their entry; with the wake, parked workers woken
+    // there by the title's own wake loop. Every byte compared first.
+    #[cfg(windows)]
+    if execute {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and nothing of it has run yet; the
+        // hooks are functions of the loader's that do not unwind.
+        let mode = unsafe { victory_loader::join_report::apply_asked(image.base(), size, victory_hle::frames_begun) };
+        if mode != victory_loader::join_report::Mode::Off {
+            println!("join report: placed ({mode:?}; VICTORY_JOIN_REPORT, VICTORY_JOIN_WAKE)");
+        }
+    }
     // The Cheats tab needs a call-in on the threads with the game's task
     // queues (VICTORY_TITLE_QUEUE_HOOK, on unless 0): its task-queue
     // function calls ours first.
@@ -534,6 +548,12 @@ pub fn run(
     if execute {
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped and nothing of it has run yet.
+        if hash.as_str() == fsr_4k::RETAIL_BUILD {
+            unsafe { victory_loader::map_touch::install(image.base(), size, victory_hle::modules::gameinput::map_motion) };
+        } else if victory_loader::map_touch::enabled() {
+            tracing::warn!("Sony map gestures unavailable on this title build");
+        }
+        // SAFETY: the same startup image.
         unsafe { victory_loader::pad_effects::apply_asked(image.base(), size) };
         // The PadHaptics submix on the DualSense's actuators (VICTORY_DUALSENSE).
         // SAFETY: as above.
@@ -558,7 +578,7 @@ pub fn run(
         return Ok(());
     }
     victory_loader::report_crashes();
-    victory_loader::set_before_thread_shutdown(victory_hle::pipelines_at_exit);
+    victory_loader::set_before_thread_shutdown(at_exit);
     victory_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     // Our own dumps beside it: on an unhandled exception, and when the
     // frames stop (VICTORY_DUMP, VICTORY_HANG_DUMP).
@@ -602,9 +622,16 @@ pub fn run(
     let code = main
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
-    victory_hle::pipelines_at_exit();
+    at_exit();
     println!("title exited with {code}");
     Ok(())
+}
+
+/// What is said and saved when the title ends: the pipelines, the join
+/// report's line since the start (`VICTORY_JOIN_REPORT`).
+fn at_exit() {
+    victory_hle::pipelines_at_exit();
+    victory_loader::join_report::at_exit();
 }
 
 /// The debugging aids (README): scheduled stack dumps, watched values and
