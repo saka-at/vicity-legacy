@@ -66,6 +66,10 @@ pub mod submit_merge;
 /// meter (`VICTORY_ANTILAG2`, `VICTORY_TICK_METER`; nothing hooked without
 /// them).
 pub mod tick_hook;
+/// The title's task-graph joins on its main thread timed, with the job pools
+/// read at their entry (`VICTORY_JOIN_REPORT=1`), and parked workers woken
+/// there (`VICTORY_JOIN_WAKE=1`); nothing hooked without them.
+pub mod join_report;
 /// The title's buffer calls and table fills detoured to ours
 /// (`VICTORY_CARD_CLASS`; off by default).
 pub mod title_buffers;
