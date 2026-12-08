@@ -22,6 +22,10 @@ use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
 mod hid;
+#[cfg(any(test, windows))]
+mod touchpad;
+#[cfg(windows)]
+pub use hid::map_motion;
 /// Recording, replay, timed scripts and auto-advance (`VICTORY_INPUT_*`).
 mod script;
 /// Which keys and mouse buttons press what on the stand-in pad
@@ -445,6 +449,11 @@ const _: () = assert!(size_of::<KeyState>() == 12 && size_of::<PadState>() == 28
 trait Source: Send {
     /// The pad in host slot `slot`, `None` when the slot is empty.
     fn pad(&mut self, slot: usize, observe: bool) -> Option<PadState>;
+    /// A valid diagnostic key sequence is still scheduled in this sample.
+    fn scripted_keys_pending(&self) -> bool {
+        false
+    }
+
     /// Keys held down; none while the title's window lacks focus.
     fn poll_keys(&mut self, one_pad: bool, stand_in: bool, captured: bool) -> Vec<KeyState>;
     /// Motor speeds: low frequency (left), high frequency (right).
@@ -802,18 +811,23 @@ impl Hub {
     /// cursor go.
     fn poll(&self) {
         let captured = overlay_captured();
-        let (pads, keys, mouse) = {
+        let (pads, keys, mouse, _scripted_keys) = {
             let mut source = lock(&self.source);
             let pads: [_; PADS] =
                 std::array::from_fn(|slot| source.pad(slot, true).map(|pad| if captured { PadState::default() } else { pad }));
             let stand_in_active = self.one_pad || pads.iter().all(Option::is_none);
             let keys = source.poll_keys(self.one_pad, stand_in_active, captured);
             let mouse = source.mouse(stand_in_active && !captured);
-            (pads, keys, mouse)
+            (pads, keys, mouse, source.scripted_keys_pending())
         };
-        let events = self
-            .state()
-            .poll(&self.devices, self.one_pad, pads, keys, mouse, captured);
+        let mut state = self.state();
+        let events = state.poll(&self.devices, self.one_pad, pads, keys, mouse, captured);
+        #[cfg(windows)]
+        if victory_loader::map_touch::installed() {
+            let driving = state.script.as_ref().is_some_and(|s| s.driving);
+            hid::capture_map_touch(captured || !host::focused() || driving || _scripted_keys);
+        }
+        drop(state);
         self.deliver(events);
     }
 
@@ -1776,6 +1790,8 @@ mod host {
 
     #[derive(Default)]
     pub(super) struct Host {
+        #[cfg(feature = "diagnostics")]
+        scripted_keys: (Vec<u8>, bool),
         prompt_pad: [PromptPad; PADS],
         prompt_ids: [Option<PadId>; PADS],
         prompt_sony: [bool; PADS],
@@ -1924,18 +1940,33 @@ mod host {
                     .map(|&(id, _, _)| id)
                     .find(|id| !self.hid_slots.contains(&Some(*id)))
             });
+            if slot == 0 && id != self.hid_slots[slot] {
+                self.hid.select_map_pad(id);
+            }
             self.hid_slots[slot] = id;
             connected.into_iter().find(|&(c, _, _)| Some(c) == id).map(|(_, pad, sony)| (pad, sony))
         }
     }
 
     impl Source for Host {
+        #[cfg(feature = "diagnostics")]
+        fn scripted_keys_pending(&self) -> bool {
+            self.scripted_keys.1
+        }
+
         fn pad(&mut self, slot: usize, observe: bool) -> Option<PadState> {
+            #[cfg(feature = "diagnostics")]
+            if slot == 0 {
+                self.scripted_keys = scripted();
+            }
             #[allow(unused_mut)]
             let (mut pad, sony) = match self.xinput(slot) {
                 Some(pad) => {
                     // An XInput pad takes the slot; a HID pad there moves
                     // to a free one.
+                    if slot == 0 && self.hid_slots[slot].is_some() {
+                        self.hid.select_map_pad(None);
+                    }
                     self.hid_slots[slot] = None;
                     (pad, false)
                 }
@@ -1963,8 +1994,9 @@ mod host {
             // (the title's start screen) saw nothing.
             #[cfg(feature = "diagnostics")]
             if slot == 0 {
-                let keys: Vec<KeyState> =
-                    scripted().into_iter().map(|virtual_key| KeyState { virtual_key, ..Default::default() }).collect();
+                let keys: Vec<KeyState> = self.scripted_keys.0.iter().copied()
+                    .map(|virtual_key| KeyState { virtual_key, ..Default::default() })
+                    .collect();
                 if !keys.is_empty() {
                     pad = merged(pad, fallback(&keys, &MouseState::default()));
                 }
@@ -1980,7 +2012,7 @@ mod host {
             let foreground = focused();
             let eligible = foreground && !captured;
             #[cfg(feature = "diagnostics")]
-            let mut down = if captured { Vec::new() } else { scripted() };
+            let mut down = if captured { Vec::new() } else { self.scripted_keys.0.clone() };
             #[cfg(not(feature = "diagnostics"))]
             let mut down = Vec::new();
             // Left/right modifier keys only, as devices report them; no
@@ -2161,7 +2193,7 @@ mod host {
     /// (`Enter`, `Esc`, `Back`, `Up`, `LShift`, a letter, ...; no mouse
     /// buttons), which the controls map to the pad.
     #[cfg(feature = "diagnostics")]
-    fn scripted() -> Vec<u8> {
+    fn scripted() -> (Vec<u8>, bool) {
         static SCRIPT: LazyLock<(Instant, Vec<(Duration, Duration, u8)>)> = LazyLock::new(|| {
             let list = std::env::var("VICTORY_KEYS").unwrap_or_default();
             let keys = list.split(',').filter_map(|entry| {
@@ -2178,10 +2210,11 @@ mod host {
         });
         let (start, keys) = &*SCRIPT;
         let now = start.elapsed();
-        keys.iter()
+        let down = keys.iter()
             .filter(|&&(from, to, _)| (from..to).contains(&now))
             .map(|&(_, _, vk)| vk)
-            .collect()
+            .collect();
+        (down, keys.iter().any(|&(from, to, _)| from < to && now < to))
     }
 
     /// The foreground window if it belongs to our process.
@@ -2199,7 +2232,7 @@ mod host {
     }
 
     /// The foreground window is one of ours (the title's or our fallback).
-    fn focused() -> bool {
+    pub(super) fn focused() -> bool {
         foreground_window().is_some()
     }
 

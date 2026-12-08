@@ -534,6 +534,12 @@ pub fn run(
     if execute {
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped and nothing of it has run yet.
+        if hash.as_str() == fsr_4k::RETAIL_BUILD {
+            unsafe { victory_loader::map_touch::install(image.base(), size, victory_hle::modules::gameinput::map_motion) };
+        } else if victory_loader::map_touch::enabled() {
+            tracing::warn!("Sony map gestures unavailable on this title build");
+        }
+        // SAFETY: the same startup image.
         unsafe { victory_loader::pad_effects::apply_asked(image.base(), size) };
         // The PadHaptics submix on the DualSense's actuators (VICTORY_DUALSENSE).
         // SAFETY: as above.

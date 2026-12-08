@@ -39,6 +39,8 @@ pub mod glass_ssr;
 pub mod haptics;
 #[cfg(windows)]
 mod minidump;
+#[cfg(windows)]
+pub mod map_touch;
 pub mod pad_effects;
 /// The title held where it has built its render phases until our pipeline
 /// queue is empty (`VICTORY_PIPELINE_HOLD`; off by default), and its hang

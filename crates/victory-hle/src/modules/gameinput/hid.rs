@@ -123,10 +123,10 @@ fn triggers_then_buttons(r: &[u8], at: usize) -> Option<PadState> {
 
 /// The pad's state in an input report (report id first), or `None` for a
 /// report that carries none.
-pub(super) fn sony_report(pad: Sony, r: &[u8]) -> Option<PadState> {
+pub(super) fn sony_report(pad: Sony, bluetooth: bool, r: &[u8]) -> Option<PadState> {
     match (pad, *r.first()?) {
         // USB, 64 bytes.
-        (Sony::DualSense, 0x01) if r.len() >= 64 => triggers_then_buttons(r, 1),
+        (Sony::DualSense, 0x01) if !bluetooth && r.len() >= 64 => triggers_then_buttons(r, 1),
         // Bluetooth before the full reports are asked for (10 bytes).
         (Sony::DualSense, 0x01) => buttons_then_triggers(r, 1),
         // Bluetooth, full.
@@ -331,6 +331,10 @@ pub(super) fn normalise(value: i64, min: i64, max: i64) -> f32 {
 
 #[cfg(windows)]
 pub(super) use host::Pads;
+#[cfg(windows)]
+pub use host::map_motion;
+#[cfg(windows)]
+pub(super) use host::capture_map_touch;
 
 #[cfg(windows)]
 mod host {
@@ -414,7 +418,7 @@ mod host {
 
     /// How a pad's reports are read.
     enum Reader {
-        Sony(Sony),
+        Sony(Sony, bool),
         /// The axes present (index in X..Rz) and their ranges.
         Generic {
             preparsed: Preparsed,
@@ -427,7 +431,7 @@ mod host {
     impl Reader {
         fn read(&self, report: &mut [u8]) -> Option<PadState> {
             match self {
-                Reader::Sony(pad) => sony_report(*pad, report),
+                Reader::Sony(pad, bt) => sony_report(*pad, *bt, report),
                 Reader::Generic {
                     preparsed,
                     axes,
@@ -491,6 +495,7 @@ mod host {
         id: u64,
         path: Vec<u16>,
         state: Mutex<Option<PadState>>,
+        touch: Mutex<super::super::touchpad::Tracker>,
         connected: AtomicBool,
         /// Sony pads: the handle output reports go through (reads block
         /// the other), whether on Bluetooth, the output report's length,
@@ -506,7 +511,61 @@ mod host {
         started: AtomicBool,
     }
 
+    #[derive(Default)]
+    struct MapPad {
+        selected: std::sync::Weak<Pad>,
+        captured: bool,
+    }
+
+    impl MapPad {
+        fn select_map_pad(&mut self, pad: Option<&Arc<Pad>>) {
+            if let Some(pad) = pad {
+                let mut touch = super::super::lock(&pad.touch);
+                touch.suppress();
+                touch.set_captured(self.captured);
+            }
+            self.selected = pad.map(Arc::downgrade).unwrap_or_default();
+        }
+
+        fn capture(&mut self, captured: bool) {
+            self.captured = captured;
+            if let Some(pad) = self.selected.upgrade() {
+                super::super::lock(&pad.touch).set_captured(captured);
+            }
+        }
+
+        fn map_motion(&self, continuous: bool) -> [f32; 3] {
+            let Some(pad) = self.selected.upgrade() else { return [0.; 3] };
+            let mut tracker = super::super::lock(&pad.touch);
+            if !continuous || !pad.connected.load(Ordering::Acquire) {
+                tracker.suppress();
+            }
+            tracker.take()
+        }
+    }
+
+    static MAP_PAD: std::sync::LazyLock<Mutex<MapPad>> = std::sync::LazyLock::new(Mutex::default);
+
+    pub(in super::super) fn capture_map_touch(captured: bool) {
+        super::super::lock(&MAP_PAD).capture(captured);
+    }
+
+    fn accepts_live_input() -> bool {
+        !super::super::overlay_captured() && super::super::host::focused()
+    }
+
+    /// Called only by the guarded world-map update on the title thread.
+    pub fn map_motion(continuous: bool) -> [f32; 3] {
+        super::super::lock(&MAP_PAD).map_motion(continuous && accepts_live_input())
+    }
+
     impl Pads {
+        pub fn select_map_pad(&self, id: Option<u64>) {
+            if !victory_loader::map_touch::installed() { return; }
+            let pads = super::super::lock(&self.pads);
+            super::super::lock(&MAP_PAD).select_map_pad(pads.iter().find(|p| Some(p.id) == id));
+        }
+
         /// The connected pads' ids and states, oldest first; starts looking
         /// for pads on first use.
         pub fn connected(&self) -> Vec<(u64, PadState, bool)> {
@@ -646,7 +705,7 @@ mod host {
                 }
                 let output = Handle::open(path, GENERIC_READ | GENERIC_WRITE)
                     .map(|h| (sony, h, bluetooth, usize::from(caps.OutputReportByteLength)));
-                (Reader::Sony(sony), output)
+                (Reader::Sony(sony, bluetooth), output)
             }
             None => {
                 let mut values =
@@ -692,16 +751,17 @@ mod host {
             vendor = format_args!("{:04x}", attributes.VendorID),
             product = format_args!("{:04x}", attributes.ProductID),
             kind = match &reader {
-                Reader::Sony(s) => format!("{s:?}"),
+                Reader::Sony(s, _) => format!("{s:?}"),
                 Reader::Generic { .. } => "generic".into(),
             },
             "HID pad connected"
         );
         let pad = Pad {
-            sony: matches!(reader, Reader::Sony(_)),
+            sony: matches!(reader, Reader::Sony(..)),
             id,
             path: path.to_vec(),
             state: Mutex::new(None),
+            touch: Mutex::default(),
             connected: AtomicBool::new(true),
             output,
             rumble: Mutex::new((0, 0)),
@@ -739,12 +799,61 @@ mod host {
             if !ok || got == 0 {
                 break;
             }
+            if victory_loader::map_touch::installed() && let Reader::Sony(sony, bt) = reader {
+                let mut tracker = super::super::lock(&pad.touch);
+                tracker.report(*sony, *bt, &report[..got as usize], accepts_live_input());
+            }
             if let Some(state) = reader.read(&mut report[..got as usize]) {
                 *super::super::lock(&pad.state) = Some(state);
             }
         }
-        pad.connected.store(false, Ordering::Relaxed);
+        pad.connected.store(false, Ordering::Release);
+        super::super::lock(&pad.touch).suppress();
         tracing::info!("HID pad disconnected");
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn map_owner_discards_motion_across_selection_capture_and_camera_changes() {
+        let pad = Arc::new(Pad {
+            sony: true,
+            id: 1,
+            path: Vec::new(),
+            state: Mutex::new(None),
+            touch: Mutex::default(),
+            connected: AtomicBool::new(true),
+            output: None,
+            rumble: Mutex::default(),
+        });
+        let mut map = MapPad::default();
+        let drag = || {
+            let mut t = super::super::lock(&pad.touch);
+            let mut r = [0; 64];
+            r[0] = 1;
+            r[33] = 128;
+            r[37] = 128;
+            t.report(Sony::DualSense, false, &r, true);
+            r[33] = 1;
+            t.report(Sony::DualSense, false, &r, true);
+            r[34] = 80;
+            t.report(Sony::DualSense, false, &r, true);
+        };
+        drag();
+        map.select_map_pad(Some(&pad));
+        assert_eq!(map.map_motion(true), [0.; 3]);
+        drag();
+        assert!(map.map_motion(true)[0] > 0.);
+        drag();
+        assert_eq!(map.map_motion(false), [0.; 3]);
+        map.select_map_pad(None);
+        map.capture(true);
+        map.select_map_pad(Some(&pad));
+        drag();
+        assert_eq!(map.map_motion(true), [0.; 3]);
+        map.capture(false);
+        drag();
+        pad.connected.store(false, Ordering::Release);
+        assert_eq!(map.map_motion(true), [0.; 3]);
     }
 
     /// The device paths of every present HID interface, NUL-terminated.
@@ -835,7 +944,7 @@ mod tests {
         // Cross, R1, Options, D-pad down-left; left stick fully up and
         // left, right stick at rest, L2 full.
         let r = dualsense_usb([0, 0, 128, 128], [255, 0], [0x20 | 5, 0x02 | 0x20, 0]);
-        let pad = sony_report(Sony::DualSense, &r).unwrap();
+        let pad = sony_report(Sony::DualSense, false, &r).unwrap();
         assert_eq!(pad.buttons, A | RIGHT_SHOULDER | MENU | DOWN | LEFT);
         assert_eq!((pad.left_x, pad.left_y), (-1.0, 1.0));
         assert_eq!((pad.right_x, pad.right_y), (0.0, 0.0));
@@ -849,8 +958,8 @@ mod tests {
         let mut full = vec![0x31, 0x00];
         full.extend(&usb[1..]);
         full.resize(78, 0);
-        let pad = sony_report(Sony::DualSense, &full).unwrap();
-        assert_eq!(pad, sony_report(Sony::DualSense, &usb).unwrap());
+        let pad = sony_report(Sony::DualSense, true, &full).unwrap();
+        assert_eq!(pad, sony_report(Sony::DualSense, false, &usb).unwrap());
         assert_eq!(pad.buttons, Y | LEFT_STICK | VIEW);
         assert_eq!(
             (pad.left_x, pad.left_y, pad.right_x, pad.right_y),
@@ -859,7 +968,7 @@ mod tests {
         // The short report before the full ones are asked for: buttons
         // before triggers.
         let short = [0x01, 128, 128, 128, 128, 0x10, 0x01, 0, 0, 255];
-        let pad = sony_report(Sony::DualSense, &short).unwrap();
+        let pad = sony_report(Sony::DualSense, true, &short).unwrap();
         assert_eq!(pad.buttons, X | UP | LEFT_SHOULDER);
         assert_eq!(pad.right_trigger, 1.0);
     }
@@ -873,7 +982,7 @@ mod tests {
         usb[6] = 0x10 | 0x80; // share, R3
         usb[8] = 0;
         usb[9] = 255;
-        let pad = sony_report(Sony::DualShock4, &usb).unwrap();
+        let pad = sony_report(Sony::DualShock4, false, &usb).unwrap();
         assert_eq!(pad.buttons, B | RIGHT | VIEW | RIGHT_STICK);
         assert_eq!(
             (pad.right_x, pad.right_y, pad.right_trigger),
@@ -882,10 +991,10 @@ mod tests {
         let mut bt = vec![0x11, 0xC0, 0x00];
         bt.extend(&usb[1..]);
         bt.resize(78, 0);
-        assert_eq!(sony_report(Sony::DualShock4, &bt), Some(pad));
+        assert_eq!(sony_report(Sony::DualShock4, true, &bt), Some(pad));
         // Reports that are not input state.
-        assert_eq!(sony_report(Sony::DualShock4, &[0x05, 0, 0]), None);
-        assert_eq!(sony_report(Sony::DualSense, &[]), None);
+        assert_eq!(sony_report(Sony::DualShock4, false, &[0x05, 0, 0]), None);
+        assert_eq!(sony_report(Sony::DualSense, false, &[]), None);
     }
 
     #[test]
