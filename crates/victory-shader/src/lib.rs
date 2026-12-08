@@ -32,7 +32,16 @@ pub mod structure;
 ///
 /// 13: a compute loop that runs the node test stops at 256 iterations
 /// ([`emit::bvh_loop_limit`], `VICTORY_BVH_LOOP_LIMIT`), not 4,096.
-pub const TRANSLATOR_VERSION: u32 = 13;
+///
+/// 14: VOP3 CMPX defines EXEC at the program wave size (PR #13 alone).
+///
+/// 16: v_pipeflush and v_clrexcp consume one word. GFX10 v_nop retains extension decoding.
+///
+/// 17: #13 and #14 together (VOP3 CMPX writes EXEC; v_pipeflush and
+/// v_clrexcp take one word). Neither 14 nor 16 named this translator, and
+/// 15 and 16 were taken by earlier releases (v0.2.0 to v0.5.0), so the
+/// combination gets a value no earlier build used.
+pub const TRANSLATOR_VERSION: u32 = 17;
 
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};

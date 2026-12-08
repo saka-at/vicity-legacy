@@ -530,7 +530,11 @@ pub(super) fn read_controls(path: &Path) -> Controls {
 
 /// Keeps `c` in `path`: our lines changed, every other line as it was.
 pub(super) fn write_controls(path: &Path, c: &Controls) -> std::io::Result<()> {
-    let old = std::fs::read_to_string(path).unwrap_or_default();
+    let old = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e),
+    };
     std::fs::write(path, c.write_into(&old))
 }
 
@@ -620,6 +624,59 @@ mod tests {
         assert!(menu.contains("cheats=1\n"), "the menu's other settings stay: {menu}");
         assert_eq!(Choices::read(&c.own(), &menu), c);
         assert_eq!(Choices::read("", ""), Choices::default());
+    }
+
+    #[test]
+    fn editing_controls_preserves_a_file_the_launcher_cannot_decode() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("controls.txt");
+        let bytes = [0xff, 0xfe, b'a', 0];
+        std::fs::write(&path, bytes).unwrap();
+        assert_eq!(write_controls(&path, &Controls::default()).unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
+    }
+
+    /// The launcher's own read and write of a file saved with a UTF-8
+    /// signature (Notepad's "UTF-8 with BOM"): the first binding is read,
+    /// edited in place, the signature stays and no second line appears.
+    #[test]
+    fn a_signed_controls_file_is_edited_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("controls.txt");
+        std::fs::write(&path, "\u{feff}a=Mouse5\r\n# mine\r\n").unwrap();
+        let mut c = read_controls(&path);
+        let jump = Controls::index("a").unwrap();
+        assert_eq!(c.names(jump), ["Mouse5"]);
+        c.set_first(jump, b'M');
+        write_controls(&path, &c).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with("\u{feff}a=M"), "{text:?}");
+        let jumps = text.lines().filter(|l| l.trim_start_matches('\u{feff}').starts_with("a=")).count();
+        assert_eq!(jumps, 1, "{text:?}");
+        assert_eq!(read_controls(&path), c);
+    }
+
+    /// Another program holds the file open and lets nobody read it (share
+    /// mode write only, or nothing): the edit is refused and the file is
+    /// left as it was. With write sharing the write alone would succeed, so
+    /// a failed read taken as an empty file would have cut the file down to
+    /// our lines.
+    #[cfg(windows)]
+    #[test]
+    fn editing_controls_refuses_a_file_another_program_will_not_let_us_read() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_WRITE: u32 = 2;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("controls.txt");
+        let text = "# mine\nsomething_else=1\na=Space\n";
+        std::fs::write(&path, text).unwrap();
+        for share in [FILE_SHARE_WRITE, 0] {
+            let holder = std::fs::OpenOptions::new().read(true).share_mode(share).open(&path).unwrap();
+            assert!(std::fs::read_to_string(&path).is_err(), "share {share}: reading is refused");
+            assert!(write_controls(&path, &Controls::default()).is_err(), "share {share}");
+            drop(holder);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text, "share {share}");
+        }
     }
 
     #[test]

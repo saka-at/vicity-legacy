@@ -766,6 +766,16 @@ pub(crate) extern "system" fn create_stream(
     let Some(desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
     };
+    let invalid_stream = || {
+        if !out.is_null() {
+            // SAFETY: the caller provided an output slot.
+            unsafe { out.write(std::ptr::null()) };
+        }
+        E_INVALIDARG
+    };
+    if desc.size == 0 {
+        return invalid_stream();
+    }
     if desc.stream.is_null() {
         return E_INVALIDARG;
     }
@@ -773,7 +783,12 @@ pub(crate) extern "system" fn create_stream(
     #[cfg(windows)]
     let mut graphics = host::GraphicsState::default();
     let mut at = 0;
-    while at + 8 <= desc.size {
+    while at < desc.size {
+        let remaining = desc.size - at;
+        // Even a kind with inline data occupies at least eight bytes.
+        if remaining < 8 {
+            return invalid_stream();
+        }
         // SAFETY: inside the stream the title passes.
         let kind = unsafe { desc.stream.add(at).cast::<u32>().read_unaligned() };
         let Some((size, stage)) = subobject(kind) else {
@@ -784,6 +799,11 @@ pub(crate) extern "system" fn create_stream(
             );
             break;
         };
+        // A complete header identifies the kind, but its payload can extend
+        // beyond the declared stream. Check before either payload reader.
+        if size > remaining {
+            return invalid_stream();
+        }
         if let Some(stage) = stage {
             // SAFETY: a shader subobject has its bytecode at +8.
             let code = unsafe { &*desc.stream.add(at + 8).cast::<Bytecode>() };
@@ -931,6 +951,93 @@ pub fn wait_ticks() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    fn assert_stream_rejected(desc: &StreamDesc) {
+        let mut out: This = std::ptr::dangling();
+        assert_eq!(
+            create_stream(std::ptr::null(), desc, &PIPELINE_IIDS[0], &mut out),
+            E_INVALIDARG
+        );
+        assert!(out.is_null());
+        assert_eq!(
+            create_stream(
+                std::ptr::null(),
+                desc,
+                &PIPELINE_IIDS[0],
+                std::ptr::null_mut()
+            ),
+            E_INVALIDARG
+        );
+    }
+
+    #[test]
+    fn empty_stream_is_rejected() {
+        let word = 9u64;
+        assert_stream_rejected(&StreamDesc {
+            size: 0,
+            stream: (&word as *const u64).cast(),
+        });
+    }
+
+    #[test]
+    fn incomplete_stream_records_are_rejected_before_reading_the_kind() {
+        // An optional complete sample mask, then a partial shader record.
+        let words = [9u64, 2];
+        for prefix_words in 0..=1 {
+            let stream = words[1 - prefix_words..].as_ptr().cast();
+            for fragment in 1..8 {
+                assert_stream_rejected(&StreamDesc {
+                    size: prefix_words * 8 + fragment,
+                    stream,
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn truncated_known_subobjects_are_rejected_after_a_valid_prefix() {
+        for kind in [2, 8] {
+            // Keep the backing storage complete. Only the declared stream
+            // length changes, including a cut in the final padding byte.
+            let mut words = [0u64; 43];
+            words[0] = 9; // eight-byte sample mask
+            words[1] = kind;
+            let (size, _) = subobject(kind as u32).unwrap();
+            for remaining in [8, size - 1] {
+                let desc = StreamDesc {
+                    stream: words.as_ptr().cast(),
+                    size: 8 + remaining,
+                };
+                assert_stream_rejected(&desc);
+            }
+        }
+    }
+
+    /// A subobject of a kind with no known size (depth stencil 2) after a
+    /// whole shader record still ends the walk and makes a pipeline of what
+    /// came before, as before the bounds checks; the same shader record cut
+    /// anywhere inside is refused.
+    #[test]
+    fn an_unknown_kind_still_hands_off_the_prefix() {
+        let ps = [4u8; 5];
+        let mut stream = [0u8; 40];
+        for (at, v) in [(0, 2), (8, ps.as_ptr() as u64), (16, ps.len() as u64), (24, 100)] {
+            stream[at..at + 8].copy_from_slice(&v.to_le_bytes());
+        }
+        let desc = StreamDesc {
+            size: stream.len(),
+            stream: stream.as_ptr(),
+        };
+        let mut p = std::ptr::null();
+        assert_eq!(create_stream(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut p), S_OK);
+        assert_eq!(shaders(p), [("pixel", ps.to_vec())]);
+        for size in 1..24 {
+            assert_stream_rejected(&StreamDesc {
+                size,
+                stream: stream.as_ptr(),
+            });
+        }
+    }
+
     /// The console's own subobjects (type then 4-byte aligned data, padded
     /// to 8) are stepped over instead of ending the stream.
     #[test]

@@ -315,6 +315,7 @@ impl Controls {
     pub fn parse(text: &str) -> (Controls, Vec<String>) {
         let mut c = Controls::default();
         let mut warnings = Vec::new();
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         for (n, line) in text.lines().enumerate() {
             let Some((key, value)) = setting(line) else {
                 if !line.split('#').next().unwrap_or("").trim().is_empty() {
@@ -359,6 +360,7 @@ impl Controls {
     /// `old` (the file as it is) with our settings in it: our lines changed
     /// in place, the missing ones added, every other line kept.
     pub fn write_into(&self, old: &str) -> String {
+        let (bom, old) = old.strip_prefix('\u{feff}').map_or(("", old), |body| ("\u{feff}", body));
         let ours = self.lines();
         let mut written = vec![false; ours.len()];
         let mut out: Vec<String> = Vec::new();
@@ -386,7 +388,7 @@ impl Controls {
                 out.push(format!("{name}={value}"));
             }
         }
-        out.join("\n") + "\n"
+        format!("{bom}{}\n", out.join("\n"))
     }
 
     /// Our settings as `(name, value)`, in the file's order.
@@ -563,6 +565,20 @@ pub(super) fn load() -> Controls {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bom_on_first_binding_survives_edit_without_duplicate() {
+        let old = "\u{feff}a=Mouse5\r\n# custom\r\n";
+        let (mut c, warnings) = Controls::parse(old);
+        assert!(warnings.is_empty());
+        let index = Controls::index("a").unwrap();
+        assert_eq!(c.names(index), ["Mouse5"]);
+        c.keys[index].clear();
+        let saved = c.write_into(old);
+        assert!(saved.starts_with("\u{feff}a=\n# custom\n"));
+        assert_eq!(saved.matches("a=").count(), 1);
+        assert_eq!(Controls::parse(&saved), (c, Vec::new()));
+    }
 
     #[test]
     fn every_name_is_read_back_as_its_key() {
