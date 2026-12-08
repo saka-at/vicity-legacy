@@ -602,6 +602,9 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         code as u32,
         locate(at)
     ));
+    if let Some(meaning) = known_break_at(code, at) {
+        line(format!("  {meaning}"));
+    }
     line(format!(
         "  rax {:#x} rbx {:#x} rcx {:#x} rdx {:#x} rsi {:#x} rdi {:#x} rsp {:#x} rbp {:#x}",
         context.Rax,
@@ -1059,12 +1062,64 @@ fn stack_reads_end(
     None
 }
 
+/// A break (`int3`) the title makes on purpose whose cause we know.
+struct KnownBreak {
+    /// Image offset of the `int3` (game_scarlett_master.exe 1.0.2.1).
+    offset: usize,
+    /// The code that ends with it, to tell it from another build's.
+    code: &'static [u8],
+    /// What the crash log says of it.
+    meaning: &'static str,
+}
+
+/// The title's breaks whose cause we know.
+const KNOWN_BREAKS: [KnownBreak; 1] = [KnownBreak {
+    // The end of +0x2279a30, the streaming pool's pressure check each frame
+    // (jaxe-gimzzy-1208, 1.3 A: `xmem_stream_pressure_frame_update_q`):
+    // `cmp al, 1 ; ja int3 ; test bl, 1 ; je (return) ; int3`, `al` from
+    // +0x48ebc0. By Jaxe's account `al` is 2 there when a lowered pool is
+    // full of pages it cannot give back while the streaming pause holds.
+    offset: 0x227_9daa,
+    code: &[0x3c, 0x01, 0x77, 0x05, 0xf6, 0xc3, 0x01, 0x74, 0x97, 0xcc],
+    meaning: "The title stopped itself on purpose because its texture streaming pool was full \
+              during its streaming pause, which a pool lowered with VICTORY_TITLE_TEX_POOL_MB \
+              can cause: raising that value or removing it avoids this.",
+}];
+
+/// Bytes read up to a break (its own last) to know it by.
+const BREAK_BYTES: usize = 16;
+
+/// What the title's break means (exception `code` at `offset` in its image,
+/// `bytes` the code that ends with it), if it is one we know.
+fn known_break(code: i32, offset: usize, bytes: &[u8]) -> Option<&'static str> {
+    if code != EXCEPTION_BREAKPOINT {
+        return None;
+    }
+    KNOWN_BREAKS
+        .iter()
+        .find(|known| known.offset == offset && bytes.ends_with(known.code))
+        .map(|known| known.meaning)
+}
+
+/// [`known_break`] of the exception `code` at `at`, read from the image
+/// `at` is in.
+fn known_break_at(code: i32, at: usize) -> Option<&'static str> {
+    if code != EXCEPTION_BREAKPOINT {
+        return None;
+    }
+    let base = module_base(at)?;
+    let mut bytes = [0u8; BREAK_BYTES];
+    read_image(base, at.checked_add(1)?.checked_sub(BREAK_BYTES)?, &mut bytes)?;
+    known_break(code, at - base, &bytes)
+}
+
 /// `module+rva`, or the bare address.
 pub fn locate(address: usize) -> String {
     module_of(address).unwrap_or_else(|| format!("{address:#x}"))
 }
 
-fn module_of(address: usize) -> Option<String> {
+/// The base of the module `address` is in.
+fn module_base(address: usize) -> Option<usize> {
     let mut module: HMODULE = std::ptr::null_mut();
     // SAFETY: looks up the module containing `address`; no reference taken.
     let found = unsafe {
@@ -1074,9 +1129,11 @@ fn module_of(address: usize) -> Option<String> {
             &mut module,
         )
     };
-    if found == 0 {
-        return None;
-    }
+    (found != 0).then_some(module as usize)
+}
+
+fn module_of(address: usize) -> Option<String> {
+    let module = module_base(address)? as HMODULE;
     let mut path = [0u16; 260];
     // SAFETY: `module` is a loaded module; the buffer length is passed.
     let len = unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) };
@@ -1340,6 +1397,27 @@ mod tests {
         let captured = capture_frames();
         std::hint::black_box(&captured);
         captured
+    }
+
+    /// The title's break for a full pool is named, and only that break: the
+    /// same exception elsewhere, or other code at its offset (another
+    /// build's), or another exception there is not.
+    #[test]
+    fn the_full_pool_break_is_named() {
+        let mut bytes = [0u8; BREAK_BYTES];
+        let code = KNOWN_BREAKS[0].code;
+        bytes[BREAK_BYTES - code.len()..].copy_from_slice(code);
+        let meaning = known_break(EXCEPTION_BREAKPOINT, 0x227_9daa, &bytes).expect("named");
+        assert!(meaning.contains("VICTORY_TITLE_TEX_POOL_MB"));
+        assert!(meaning.contains("streaming pool was full"));
+        assert_eq!(known_break(EXCEPTION_BREAKPOINT, 0x227_9dab, &bytes), None);
+        assert_eq!(known_break(EXCEPTION_ACCESS_VIOLATION, 0x227_9daa, &bytes), None);
+        assert_eq!(known_break(EXCEPTION_BREAKPOINT, 0x227_9daa, &[0xcc]), None);
+        let mut other = bytes;
+        other[BREAK_BYTES - 2] = 0x96;
+        assert_eq!(known_break(EXCEPTION_BREAKPOINT, 0x227_9daa, &other), None);
+        // An int3 of ours is no known break of the title's.
+        assert_eq!(known_break_at(EXCEPTION_BREAKPOINT, known_break_at as *const () as usize), None);
     }
 
     #[test]
