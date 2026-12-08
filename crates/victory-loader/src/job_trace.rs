@@ -27,11 +27,21 @@
 //!
 //! A line per pool every 30 s (`job trace (30 s)`: every function that ran, with its jobs, ms
 //! and bits) and the 25 costliest per pool at exit.
+//!
+//! The timeline (`VICTORY_JOIN_TIMELINE=<n>`, 1-200, off by default; it places the trace and
+//! the join report too): every job run is kept with its start and end, and every push of a
+//! job into a pool's queues (`+0x4da41a0(queues, job)`, which all pushes go through: the
+//! title's submit +0x50f6bb0, the worker's dependents and requeue, the batch submit) with the
+//! job pushed, its pool byte and the job the pushing thread ran then (or had just finished,
+//! in the worker loop after a job), in a ring per thread. For the first `n` world joins (the
+//! main thread's, return +0x67b779) longer than 12 ms, the records from 30 ms before the
+//! join's entry to 2 ms after its end are written to `join-timeline.txt` beside the log
+//! (`VICTORY_LOG_FILE`); then the recording stops.
 
 use std::cell::Cell;
 use std::sync::Mutex;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Relaxed, Ordering::Release, fence};
 
 use crate::join_report::{Site, rel, ticks};
 pub use crate::title_quality::Patched;
@@ -104,7 +114,38 @@ pub fn every_from(v: Option<&str>) -> Option<u32> {
     v.parse::<u32>().ok().filter(|n| (1..=4096).contains(n))
 }
 
+/// `VICTORY_JOIN_TIMELINE`: the long world joins to keep, 1-200; else off.
+pub fn timeline_from(v: Option<&str>) -> Option<u32> {
+    v?.trim().parse::<u32>().ok().filter(|n| (1..=200).contains(n))
+}
+
+/// The push of a job into a pool's queues (`rcx` the queues, `rdx` the job): its level byte
+/// +0xc picks the queue. Two instructions replayed (eleven bytes), nothing jumps into them.
+pub const PUSH: Site = Site {
+    at: 0x4da_41a0,
+    what: "the job queue push",
+    bytes: &[0x0f, 0xb6, 0x42, 0x0c, 0x48, 0x69, 0xc0, 0x08, 0x60, 0x00, 0x00, 0x48, 0x01, 0xc1, 0xe9, 0x0d, 0x00, 0x00, 0x00],
+};
+/// The push's first two instructions, done again by the stub.
+pub const PUSH_HEAD: usize = 11;
+
 const ENTRIES: usize = 1024;
+/// Timeline records kept per thread (about 250 ms of a pool 0 worker's jobs and pushes).
+const RING: usize = 16384;
+const RUN: u64 = 1;
+const PUSHED: u64 = 2;
+
+/// A timeline record, written by its thread only: `seq` is 0 while it is written, then the
+/// record's number.
+#[derive(Default)]
+struct Rec {
+    seq: AtomicU64,
+    kind: AtomicU64,
+    t0: AtomicU64,
+    t1: AtomicU64,
+    job: AtomicU64,
+    x: AtomicU64,
+}
 
 /// A job function's counts on one thread (written by that thread only).
 #[derive(Default)]
@@ -120,7 +161,12 @@ struct Entry {
 struct Table {
     pool: u32,
     worker: i32,
+    thread: u32,
     entries: Box<[Entry]>,
+    /// The timeline's records (empty without `VICTORY_JOIN_TIMELINE`) and the last one's
+    /// number.
+    ring: Box<[Rec]>,
+    head: AtomicU64,
     /// Functions past the table's room.
     spill: Entry,
     /// The getters' calls seen on this thread inside a job.
@@ -132,8 +178,58 @@ fn bump(c: &AtomicU64, v: u64) {
 }
 
 impl Table {
-    fn new(pool: u32, worker: i32) -> Table {
-        Table { pool, worker, entries: (0..ENTRIES).map(|_| Entry::default()).collect(), spill: Entry::default(), notes: AtomicU64::new(0) }
+    fn new(pool: u32, worker: i32, thread: u32, ring: usize) -> Table {
+        Table {
+            pool,
+            worker,
+            thread,
+            entries: (0..ENTRIES).map(|_| Entry::default()).collect(),
+            ring: (0..ring).map(|_| Rec::default()).collect(),
+            head: AtomicU64::new(0),
+            spill: Entry::default(),
+            notes: AtomicU64::new(0),
+        }
+    }
+
+    /// A timeline record (this thread's own table only).
+    fn put(&self, kind: u64, t0: u64, t1: u64, job: u64, x: u64) {
+        if self.ring.is_empty() {
+            return;
+        }
+        let n = self.head.load(Relaxed) + 1;
+        self.head.store(n, Relaxed);
+        let r = &self.ring[n as usize % self.ring.len()];
+        r.seq.store(0, Relaxed);
+        fence(Release);
+        r.kind.store(kind, Relaxed);
+        r.t0.store(t0, Relaxed);
+        r.t1.store(t1, Relaxed);
+        r.job.store(job, Relaxed);
+        r.x.store(x, Relaxed);
+        r.seq.store(n, Release);
+    }
+
+    /// The records whose time falls in `lo..=hi` (a run's span meets it), read while the
+    /// thread writes on: (kind, t0, t1, job, x).
+    fn records(&self, lo: u64, hi: u64) -> Vec<[u64; 5]> {
+        let mut out = Vec::new();
+        for r in self.ring.iter() {
+            let s1 = r.seq.load(Acquire);
+            if s1 == 0 {
+                continue;
+            }
+            let v = [r.kind.load(Relaxed), r.t0.load(Relaxed), r.t1.load(Relaxed), r.job.load(Relaxed), r.x.load(Relaxed)];
+            fence(Acquire);
+            if r.seq.load(Relaxed) != s1 {
+                continue;
+            }
+            let (from, to) = if v[0] & 0xff == RUN { (v[1], v[2]) } else { (v[1], v[1]) };
+            if to >= lo && from <= hi {
+                out.push(v);
+            }
+        }
+        out.sort_by_key(|v| v[1]);
+        out
     }
 
     /// The entry of `function` (made if new; the spill when the table is full).
@@ -162,11 +258,31 @@ static FRAMES: OnceLock<fn() -> u64> = OnceLock::new();
 static FREQ: AtomicU64 = AtomicU64::new(1);
 /// A query of the counter's cost, in ticks a thousand (measured at install).
 static QUERY_COST: AtomicU64 = AtomicU64::new(0);
+/// The timeline records (asked and not yet done).
+static TIMELINE: AtomicBool = AtomicBool::new(false);
+/// Long world joins still to keep.
+static LEFT: AtomicU32 = AtomicU32::new(0);
+/// Long world joins to write: (entry, end) ticks.
+static ASKED: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 
 thread_local! {
     static MINE: Cell<*const Table> = const { Cell::new(std::ptr::null()) };
     static NOW: Cell<*const Entry> = const { Cell::new(std::ptr::null()) };
     static COUNT: Cell<u32> = const { Cell::new(0) };
+    /// The job this thread runs (0 outside one) and the last it finished.
+    static CUR: Cell<usize> = const { Cell::new(0) };
+    static LAST: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(windows)]
+fn thread_id() -> u32 {
+    // SAFETY: a plain query.
+    unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }
+}
+
+#[cfg(not(windows))]
+fn thread_id() -> u32 {
+    1
 }
 
 /// This worker's table, made at its first job (its index and pool asked of the title's
@@ -189,7 +305,11 @@ fn table() -> &'static Table {
             (pool(), worker())
         }
     };
-    let t: &'static Table = Box::leak(Box::new(Table::new(pool, worker)));
+    let thread = thread_id();
+    let t: &'static Table = Box::leak(Box::new(Table::new(pool, worker, thread, if TIMELINE.load(Relaxed) { RING } else { 0 })));
+    if base != 0 {
+        tracing::info!("job trace: thread {thread} is pool {pool}'s worker {worker} (pool 4, worker -1: not a job worker)");
+    }
     TABLES.lock().unwrap_or_else(|e| e.into_inner()).push(t);
     MINE.with(|m| m.set(t));
     t
@@ -200,8 +320,12 @@ fn table() -> &'static Table {
 pub extern "system" fn ran(job: usize) -> u8 {
     // SAFETY: the title's job record, whose first field is its function (`call [rbx]`).
     let function = unsafe { (job as *const usize).read() };
-    let e: &Entry = table().entry(function);
+    // SAFETY: the record's pool byte (+0xb, read by the worker just before).
+    let pool = unsafe { ((job + 0x0b) as *const u8).read() };
+    let t = table();
+    let e: &Entry = t.entry(function);
     let before = NOW.with(|n| n.replace(e));
+    let outer = CUR.with(|c| c.replace(job));
     let n = COUNT.with(|c| {
         let n = c.get();
         c.set(n.wrapping_add(1));
@@ -209,15 +333,22 @@ pub extern "system" fn ran(job: usize) -> u8 {
     });
     let every = EVERY.load(Relaxed).max(1);
     let timed = n.is_multiple_of(every);
-    let t0 = if timed { ticks() } else { 0 };
+    let timeline = TIMELINE.load(Relaxed);
+    let t0 = if timed || timeline { ticks() } else { 0 };
     // SAFETY: what the title's `call [rbx]` calls, with the record as its argument.
     let finished = unsafe { std::mem::transmute::<usize, extern "system" fn(usize) -> u8>(function)(job) };
+    let t1 = if timed || timeline { ticks() } else { 0 };
     if timed {
-        bump(&e.ticks, ticks().wrapping_sub(t0));
+        bump(&e.ticks, t1.wrapping_sub(t0));
         bump(&e.timed, 1);
+    }
+    if timeline {
+        t.put(RUN | u64::from(pool) << 8 | u64::from(finished != 0) << 16, t0, t1, job as u64, function as u64);
     }
     bump(&e.jobs, 1);
     NOW.with(|n| n.set(before));
+    CUR.with(|c| c.set(outer));
+    LAST.with(|l| l.set(job));
     finished
 }
 
@@ -237,6 +368,28 @@ fn note(ret: usize, pool: bool) {
         // SAFETY: as above.
         bump(unsafe { &(*t).notes }, 1);
     }
+}
+
+/// The push's stub (`rcx` the queues, `rdx` the job): kept in the timeline with the job this
+/// thread runs (inside it) or last finished.
+pub extern "system" fn pushed(_queues: usize, job: usize) {
+    if !TIMELINE.load(Relaxed) || job == 0 {
+        return;
+    }
+    // SAFETY: the job record the title pushes (it reads its level byte +0xc next).
+    let pool = unsafe { ((job + 0x0b) as *const u8).read() };
+    let cur = CUR.with(Cell::get);
+    let (parent, inside) = if cur != 0 { (cur, 1u64) } else { (LAST.with(Cell::get), 0) };
+    table().put(PUSHED | u64::from(pool) << 8 | inside << 16, ticks(), 0, job as u64, parent as u64);
+}
+
+/// From the join report: a world join of the main thread from `start` to `end` (ticks) was
+/// longer than 12 ms; kept if the timeline wants more.
+pub fn long_join(start: u64, end: u64) {
+    if !TIMELINE.load(Relaxed) || LEFT.fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1)).is_err() {
+        return;
+    }
+    ASKED.lock().unwrap_or_else(|e| e.into_inner()).push((start, end));
 }
 
 /// The index getter's stub: asked from `ret`.
@@ -269,11 +422,20 @@ fn call_stub(stub: usize, back: usize, ran: usize) -> Option<Vec<u8>> {
 /// the loader's TLS pass rewrote (`call thunk ; nop4`, see `crate::tls`) is done as a `call` of
 /// the same thunk from here.
 fn get_stub(stub: usize, getter: usize, head: &[u8], noted: usize) -> Option<Vec<u8>> {
+    entry_stub(stub, getter, head, noted, true)
+}
+
+/// The stub of [`get_stub`]; `ret` false leaves `rcx` and `rdx` as the function got them (its
+/// arguments) for the callback instead of the return address.
+fn entry_stub(stub: usize, getter: usize, head: &[u8], noted: usize, ret: bool) -> Option<Vec<u8>> {
     let mut code = vec![0x51, 0x52, 0x41, 0x50, 0x41, 0x51, 0x41, 0x52, 0x41, 0x53, 0x48, 0x81, 0xec, 0x88, 0x00, 0x00, 0x00];
     for x in 0..6u8 {
         code.extend([0x0f, 0x11, 0x44 | (x << 3), 0x24, 0x20 + 0x10 * x]);
     }
-    code.extend([0x48, 0x8b, 0x8c, 0x24, 0xb8, 0x00, 0x00, 0x00, 0x48, 0xb8]);
+    if ret {
+        code.extend([0x48, 0x8b, 0x8c, 0x24, 0xb8, 0x00, 0x00, 0x00]);
+    }
+    code.extend([0x48, 0xb8]);
     code.extend((noted as u64).to_le_bytes());
     code.extend([0xff, 0xd0]);
     for x in 0..6u8 {
@@ -366,6 +528,116 @@ pub unsafe fn apply<'a>(base: usize, size: usize, call: &'a Site, patch: usize, 
     Ok(Patched::Done)
 }
 
+/// Places the push hook: the push `site` ([`PUSH_HEAD`] bytes replayed) calls
+/// `pushed(queues, job)` first. Compared first.
+///
+/// # Safety
+/// As [`apply`].
+#[cfg(windows)]
+pub unsafe fn apply_push(base: usize, size: usize, site: &Site, pushed: usize) -> Result<Patched, &Site> {
+    use crate::constant_ring::write_code;
+    if site.bytes.len() < PUSH_HEAD {
+        return Ok(Patched::Failed("the push's bytes are short"));
+    }
+    if site.at.checked_add(site.bytes.len()).is_none_or(|end| end > size) {
+        return Ok(Patched::Failed("outside the image"));
+    }
+    let function = base + site.at;
+    // SAFETY: inside the mapped image (checked above).
+    let live = unsafe { std::slice::from_raw_parts(function as *const u8, site.bytes.len()) };
+    if live != site.bytes {
+        return Err(site);
+    }
+    let Some(place) = crate::console_insn::near(function) else {
+        return Ok(Patched::Failed("no room for code near the title's"));
+    };
+    let (Some(code), Some(r)) = (entry_stub(place, function, &live[..PUSH_HEAD], pushed, false), rel(function + 5, place)) else {
+        return Ok(Patched::Failed("out of reach"));
+    };
+    let mut jump = vec![0xe9];
+    jump.extend(r);
+    jump.extend(std::iter::repeat_n(0x90, PUSH_HEAD - 5));
+    // SAFETY: our own fresh code memory, then the title's two whole instructions (compared).
+    unsafe {
+        std::ptr::copy_nonoverlapping(code.as_ptr(), place as *mut u8, code.len());
+        if let Err(why) = write_code(function, &jump) {
+            return Ok(Patched::Failed(why));
+        }
+    }
+    Ok(Patched::Done)
+}
+
+/// The timeline file: beside `VICTORY_LOG_FILE`, else in the current directory.
+fn timeline_path() -> std::path::PathBuf {
+    let dir = std::env::var_os("VICTORY_LOG_FILE").map(std::path::PathBuf::from).and_then(|p| p.parent().map(std::path::Path::to_path_buf)).unwrap_or_default();
+    dir.join("join-timeline.txt")
+}
+
+/// One asked join's records, as lines: the join from `start` to `end`, records from 30 ms
+/// before to 2 ms after.
+fn timeline_text(k: usize, start: u64, end: u64) -> String {
+    use std::fmt::Write as _;
+    let freq = FREQ.load(Relaxed).max(1);
+    let us = |t: u64| (t as i64 - start as i64) as f64 * 1e6 / freq as f64;
+    let (lo, hi) = (start.saturating_sub(freq * 30 / 1000), end + freq * 2 / 1000);
+    let mut out = String::new();
+    let _ = writeln!(out, "join {k} {:.1} {freq} {start}", us(end));
+    let tables = TABLES.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    for t in tables {
+        let _ = writeln!(out, "thread {} pool {} worker {}", t.thread, t.pool as i32, t.worker);
+        for v in t.records(lo, hi) {
+            let pool = (v[0] >> 8) as u8;
+            let flag = (v[0] >> 16) & 1;
+            if v[0] & 0xff == RUN {
+                let _ = writeln!(out, "run {} {pool} {} {:#x} {:.1} {:.1} {flag}", t.thread, name(v[4] as usize), v[3], us(v[1]), us(v[2]));
+            } else {
+                let _ = writeln!(out, "push {} {pool} {flag} {:#x} {:#x} {:.1}", t.thread, v[3], v[4], us(v[1]));
+            }
+        }
+    }
+    out.push_str("end
+");
+    out
+}
+
+/// Writes the asked joins once their records are in (25 ms after their end); the recording
+/// stops after the last.
+fn timeline_writer(asked: u32) {
+    let path = timeline_path();
+    let mut written = 0u32;
+    let freq = FREQ.load(Relaxed).max(1);
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let now = ticks();
+        let ready: Vec<(u64, u64)> = {
+            let mut a = ASKED.lock().unwrap_or_else(|e| e.into_inner());
+            let (r, keep): (Vec<_>, Vec<_>) = a.iter().partition(|&&(_, end)| now > end + freq * 25 / 1000);
+            *a = keep;
+            r
+        };
+        for (start, end) in ready {
+            let t0 = ticks();
+            let text = timeline_text(written as usize, start, end);
+            let r = std::fs::OpenOptions::new().create(true).append(true).open(&path).and_then(|mut f| std::io::Write::write_all(&mut f, text.as_bytes()));
+            written += 1;
+            tracing::info!(
+                "join timeline: join {} of {asked} ({:.1} ms) written to {} ({} lines, {:.1} ms to take){}",
+                written,
+                end.saturating_sub(start) as f64 * 1000.0 / freq as f64,
+                path.display(),
+                text.lines().count(),
+                ticks().saturating_sub(t0) as f64 * 1000.0 / freq as f64,
+                r.err().map(|e| format!("; not written: {e}")).unwrap_or_default()
+            );
+        }
+        if written >= asked {
+            TIMELINE.store(false, Relaxed);
+            tracing::info!("join timeline: {asked} joins written; the recording stops");
+            return;
+        }
+    }
+}
+
 /// Totals by (pool, function): jobs, timed jobs, ticks, bits.
 type Totals = std::collections::HashMap<(u32, usize), (u64, u64, u64, u32)>;
 
@@ -455,7 +727,8 @@ pub fn at_exit() {
 /// As [`apply`].
 #[cfg(windows)]
 pub unsafe fn apply_asked(base: usize, size: usize, frames: fn() -> u64) -> bool {
-    let Some(every) = every_from(std::env::var("VICTORY_JOB_TRACE").ok().as_deref()) else {
+    let timeline = timeline_from(std::env::var("VICTORY_JOIN_TIMELINE").ok().as_deref());
+    let Some(every) = every_from(std::env::var("VICTORY_JOB_TRACE").ok().as_deref()).or(timeline.map(|_| 16)) else {
         return false;
     };
     let r: extern "system" fn(usize) -> u8 = ran;
@@ -494,6 +767,25 @@ pub unsafe fn apply_asked(base: usize, size: usize, frames: fn() -> u64) -> bool
         INDEX_GET.at,
         POOL_GET.at
     );
+    if let Some(n) = timeline {
+        let p: extern "system" fn(usize, usize) = pushed;
+        // SAFETY: as the caller says.
+        match unsafe { apply_push(base, size, &PUSH, p as usize) } {
+            Ok(Patched::Done) => {
+                LEFT.store(n, Relaxed);
+                TIMELINE.store(true, Relaxed);
+                tracing::info!(
+                    "join timeline (VICTORY_JOIN_TIMELINE={n}): placed: every job's start and end and every push into a pool (title+{:#x}, compared) kept per thread ({RING} records each); the first {n} world joins over 12 ms written to {}",
+                    PUSH.at,
+                    timeline_path().display()
+                );
+                let _ = std::thread::Builder::new().name("victory-join-timeline".into()).spawn(move || timeline_writer(n));
+            }
+            Err(site) => tracing::warn!(at = format_args!("{:#x}", site.at), "join timeline (VICTORY_JOIN_TIMELINE): not placed, the title's bytes at title+at ({}) are not the ones expected; the trace goes on without it", site.what),
+            Ok(Patched::Differs) => {}
+            Ok(Patched::Failed(why)) => tracing::warn!(why, "join timeline (VICTORY_JOIN_TIMELINE): not placed; the trace goes on without it"),
+        }
+    }
     let _ = std::thread::Builder::new().name("victory-job-trace".into()).spawn(|| {
         let (mut before, _, mut notes_before) = take();
         let mut frames_before = FRAMES.get().map_or(0, |f| f());
@@ -559,7 +851,7 @@ mod tests {
 
     #[test]
     fn job_tables_keep_functions_apart() {
-        let t = Table::new(0, 3);
+        let t = Table::new(0, 3, 1, 0);
         let a = t.entry(0x1000) as *const Entry;
         let b = t.entry(0x2000) as *const Entry;
         assert_ne!(a, b);
@@ -591,6 +883,69 @@ mod tests {
         assert_eq!(code[call], 0xe8);
         assert_eq!(0x2000 + call as i64 + 5 + i64::from(i32::from_le_bytes(code[call + 1..call + 5].try_into().unwrap())), 0x9000);
         assert_eq!(0x2000 + code.len() as i64 + i64::from(i32::from_le_bytes(code[code.len() - 4..].try_into().unwrap())), 0x6009);
+    }
+
+    #[test]
+    fn timeline_switch_and_push_place() {
+        assert_eq!(timeline_from(None), None);
+        assert_eq!(timeline_from(Some("20")), Some(20));
+        assert_eq!(timeline_from(Some("0")), None);
+        assert_eq!(timeline_from(Some("500")), None);
+        assert_eq!(timeline_from(Some("on")), None);
+        // `movzx eax, byte [rdx+0ch] ; imul rax, rax, 6008h` replayed, then `add rcx, rax ;
+        // jmp` (the queue of the job's level).
+        assert_eq!(&PUSH.bytes[PUSH_HEAD..PUSH_HEAD + 4], &[0x48, 0x01, 0xc1, 0xe9]);
+        // The stub without the return address: `rcx`, `rdx` as the push got them.
+        let code = entry_stub(0x2000, 0x6000, &PUSH.bytes[..PUSH_HEAD], 0x1122_3344_5566_7788, false).unwrap();
+        assert_eq!(&code[47..49], &[0x48, 0xb8]);
+        assert_eq!(&code[code.len() - 16..code.len() - 5], &PUSH.bytes[..PUSH_HEAD]);
+        assert_eq!(0x2000 + code.len() as i64 + i64::from(i32::from_le_bytes(code[code.len() - 4..].try_into().unwrap())), 0x6000 + PUSH_HEAD as i64);
+    }
+
+    #[test]
+    fn timeline_rings_keep_the_newest_in_the_window() {
+        let t = Table::new(0, 1, 7, 4);
+        t.put(RUN, 10, 20, 0xa, 0xf);
+        t.put(PUSHED, 15, 0, 0xb, 0xa);
+        t.put(RUN, 30, 40, 0xc, 0xf);
+        t.put(RUN, 50, 60, 0xd, 0xf);
+        t.put(RUN, 70, 80, 0xe, 0xf);
+        let jobs = |lo, hi| t.records(lo, hi).iter().map(|v| v[3]).collect::<Vec<_>>();
+        assert_eq!(jobs(0, 100), vec![0xb, 0xc, 0xd, 0xe], "four kept: the first written over");
+        assert_eq!(jobs(35, 55), vec![0xc, 0xd], "a run that spans the window's start is in it");
+        assert_eq!(jobs(15, 15), vec![0xb]);
+        assert!(Table::new(0, 1, 7, 0).records(0, 100).is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_patched_push_is_noted_then_pushes() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree};
+        // A fake push: the head, `add rcx, rax ; mov rax, rcx ; ret` (the queue it would use).
+        let mut push = PUSH.bytes[..PUSH_HEAD].to_vec();
+        push.extend([0x48, 0x01, 0xc1, 0x48, 0x89, 0xc8, 0xc3]);
+        let push: &'static [u8] = push.leak();
+        TIMELINE.store(true, Relaxed);
+        // SAFETY: fresh memory of our own, written and run inside it.
+        unsafe {
+            let image = VirtualAlloc(std::ptr::null(), 0x10000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as *mut u8;
+            assert!(!image.is_null());
+            let base = image as usize;
+            std::ptr::copy_nonoverlapping(push.as_ptr(), image.add(0x500), push.len());
+            let site = Site { at: 0x500, what: "test push", bytes: push };
+            let p: extern "system" fn(usize, usize) = pushed;
+            assert!(matches!(apply_push(base, 0x10000, &site, p as usize), Ok(Patched::Done)));
+            assert_eq!(*image.add(0x500), 0xe9);
+            let mut job = [0u8; 16];
+            job[0x0b] = 1;
+            job[0x0c] = 2;
+            let f: extern "system" fn(usize, usize) -> usize = std::mem::transmute(image.add(0x500));
+            assert_eq!(f(0x10_0000, job.as_ptr() as usize), 0x10_0000 + 2 * 0x6008);
+            let got = table().records(0, u64::MAX);
+            assert!(got.iter().any(|v| v[0] == PUSHED | 1 << 8 && v[3] == job.as_ptr() as u64), "{got:x?}");
+            assert!(matches!(apply_push(base, 0x10000, &site, p as usize), Err(s) if s.at == 0x500), "placed once");
+            VirtualFree(image.cast(), 0, MEM_RELEASE);
+        }
     }
 
     #[cfg(windows)]

@@ -213,9 +213,11 @@ pub fn mode_from(report: Option<&str>, wake: Option<&str>) -> Mode {
     }
 }
 
-/// The switches as set.
+/// The switches as set (`VICTORY_JOIN_TIMELINE` asks for the report too: it learns the long
+/// world joins from it).
 pub fn asked() -> Mode {
-    mode_from(std::env::var("VICTORY_JOIN_REPORT").ok().as_deref(), std::env::var("VICTORY_JOIN_WAKE").ok().as_deref())
+    let mode = mode_from(std::env::var("VICTORY_JOIN_REPORT").ok().as_deref(), std::env::var("VICTORY_JOIN_WAKE").ok().as_deref());
+    if mode == Mode::Off && crate::job_trace::timeline_from(std::env::var("VICTORY_JOIN_TIMELINE").ok().as_deref()).is_some() { Mode::Report } else { mode }
 }
 
 /// A pool as read at a join's entry.
@@ -432,6 +434,7 @@ pub extern "system" fn entered(graph: usize, ret: usize) {
     if main != tid {
         if main == 0 && ret == base + MAIN_RETURN {
             MAIN.store(tid, Relaxed);
+            tracing::info!("join report: the main thread (its world join's) is thread {tid}");
         } else {
             return;
         }
@@ -579,6 +582,9 @@ pub extern "system" fn ended(graph: usize) {
         }
     }
     let long = d > MARKS_MS[LONG] * ms;
+    if long && open.ret as usize == MAIN_RETURN {
+        crate::job_trace::long_join(open.start, t1);
+    }
     match C.sites.iter().find(|s| s.ret.load(Relaxed) == open.ret).or_else(|| {
         let free = C.sites.iter().find(|s| s.ret.load(Relaxed) == 0)?;
         free.ret.store(open.ret, Relaxed);
