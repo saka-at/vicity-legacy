@@ -970,6 +970,21 @@ mod tests {
     }
 
     #[test]
+    fn a_short_write_keeps_only_the_unwritten_suffix() {
+        let mut pending = vec![1, 2, 3, 4, 5];
+        let mut first = [0; 2];
+        // A fixed-size output accepts the prefix, then returns Ok(0).
+        let err = append_bytes(&mut first[..], &mut pending).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::WriteZero);
+        assert_eq!(first, [1, 2]);
+        assert_eq!(pending, [3, 4, 5]);
+        let mut rest = Vec::new();
+        append_bytes(&mut rest, &mut pending).unwrap();
+        assert!(pending.is_empty());
+        assert_eq!(rest, [3, 4, 5]);
+    }
+
+    #[test]
     fn recorder_ownership_spans_partial_append_and_retry() {
         let dir = tempfile::tempdir().unwrap();
         let owner = claim_recorder(dir.path()).unwrap();
