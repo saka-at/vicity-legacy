@@ -3,6 +3,7 @@ $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $original = $env:LOCALAPPDATA
 $originalData = $env:VICTORY_DATA_DIR
+$originalHome = $env:VICTORY_HOME
 $temp = Join-Path ([IO.Path]::GetTempPath()) ("vicity test [local]-" + [Guid]::NewGuid())
 $junctionTemp = Join-Path ([IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString())
 $link = Join-Path $junctionTemp 'junction'
@@ -26,6 +27,7 @@ function Assert-Refused($Arguments, [string]$Expected) {
 
 try {
     $env:VICTORY_DATA_DIR = $null
+    $env:VICTORY_HOME = $null
     $env:LOCALAPPDATA = $temp
     $root = Join-Path $temp 'revictory'
     $logs = Join-Path $root 'logs'
@@ -107,6 +109,31 @@ try {
         $env:LOCALAPPDATA = $invalidRoot
         Assert-Refused @{} '*absolute local drive*'
     }
+    # The moved layout: vicity is the folder, revictory only a junction to it
+    # (what the first start of a renamed runtime leaves). The collector must
+    # use vicity, not refuse the junction, and write beside the runtime's data.
+    $moved = Join-Path $temp 'moved'
+    $movedRoot = Join-Path $moved 'vicity'
+    $movedLogs = Join-Path $movedRoot 'logs'
+    [void][IO.Directory]::CreateDirectory($movedLogs)
+    [IO.File]::WriteAllText((Join-Path $movedLogs 'play-20260102-010203.log'), 'moved C:\Users\Private Name\x')
+    # New-Item reads brackets in the fixture path as wildcards; mklink does not.
+    [void](cmd.exe /d /c mklink /J "$(Join-Path $moved 'revictory')" "$movedRoot")
+    if ($LASTEXITCODE) { throw 'Could not create the legacy junction fixture' }
+    $env:LOCALAPPDATA = $moved
+    $movedPath = & $collector
+    if (!$movedPath.StartsWith((Join-Path $movedRoot 'support'))) { throw "Moved layout wrote to $movedPath" }
+    if ((Read-Summary $movedPath).play_log -ne 'included') { throw 'Moved layout skipped the play log' }
+    [IO.Directory]::Delete((Join-Path $moved 'revictory'))
+    $env:VICTORY_HOME = Join-Path $temp 'home'
+    $homeLogs = Join-Path $env:VICTORY_HOME 'logs'
+    [void][IO.Directory]::CreateDirectory($homeLogs)
+    [IO.File]::WriteAllText((Join-Path $homeLogs 'play-20260103-010203.log'), 'home')
+    $homePath = & $collector
+    if (!$homePath.StartsWith((Join-Path $env:VICTORY_HOME 'support')) -or (Read-Summary $homePath).play_log -ne 'included') {
+        throw "VICTORY_HOME not honoured: $homePath"
+    }
+    $env:VICTORY_HOME = $null
     $fakeRepo = Join-Path $temp 'fake-repo'
     [void][IO.Directory]::CreateDirectory($fakeRepo)
     [IO.File]::WriteAllText((Join-Path $fakeRepo '.victory-root'), '')
@@ -119,6 +146,10 @@ try {
     if (!$refused -or [IO.Directory]::Exists($env:LOCALAPPDATA)) { throw 'Repository output guard failed' }
 } finally {
     $env:VICTORY_DATA_DIR = $originalData
+    $env:VICTORY_HOME = $originalHome
+    # Remove the legacy junction fixture itself before the recursive delete.
+    $movedLink = [IO.Path]::Combine($temp, 'moved', 'revictory')
+    if ([IO.Directory]::Exists($movedLink)) { try { [IO.Directory]::Delete($movedLink) } catch {} }
     $env:LOCALAPPDATA = $original
     foreach ($dir in $link,$target,$junctionTemp,$temp) {
         try {

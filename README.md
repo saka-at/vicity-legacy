@@ -603,7 +603,7 @@ trace (`VICTORY_AMBIENT`, `VICTORY_REFLECT_STANDIN`):
 
 **Collect a support bundle on Windows.** Double-click `scripts\support-bundle.cmd` or run
 `.\scripts\support-bundle.ps1`. The command prints the exact path of a fresh ZIP in
-`%LOCALAPPDATA%\revictory\support`. Open the ZIP locally and read every entry before
+`%LOCALAPPDATA%\vicity\support` (`VICTORY_HOME\support` when that is set). Open the ZIP locally and read every entry before
 choosing what to share. Nothing is uploaded.
 
 The collector takes the latest standard play log and the most recently modified

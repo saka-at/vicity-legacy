@@ -155,7 +155,18 @@ function Get-Hardware([string]$Class, [string[]]$Fields) {
 
 $collectorRoot = [IO.Directory]::GetParent($PSScriptRoot).FullName
 if ([string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) { throw 'LOCALAPPDATA must specify an absolute local drive path.' }
-$root = [IO.Path]::Combine((Get-LocalPath $env:LOCALAPPDATA), 'revictory')
+# The runtime's user root (victory_core::config::user_root): VICTORY_HOME when
+# set, else %LOCALAPPDATA%\vicity once the first start of a renamed build has
+# moved the folder (the legacy name is then only a junction to it, which the
+# reparse-point checks below would refuse), else the legacy folder.
+if (![string]::IsNullOrEmpty($env:VICTORY_HOME)) {
+    $root = Get-LocalPath $env:VICTORY_HOME
+} else {
+    $base = Get-LocalPath $env:LOCALAPPDATA
+    $root = [IO.Path]::Combine($base, 'vicity')
+    $legacy = [IO.Path]::Combine($base, 'revictory')
+    if (![IO.Directory]::Exists($root) -and [IO.Directory]::Exists($legacy)) { $root = $legacy }
+}
 $dir = [IO.Path]::Combine($root, 'support')
 if (!$DataDir) { $DataDir = [IO.Path]::Combine($root, 'data') }
 $DataDir = Get-LocalPath $DataDir
