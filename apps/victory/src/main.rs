@@ -302,6 +302,15 @@ enum Command {
         #[arg(long, conflicts_with = "start")]
         print: bool,
     },
+    /// Internal: writes a minidump of another process, for the runtime's
+    /// crash handler and hang watch (victory-loader minidump.rs). Takes
+    /// `<pid> <thread id> <0x exception pointers> normal|full <path>`.
+    #[cfg(windows)]
+    #[command(name = victory_loader::MINIDUMP_HELPER_COMMAND, hide = true)]
+    MinidumpHelper {
+        #[arg(allow_hyphen_values = true, trailing_var_arg = true)]
+        args: Vec<std::ffi::OsString>,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -340,6 +349,10 @@ fn main() -> Result<()> {
         // Opening VICTORY_LOG_FILE for runtime logging would truncate the report input
         // if both paths name the same file.
         Command::GateReport { .. } => {}
+        // Started by a crashing runtime with its environment: it must not
+        // open (and so truncate) the runtime's own log.
+        #[cfg(windows)]
+        Command::MinidumpHelper { .. } => {}
         _ => victory_core::logging::init("info"),
     }
     match cli.command {
@@ -440,6 +453,8 @@ fn main() -> Result<()> {
         Command::Adapters { json } => adapters::run(json),
         #[cfg(windows)]
         Command::Launcher { preset, start, print } => launcher::command(preset, start, print),
+        #[cfg(windows)]
+        Command::MinidumpHelper { args } => std::process::exit(victory_loader::minidump_helper(&args)),
     }
 }
 
@@ -510,5 +525,26 @@ mod tests {
         assert!(check_policy([&outside]).is_ok());
         let err = check_policy([&outside, &inside, &inside]).unwrap_err();
         assert_eq!(err.to_string(), "2 policy violation(s)");
+    }
+
+    /// The command line the runtime starts its minidump helper with.
+    #[cfg(windows)]
+    #[test]
+    fn the_minidump_helper_command_parses() {
+        let cli = Cli::try_parse_from([
+            "victory",
+            victory_loader::MINIDUMP_HELPER_COMMAND,
+            "12",
+            "34",
+            "0x7ff0",
+            "normal",
+            r"C:\a b\victory-1-12-crash.dmp",
+        ])
+        .unwrap();
+        let Command::MinidumpHelper { args } = cli.command else {
+            panic!("not the helper");
+        };
+        assert_eq!(args.len(), 5);
+        assert_eq!(args[4], r"C:\a b\victory-1-12-crash.dmp");
     }
 }

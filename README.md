@@ -662,6 +662,14 @@ trace (`VICTORY_AMBIENT`, `VICTORY_REFLECT_STANDIN`):
 | Menu settings | `%LOCALAPPDATA%\vicity\overlay.txt` |
 | Shader and pipeline caches | `cache_dir` in `victory.toml` (default `%LOCALAPPDATA%\vicity\cache`) |
 
+The minidumps are written by a helper process (`victory.exe` started again with an internal
+sub-command), so a crash or hang cannot freeze the game while its own dump is written: the crash
+record goes to `crashes.log` first, then the runtime waits for the helper at most
+`VICTORY_MINIDUMP_WAIT_MS` milliseconds (20000 by default, 300000 with `VICTORY_DUMP=full`), ends it
+after that and carries on. `VICTORY_MINIDUMP_INPROC=1` writes the dump from inside the process as
+before (a fallback for this release; it is also used when the helper cannot be started); the same
+limit then ends the process if that dump does not return.
+
 **Collect a support bundle on Windows.** Double-click `scripts\support-bundle.cmd` or run
 `.\scripts\support-bundle.ps1`. The command prints the exact path of a fresh ZIP in
 `%LOCALAPPDATA%\vicity\support` (`VICTORY_HOME\support` when that is set). Open the ZIP locally and read every entry before
