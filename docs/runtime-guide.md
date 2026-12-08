@@ -69,13 +69,20 @@ change tabs, `Esc` closes.
 
 | Tab | What is in it |
 |---|---|
-| **Basic** | Built-in profiles, internal and output resolution, FSR version, frame cap, frame generation, ray tracing, console and statistics |
+| **Basic** | Built-in profiles, internal and output resolution, FSR version, frame cap, frame generation, ray tracing, console and statistics. **Report a problem** creates a local support ZIP and opens its folder. A failed game exit is reported here on the next launch. |
 | **Checks** | The active setup with its note, what will run (click a line to change it), the checks before a start (display, build marker, measurement runs, shader cache, game), the last run (how long, median fps from its log, the log) and why a start was refused |
+| **Graphics details** | Texture detail, model and grass distance, small-object culling, sun shadow resolution, reflections, indirect lighting, volumetrics, particles and FSR sharpening. Focus or hover a row for its effect and cost. Profile restores the selected profile value. The streaming memory row chooses Auto or 3600, 3977 or 4400 MB. The shader preparation line counts completed jobs against jobs discovered so far and hides when the queue drains. |
 | **Picture** | Upscaler and profile, FSR version and output (4K or 1440p), frame generation and which FSR makes it, frame cap (30/40/60/uncapped), ray tracing (off, the game's own, hardware), borderless, Series X or S |
 | **Controls** | Keyboard and mouse ([Controls](#controls)): click a row, then press a key or mouse button for it (right-click a row to add an extra key, middle-click to put its default back; `Esc` cancels, `Delete` keeps only the first key), mouse sensitivity, invert Y, mouse look, **Reset controls**. Saved at once |
 | **Controls, PlayStation section** | A DualSense or DualShock 4 ([PlayStation controllers](#playstation-controllers)): what each button does, the keyboard's keys for the same, and **Pad effects** (the PS5 build's adaptive triggers, light bar and haptics) |
 | **Game & Tools** | Where the game is (your saved selection takes priority over a game beside `victory.exe`), what is done before each start (nothing, warm the pipelines used, or translate and warm), skip intro, record inputs; **Translate**, **Warm used**, **Warm all**; the logs, recordings and presets folders |
-| **Advanced** | The fast renderer, streaming limits, software page table, extra GPU optimizations, in-place memory, worker threads (**As play.ps1** keeps its 12), the log, **Safe settings**, **Restore defaults**; the runtime build (`victory*.exe` next to the launcher or the game, or a path), the hardware ray tracing geometry budget, the rendering adapter, the display check, the coordination and recordings folders, extra settings (`VICTORY_<NAME>=value`, one a line; these win over the rest), **Preset files** and **Save as preset** |
+| **Advanced** | The fast renderer, streaming limits, software page table, extra GPU optimizations, in-place memory, worker threads (**As play.ps1** keeps its 12), the log, **Safe settings**, **Restore defaults**; the runtime build (`victory*.exe` next to the launcher or the game, or a path), the hardware ray tracing geometry budget, the rendering adapter, the display check, the coordination and recordings folders, extra settings (`VICTORY_<NAME>=value`, one per line), **Preset files** and **Save as preset** |
+
+Quality, Balanced and No ray tracing use a 4400 MB streaming pool. Both Smooth 30
+profiles and Frame generation use 3977 MB. Series S leaves the pool on Auto.
+Balanced inherits a 0.85 model detail distance. Other Graphics details rows inherit
+the title's settings unless the profile supplies an override. An explicit detail choice takes precedence over that field in Advanced. Select Profile to inherit it again. The shader progress line
+is enabled in all seven profiles.
 
 The window hides while the game runs and comes back with its exit code. The FSR profile
 and version, frame generation and the cap are shared with the menu in the game (`F1`);

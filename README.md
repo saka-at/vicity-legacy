@@ -101,7 +101,7 @@ Quality starts with Series X detail, hardware ray tracing, FSR 4 Quality at 1440
 
 ## Support
 
-For a bug report, create and review a local diagnostic zip with the [support bundle instructions](docs/runtime-guide.md#support-bundle).
+For a bug report, choose **Report a problem** on the launcher's Basic page. Review the local ZIP before sharing it. [Support bundle instructions](docs/runtime-guide.md#support-bundle).
 
 Vicity is developed in spare time and costs nothing to use. If you want to help with
 the costs, you can do so at <https://www.paypal.me/sakacom>. It is entirely optional.

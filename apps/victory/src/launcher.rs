@@ -8,6 +8,8 @@
 
 mod checks;
 mod choices;
+mod graphics;
+mod support;
 mod presets;
 mod window;
 
@@ -871,6 +873,9 @@ fn work(window: HWND, jobs: &[Job], c: &Choices, anyway: bool) -> (u32, Job) {
             let log = home().ok().filter(|_| c.log).map(|h| log_path(&h, c, stamp));
             let median_fps = log.as_deref().and_then(|l| std::fs::read_to_string(l).ok()).and_then(|t| median_fps(&t));
             let code = *result.as_ref().unwrap_or(&u32::MAX);
+            if let (Ok(exit), Ok(dir)) = (&result, home()) {
+                support::game_exit(&dir, *exit);
+            }
             window::last_run(window, LastRun { secs: began.elapsed().as_secs(), code, log, median_fps });
         }
         match result {

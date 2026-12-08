@@ -129,6 +129,7 @@ pub(super) fn items(c: &Choices) -> Vec<(&'static str, String)> {
         ("recordings folder", or_default(&c.rec_dir, "the default")),
         ("coordination folder", or_default(&c.coordination_dir, "none")),
         ("display check", on(c.display_check)),
+        ("graphics details", c.details.iter().map(|(k,v)| format!("{k}={v}")).collect::<Vec<_>>().join(", ")),
         (
             "extra settings",
             if extras.is_empty() {
