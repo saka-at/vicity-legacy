@@ -15,6 +15,7 @@
 //! | `treeTessellation` | 0, off | tree tessellation off (+0x22436e9; settings +0x17c) |
 //! | `lowTessellation` | 1, on | `tessellation` and `deepsurfaceQuality` handed 0 (+0x2243738) |
 //! | `vehicleLodBias` | -2 to 4 | the vehicle LOD bias stored as asked instead of the setting's (+0x2243720, global +0x8fe0850; the title's own 0; higher picks lower vehicle models sooner) |
+//! | `streamHold` | on (3), 1 to 6 | streamed tiles nobody touches are let go after 2^k times their time limit instead of once it passes (the expiry test +0x4e467d0 of the sweep over the request maps +0x7129070 and +0x7129080; 500 ms becomes 4 s at 3); a saturated age still lets go |
 //!
 //! Most places are in the settings apply (+0x22434a0, whose prologue `title_quality` may also
 //! patch; these lie well behind it): a member of the settings is loaded into the register its
@@ -109,8 +110,24 @@ pub const WORLD_DISTANCE: Site = Site {
     ],
 };
 
+/// +0x4e467d0, the sweep's expiry test (`cmp cx, dx ; setae al ; ret`, `cx` a request's age in
+/// ms, `dx` its limit, both zero-extended by the one caller, +0x4e464df) and the 9 `int3` behind
+/// it up to the next function (+0x4e467e0).
+pub const STREAM_HOLD: Site = Site {
+    at: 0x4e4_67d0,
+    what: "streamed tile hold",
+    bytes: &[0x66, 0x39, 0xd1, 0x0f, 0x93, 0xc0, 0xc3, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc],
+};
+
+/// What goes at [`STREAM_HOLD`] for `k` (16 bytes): `shl edx, k ; cmp cx, -1 ;
+/// cmove ecx, edx ; cmp ecx, edx ; setae al ; ret`: the age against the limit times 2^k, and an
+/// age stuck at 0xffff (where the title's aging stops) taken as reached.
+pub fn stream_hold_code(k: u8) -> Vec<u8> {
+    vec![0xc1, 0xe2, k, 0x66, 0x83, 0xf9, 0xff, 0x0f, 0x44, 0xca, 0x39, 0xd1, 0x0f, 0x93, 0xc0, 0xc3]
+}
+
 /// Every place, for the tests that keep them apart.
-pub const SITES: [&Site; 11] = [
+pub const SITES: [&Site; 12] = [
     &SHADOW_SIZE,
     &CASCADES,
     &SHADOW_DISTANCE_EXTENDED,
@@ -122,10 +139,11 @@ pub const SITES: [&Site; 11] = [
     &LOW_TESSELLATION,
     &VEHICLE_LOD_BIAS,
     &WORLD_DISTANCE,
+    &STREAM_HOLD,
 ];
 
 /// The names the switch takes, as the table above has them.
-pub const NAMES: [&str; 10] = [
+pub const NAMES: [&str; 11] = [
     "cascades",
     "shadowDistance",
     "shadowSize",
@@ -136,6 +154,7 @@ pub const NAMES: [&str; 10] = [
     "treeTessellation",
     "lowTessellation",
     "vehicleLodBias",
+    "streamHold",
 ];
 
 /// A switch asked for: its name, the value for the log, and each place with its new code.
@@ -303,6 +322,14 @@ fn change(name: &'static str, item: &str, value: &str) -> Result<Change, String>
             let code = vehicle_lod_bias_code(b).ok_or_else(|| format!("{item}: out of reach"))?;
             one(&VEHICLE_LOD_BIAS, code, &format!("{b}"))
         }
+        "streamHold" => {
+            let k: u8 = if one_of(value, &["on"]) {
+                3
+            } else {
+                value.parse().ok().filter(|k| (1..=6).contains(k)).ok_or_else(|| format!("{item}: expected on (3) or 1 to 6"))?
+            };
+            one(&STREAM_HOLD, stream_hold_code(k), &format!("{k} (limits times {})", 1u32 << k))
+        }
         _ => return Err(format!("{name}: not one of the patches offered")),
     })
 }
@@ -418,7 +445,7 @@ mod tests {
         let c = parse("cascades=3,cascades=2").unwrap();
         assert_eq!((c.len(), c[0].value.as_str()), (1, "2"));
         // Every switch at a value it takes.
-        let all = "cascades=1,shadowDistance=min,shadowSize=512,grassShadows=off,shadowExtras=0,worldDistance=0.05,foliageTier=low,treeTessellation=0,lowTessellation=on,vehicleLodBias=-2";
+        let all = "cascades=1,shadowDistance=min,shadowSize=512,grassShadows=off,shadowExtras=0,worldDistance=0.05,foliageTier=low,treeTessellation=0,lowTessellation=on,vehicleLodBias=-2,streamHold=on";
         assert_eq!(parse(all).unwrap().len(), NAMES.len());
         assert_eq!(parse("worldDistance=1").unwrap().len(), 1, "1, the title's own distance, is taken");
         for px in [512, 768, 1024, 1280, 1536, 2048] {
@@ -447,6 +474,9 @@ mod tests {
             "lowTessellation=0",
             "vehicleLodBias=4.5",
             "vehicleLodBias=inf",
+            "streamHold=0",
+            "streamHold=7",
+            "streamHold=off",
             "shadows=1",
             // One bad item refuses the whole switch.
             "cascades=3,worldDistance=2",
@@ -459,7 +489,7 @@ mod tests {
 
     #[test]
     fn title_patch_codes_fit_their_places() {
-        let all = "cascades=1,shadowDistance=low,shadowSize=1024,grassShadows=0,shadowExtras=0,worldDistance=0.5,foliageTier=0,treeTessellation=0,lowTessellation=1,vehicleLodBias=1";
+        let all = "cascades=1,shadowDistance=low,shadowSize=1024,grassShadows=0,shadowExtras=0,worldDistance=0.5,foliageTier=0,treeTessellation=0,lowTessellation=1,vehicleLodBias=1,streamHold=2";
         let mut seen = Vec::new();
         for c in parse(all).unwrap() {
             for (site, code) in &c.places {
@@ -523,6 +553,11 @@ mod tests {
         assert_eq!(c[12..19], [0xba, 1, 0, 0, 0, 0xeb, 0x0b]);
         assert_eq!(c[19 + 0x0b..], [0x48, 0x8b, 0x7c, 0x24, 0x60]);
         assert_eq!(shadow_size_code(2048).unwrap()[12..19], [0xba, 2, 0, 0, 0, 0x89, 0xd0]);
+        // The hold: on is 3, the shift's count in its third byte, the test's tail as the title's.
+        let c = parse("streamHold=on").unwrap();
+        assert_eq!(c[0].places[0].1, stream_hold_code(3));
+        assert_eq!(stream_hold_code(5)[2], 5);
+        assert_eq!(stream_hold_code(3)[10..], [0x39, 0xd1, 0x0f, 0x93, 0xc0, 0xc3]);
     }
 
     #[cfg(windows)]
