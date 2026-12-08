@@ -5064,6 +5064,11 @@ static LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::Ato
 
 impl Drop for Shadow {
     fn drop(&mut self) {
+        // `crate::cardall`: shader writes it alone held on the card go
+        // with it (told).
+        if self.card.is_some() {
+            crate::cardall::dropped(self.id(), self.window);
+        }
         // Copied ahead and let go before any refresh looked at it: work the
         // kept threads did for nothing ([`ahead_line`]). (A copy of streamed
         // bytes, [`copy_streamed`], is not counted there.)

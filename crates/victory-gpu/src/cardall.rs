@@ -1814,6 +1814,44 @@ fn happened(frame: u64, from: u64, to: u64, what: &'static str, copy: u64) {
     all.push_back((frame, from, to, what, copy));
 }
 
+/// Host copies that went (their last holder let them go) while the rule
+/// left shader writes in them on the card, and their bytes so lost
+/// ([`dropped`]).
+pub(crate) static LOST: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Copy `id` (a window of title memory: `window`) is going, its last holder
+/// gone. What the rule still owns of it is lost: the card's bytes there go
+/// with it, and title memory holds what it held before the shaders wrote it
+/// (a copy made there later takes those). Counted, told, and noted for the
+/// report of a lost device. No lock of the state's.
+pub(crate) fn dropped(id: u64, window: bool) {
+    if !ANY.load(Relaxed) {
+        return;
+    }
+    let lost: Vec<(u64, u64)> = {
+        let now = OWNED_NOW.read().unwrap_or_else(|e| e.into_inner());
+        now.iter().filter(|r| r.2 == id).map(|r| (r.0, r.1)).collect()
+    };
+    let Some(&(first, first_end)) = lost.first() else {
+        return;
+    };
+    let bytes: u64 = lost.iter().map(|r| r.1 - r.0).sum();
+    LOST[0].fetch_add(1, Relaxed);
+    LOST[1].fetch_add(bytes, Relaxed);
+    let frame = crate::frame::current();
+    for &(a, b) in &lost {
+        happened(frame, a, b, if window { "LOST: its window let go" } else { "LOST: its copy went" }, 0);
+    }
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    if SAID.fetch_add(1, Relaxed) < 32 {
+        tracing::warn!(
+            "card-owns-all (VICTORY_CARD_OWNS_ALL): a host copy {} (copy {id}) went at frame {frame} while the rule left shader writes in it on the card: {} stretches, {bytes} bytes, the first {first:#x}..{first_end:#x}; title memory there holds what it held before",
+            if window { "of a window of title memory" } else { "of a title buffer" },
+            lost.len(),
+        );
+    }
+}
+
 /// What a give-back's count says of it.
 fn why_text(why: usize) -> &'static str {
     match why {
@@ -1921,7 +1959,13 @@ pub(crate) fn loss_text() -> String {
                         }
                     }
                 }
-                let _ = write!(text, "; owned with their copy gone {gone}; owned with another copy over them now {}", over.len());
+                let _ = write!(
+                    text,
+                    "; copies that went while owning so far {} ({} bytes); owned with their copy gone {gone}; owned with another copy over them now {}",
+                    LOST[0].load(Relaxed),
+                    LOST[1].load(Relaxed),
+                    over.len()
+                );
                 if !over.is_empty() {
                     let _ = write!(text, " ({})", over[..over.len().min(8)].join(", "));
                 }
