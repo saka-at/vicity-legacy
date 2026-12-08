@@ -2041,6 +2041,9 @@ mod host {
                     }
                 }
                 down.extend(self.gate.pass(open, if open { held } else { Vec::new() }));
+                if victory_gpu::overlay::camera_key_reserved() {
+                    down.retain(|&vk| vk != 0x71);
+                }
             } else {
                 down.extend(self.gate.pass(false, Vec::new()));
             }
@@ -2071,6 +2074,9 @@ mod host {
         /// Mouse look ([`MouseGrab`]) and the mouse buttons, from the host.
         fn mouse(&mut self, active: bool) -> MouseState {
             let key_down = |vk: u8| {
+                if vk == 0x71 && victory_gpu::overlay::camera_key_reserved() {
+                    return false;
+                }
                 // SAFETY: plain async key state query.
                 unsafe { GetAsyncKeyState(i32::from(vk)) < 0 }
             };

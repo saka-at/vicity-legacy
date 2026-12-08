@@ -50,6 +50,8 @@ pub use victory_gpu::cardclass;
 /// loader's detours.
 #[cfg(windows)]
 pub use victory_gpu::finals;
+#[cfg(windows)]
+pub use victory_gpu::overlay::{camera_installed, first_person, preload_camera};
 /// AMD Anti-Lag 2 and the tick meter, for the loader's tick hook
 /// (`victory_loader::tick_hook`; `VICTORY_ANTILAG2`, `VICTORY_TICK_METER`).
 #[cfg(windows)]

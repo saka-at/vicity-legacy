@@ -2026,6 +2026,9 @@ fn title_tab(ui: &mut egui::Ui, state: &mut MenuState, body_h: f32) {
         body_h,
         |ui, state| {
             let mut inspector = InspectorInfo::default();
+            if super::camera_key_reserved() && ui.checkbox(&mut super::first_person(), "First-person camera (F2)").changed() {
+                super::toggle_camera();
+            }
             section_heading(ui, "UPSCALING & FRAME GENERATION");
             if let Some(e) = crate::live::entries().iter().find(|e| e.group == "Frame generation") {
                 entry_row(ui, state, e, &mut inspector);
