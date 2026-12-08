@@ -77,7 +77,8 @@ pub enum Route {
     /// the other points, places across the dense city, in order and around
     /// again, with traffic; a car that went under [`CREEP_M`] in
     /// [`STUCK_S`] is sent on to the next point (again every [`STUCK_S`]),
-    /// and only after [`BREADCRUMB_S`] put back on its own track
+    /// and only after [`BREADCRUMB_S`] (`VICTORY_BENCH_ROUTE_BREADCRUMB_S`)
+    /// put back on its own track
     /// ([`StuckWatch`]); one that stops near a point counts it reached; one
     /// in the water is put back ([`out_of_bounds`]), each counted.
     CityDrive,
@@ -204,6 +205,13 @@ pub fn parse_style(set: Option<&str>) -> Option<i32> {
 /// 600; anything else the default ([`STUCK_S`]).
 pub fn parse_stuck_s(set: Option<&str>) -> f64 {
     set.and_then(|v| v.trim().parse::<f64>().ok()).filter(|s| s.is_finite() && (5.0..=600.0).contains(s)).unwrap_or(STUCK_S)
+}
+
+/// `VICTORY_BENCH_ROUTE_BREADCRUMB_S`: seconds slow before the stuck answer
+/// is the breadcrumb, clamped to 12 to 600; anything that is not a number
+/// the default ([`BREADCRUMB_S`]).
+pub fn parse_breadcrumb_s(set: Option<&str>) -> f64 {
+    set.and_then(|v| v.trim().parse::<f64>().ok()).filter(|s| s.is_finite()).map_or(BREADCRUMB_S, |s| s.clamp(12.0, 600.0))
 }
 
 // ---------------------------------------------------------------------------
@@ -347,9 +355,13 @@ pub const STUCK_S: f64 = 12.0;
 /// in a queue is not driving).
 pub const CREEP_M: f32 = 20.0;
 /// Seconds slow before the stuck answer is the breadcrumb (the only answer
-/// that moves the car; every answer before it is the next point): a last
-/// resort no run that drives sees.
-pub const BREADCRUMB_S: f64 = 120.0;
+/// that moves the car; every answer before it is the next point), by default
+/// (`VICTORY_BENCH_ROUTE_BREADCRUMB_S`): with [`STUCK_S`] the answers at 12
+/// and 24 s are the next point, the third the breadcrumb. It was 120 s; in
+/// about half the city drives of 8 December the car stood wedged (0 km/h)
+/// up to 120 s, since the next point moves nothing then, and the breadcrumb
+/// freed it each time.
+pub const BREADCRUMB_S: f64 = 36.0;
 /// A breadcrumb is kept every [`CRUMB_EVERY`] seconds while the car is
 /// faster than this (m/s), the last [`CRUMBS`] of them; the one put back on
 /// is from about [`CRUMB_BACK_S`] before the car stopped.
@@ -371,7 +383,8 @@ pub enum Unstuck {
     /// Stuck: on to the next point (re-tasked, not moved; the wander given
     /// again), and again every `after` seconds while it stays stuck.
     Skip,
-    /// Stuck for [`BREADCRUMB_S`]: the car put on a breadcrumb (the only
+    /// Stuck for the breadcrumb time ([`BREADCRUMB_S`] by default): the car
+    /// put on a breadcrumb (the only
     /// answer that moves it).
     Breadcrumb,
 }
@@ -381,11 +394,14 @@ pub enum Unstuck {
 /// in the last `after` seconds ([`STUCK_S`] by default) is stuck, so a car
 /// creeping forward in a queue is too. Stuck, the answer is
 /// [`Unstuck::Skip`], again each `after` seconds while it stays stuck, and
-/// [`Unstuck::Breadcrumb`] once it has been slow [`BREADCRUMB_S`]; all
+/// [`Unstuck::Breadcrumb`] once it has been slow the breadcrumb time
+/// ([`BREADCRUMB_S`] by default); all
 /// forgotten when it goes [`CREEP_M`] in `after` seconds again.
 #[derive(Debug)]
 pub struct StuckWatch {
     after: f64,
+    /// Seconds slow before the answer is the breadcrumb.
+    crumb_after: f64,
     /// Where the car was (seconds, x, y), a sample each half second, back
     /// to `after` seconds ago.
     trail: std::collections::VecDeque<(f64, f32, f32)>,
@@ -399,15 +415,16 @@ pub struct StuckWatch {
 
 impl Default for StuckWatch {
     fn default() -> StuckWatch {
-        StuckWatch::new(STUCK_S)
+        StuckWatch::new(STUCK_S, BREADCRUMB_S)
     }
 }
 
 impl StuckWatch {
     /// A watch that counts less than [`CREEP_M`] in `after` seconds as
-    /// stuck.
-    pub fn new(after: f64) -> StuckWatch {
-        StuckWatch { after, trail: std::collections::VecDeque::new(), still: None, stopped: None, answered: None }
+    /// stuck, and answers with the breadcrumb once slow `crumb_after`
+    /// seconds.
+    pub fn new(after: f64, crumb_after: f64) -> StuckWatch {
+        StuckWatch { after, crumb_after, trail: std::collections::VecDeque::new(), still: None, stopped: None, answered: None }
     }
 
     /// The metres gone along the trail kept (the last `after` seconds).
@@ -443,7 +460,7 @@ impl StuckWatch {
             return Unstuck::Nothing;
         }
         self.answered = Some(now);
-        if now - since >= BREADCRUMB_S {
+        if now - since >= self.crumb_after {
             // (The car put elsewhere: the caller resets the watch.)
             Unstuck::Breadcrumb
         } else {
@@ -463,7 +480,7 @@ impl StuckWatch {
 
     /// All forgotten (the car drives, or was put elsewhere).
     pub fn reset(&mut self) {
-        *self = StuckWatch::new(self.after);
+        *self = StuckWatch::new(self.after, self.crumb_after);
     }
 }
 
@@ -1987,6 +2004,8 @@ struct Driver {
     style: Option<i32>,
     /// `VICTORY_BENCH_ROUTE_STUCK_S`: the city routes' stuck time.
     stuck_s: f64,
+    /// `VICTORY_BENCH_ROUTE_BREADCRUMB_S`: slow this long, the breadcrumb.
+    breadcrumb_s: f64,
 }
 
 impl Driver {
@@ -2164,7 +2183,7 @@ impl Driver {
                             );
                             let mut drive = self.start_drive(car, model, ground, points, true, AtEnd::Stay, CITY_CRUISE, CITY_REACH, true)?;
                             drive.city = Some(City {
-                                stuck: StuckWatch::new(self.stuck_s),
+                                stuck: StuckWatch::new(self.stuck_s, self.breadcrumb_s),
                                 near: StallWatch::default(),
                                 crumbs: Crumbs::default(),
                                 counts: Recoveries::default(),
@@ -2526,11 +2545,12 @@ impl Driver {
             );
         } else if self.route.city() {
             let s = self.stuck_s;
+            let crumb_s = self.breadcrumb_s;
             tracing::info!(
                 "bench route {name}: setting up: the player at ({:.1}, {:.1}, {:.1}) before; {hour:02}:00 (clock paused), weather {} (held), \
                  no wanted level; the player held over the road point ({x:.0}, {y:.0}) until the ground loads, then a car ({}) {} at up to \
                  {CITY_CRUISE:.0} m/s with traffic, driving style {} (VICTORY_BENCH_ROUTE_STYLE); under {CREEP_M:.0} m in {s:.0} s \
-                 (VICTORY_BENCH_ROUTE_STUCK_S): {}, again every {s:.0} s while so, after {BREADCRUMB_S:.0} s so put on its breadcrumb \
+                 (VICTORY_BENCH_ROUTE_STUCK_S): {}, again every {s:.0} s while so, after {crumb_s:.0} s so put on its breadcrumb \
                  from about {CRUMB_BACK_S:.0} s before it stopped; under {CITY_FLOOR_Z:.0} m: put on its last breadcrumb; over \
                  {CITY_BOUND_M:.0} m from ({:.0}, {:.0}) away from the points: driven back (each a counted recovery)",
                 at.0,
@@ -3463,6 +3483,7 @@ pub unsafe fn apply_asked(base: usize, size: usize, world_in: fn() -> bool) {
         cars: cars.clone(),
         style,
         stuck_s: parse_stuck_s(std::env::var("VICTORY_BENCH_ROUTE_STUCK_S").ok().as_deref()),
+        breadcrumb_s: parse_breadcrumb_s(std::env::var("VICTORY_BENCH_ROUTE_BREADCRUMB_S").ok().as_deref()),
     });
     let ours: extern "system" fn(usize, usize, usize, usize) -> usize = player_ped_id;
     // SAFETY: as the caller says; ours is a function of that signature that
@@ -3591,6 +3612,11 @@ mod tests {
         assert_eq!(parse_stuck_s(Some(" 40 ")), 40.0);
         assert_eq!(parse_stuck_s(Some("2")), STUCK_S);
         assert_eq!(parse_stuck_s(Some("long")), STUCK_S);
+        assert_eq!(parse_breadcrumb_s(None), BREADCRUMB_S);
+        assert_eq!(parse_breadcrumb_s(Some(" 120 ")), 120.0);
+        assert_eq!(parse_breadcrumb_s(Some("5")), 12.0, "clamped up");
+        assert_eq!(parse_breadcrumb_s(Some("9000")), 600.0, "clamped down");
+        assert_eq!(parse_breadcrumb_s(Some("soon")), BREADCRUMB_S);
     }
 
     #[test]
@@ -3784,7 +3810,8 @@ mod tests {
     #[test]
     fn a_stuck_car_is_sent_on_and_only_put_back_as_a_last_resort() {
         // By default stuck after 12 s with less than 20 m gone.
-        assert!(close(STUCK_S as f32, 12.0) && close(CREEP_M, 20.0) && BREADCRUMB_S >= 90.0);
+        // The third answer is the breadcrumb: 12 and 24 s the next point.
+        assert!(close(STUCK_S as f32, 12.0) && close(CREEP_M, 20.0) && close(BREADCRUMB_S as f32, 36.0));
         let mut d = StuckWatch::default();
         assert_eq!(d.step(0.0, 0.0, (0.0, 0.0)), Unstuck::Nothing);
         assert_eq!(d.step(11.9, 0.0, (0.0, 0.0)), Unstuck::Nothing);
@@ -3793,9 +3820,21 @@ mod tests {
         assert_eq!(d.stopped(), Some(0.0));
         assert_eq!(d.step(13.0, 12.0, (0.0, 12.0)), Unstuck::Nothing);
         assert_eq!(d.standing(13.0), 0.0);
+        // By default, standing: the next point at 12 and 24 s, the
+        // breadcrumb at 36 s.
+        let mut e = StuckWatch::default();
+        let mut said = Vec::new();
+        for i in 0..=100 {
+            let t = i as f64 * 0.5;
+            let a = e.step(t, 0.0, (5.0, 5.0));
+            if a != Unstuck::Nothing {
+                said.push((t, a));
+            }
+        }
+        assert_eq!(said, vec![(12.0, Unstuck::Skip), (24.0, Unstuck::Skip), (36.0, Unstuck::Breadcrumb), (48.0, Unstuck::Breadcrumb)]);
         // Standing from 0 s, a reading every 0.5 s: the next point each
         // 10 s, then (slow for 120 s) the breadcrumb.
-        let mut w = StuckWatch::new(10.0);
+        let mut w = StuckWatch::new(10.0, 120.0);
         let mut said = Vec::new();
         for i in 0..=260 {
             let t = i as f64 * 0.5;
@@ -3816,7 +3855,7 @@ mod tests {
         // Creeping forward in a queue (3 m/s for 2 s, standing 4 s, ...)
         // goes 6 m in 6 s, under 20 m in 10 s: stuck all the same, though
         // never standing 10 s at a time.
-        let mut q = StuckWatch::new(10.0);
+        let mut q = StuckWatch::new(10.0, BREADCRUMB_S);
         let (mut y, mut first) = (0.0f32, None);
         for i in 0..=60 {
             let t = i as f64 * 0.5;
@@ -3829,7 +3868,7 @@ mod tests {
         }
         assert_eq!(first, Some(10.0));
         // Driving (20 m or more in 10 s; 2.5 m/s is 25 m) forgets it all.
-        let mut v = StuckWatch::new(10.0);
+        let mut v = StuckWatch::new(10.0, BREADCRUMB_S);
         for i in 0..=100 {
             let t = i as f64 * 0.5;
             assert_eq!(v.step(t, 2.5, (0.0, 2.5 * t as f32)), Unstuck::Nothing);

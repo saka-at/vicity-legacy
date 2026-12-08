@@ -194,6 +194,44 @@ jobs.
   `SetProcessPriorityBoost(GetCurrentProcess(), TRUE)` (from +0x21b5cf7) is answered done instead
   of passed on, so Windows keeps boosting every thread of the process when it wakes. Without the
   switch it is passed on as before; the call is logged either way.
+- `VICTORY_JOB_TRACE=1` (or `n`: every n-th job timed; `crates/victory-loader/src/job_trace.rs`):
+  the worker's `call [rbx]` (+0x221c292, with the `movzx r13d, byte [rbx+0bh] ; mov rcx, rbx`
+  before it) runs each job through ours, counted per worker thread by the job's function and
+  timed. The worker index and pool getters (+0x502fd60, +0x51f71b0) note, inside a job, which
+  place asked. A `job trace (30 s)` line per pool lists every function that ran: jobs, ms and the
+  bits of the askers (0x3f: per-worker scope and mode, 0x7c0: the pool's index and context).
+  The 25 costliest per pool are logged at exit.
+- `VICTORY_JOIN_TIMELINE=<n>` (1-200; places the job trace, every 16th job timed, and the join
+  report): every job's start and end, and every push into a pool's queues (+0x4da41a0, with the
+  job the pushing thread ran then or had just finished), are kept in a ring per thread. The
+  first `n` world joins (return +0x67b779) over 12 ms are written, from 30 ms before their entry
+  to 2 ms after their end, to `join-timeline.txt` beside the log; then the recording stops.
+
+Job trace, measured (2026-12-08; club with every job timed, city drive with every 16th, 97 %
+moving):
+
+| | club | drive |
+|---|---|---|
+| pool 0: jobs / ms of jobs a frame / busy | 8,669 / 107.8 / 49 % | 8,638 / 129.8 / 46 % |
+| pool 1 | 1,617 / 33.6 / 25 % | 1,082 / 35.3 / 20 % |
+| pool 3 (1 worker) | 29 / 12.7 / 46 % | 37 / 21.1 / 60 % |
+
+Pool 0's time is mostly in four functions:
+- +0x2570310 (31-34 %): a generic node runner. It calls the owner's functor at +0x30 between
+  the owner's +0xa8 object's slots +0x20 and +0x28, sets TLS +0xfe8, and calls +0x78 when the
+  owner's count reaches 0. Many kinds of work run through it.
+- +0x256fa70 (16-19 %).
+- +0x4eaa040 (14-16 %): passes its own pool and level bytes on to +0x63cd0, presumably so its children
+  stay in the pool.
+- +0x48b4670 (7-9 %).
+
+Pool 1's workers run the same functions (+0x2570310, +0x256fa70, +0x4eaa040, +0x48b4670) plus
++0x23e00f0. There they ask whether the pool is 1 and only read the scope, where pool 0 also sets
+and clears it. The title runs these functions in both pools, along a pool 1 path of their own.
+Only 19 % (drive) to 25 % (club) of pool 0's job time is in functions that asked for no
+per-worker state, mostly small jobs of the +0x48b... family. Pool 0 is busy about half the time
+on average; its saturation is a burst at the world join. Pool 3's one worker spends 2.2 ms a job
+in +0x537f810 (14 ms a frame in the drive).
 
 Measured (2026-12-08, `VICTORY_TITLE_PRIORITIES=jobs`): the main thread makes 8 joins a frame that
 wait and is parked in them 16.1-16.4 ms a frame in the club (about 35 fps) and 20.5-21.7 ms in the
@@ -207,9 +245,17 @@ run-to-run spread (club +0.7 and +1.2 fps in two pairs, drive -0.8 and +0.5), so
 Keeping the priority boost was no better in the club (34.8 and 34.7 against 35.7 and 34.8 fps)
 nor in the drive (29.0 fps and 354 frames over 50 ms against 29.6 / 257 and 30.0 / 230, the two
 runs without it moving less than 90 % of the time), so it stays off.
-The long joins are pool 0 full while pool 1 idles; letting pool 1's idle workers take from pool 0
-(its +0x30) is the next experiment, after checking which per-worker arrays the worker index
-(TLS +0x530) indexes.
+The long joins are pool 0 full while pool 1 idles. The title has the means compiled in and off:
+the worker loop takes from `[pool+0x30]` when its own queue is empty, and the signal hands the
+weight its workers cannot take to `[pool+0x28]`, but pool init stores 0 into both and nothing writes
+them later. Switching them on (pool 1 helping pool 0) is not safe. Worker indices are per pool
+(record +0x20, from 0 in each pool, stored at TLS +0x530 with the pool's index at +0x534), so
+pool 1's 0-4 are pool 0's 0-4. The index selects an 8-entry per-worker mode array (+0x87668a0) and
+per-worker scope slots (`obj+0x188`), and a pool 0 job on pool 1's worker k would share both
+with pool 0's worker k. The pool index selects a per-pool context (+0x51f7160). The main thread
+cannot help while it waits either: the join only waits on its event, and only the worker loop
+pops a job. A job on the main thread would see index -1 and pool 4 (the TLS template), which no
+job sees today: other contexts, and a null from +0x51f7160 for callers that do not test it.
 
 ## Already done elsewhere (for reference)
 
