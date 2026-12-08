@@ -1852,6 +1852,34 @@ pub(crate) fn dropped(id: u64, window: bool) {
     }
 }
 
+/// Reads of owned memory on the CPU by code of ours that looks for them
+/// ([`read_noted`]): how many, and bytes.
+pub(crate) static OURS_SEEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Code of ours (`what`) reads title memory `[at, at + len)` on the CPU,
+/// not fetched for: where it meets owned memory it gets the older bytes.
+/// Counted, and noted for the report of a lost device (`VICTORY_DRED=1`).
+/// No lock of the state's.
+pub(crate) fn read_noted(at: u64, len: u64, what: &'static str) {
+    if !may_own(at as usize, len as usize) {
+        return;
+    }
+    let end = at.saturating_add(len);
+    let met: Vec<(u64, u64)> = {
+        let now = OWNED_NOW.read().unwrap_or_else(|e| e.into_inner());
+        now.iter().filter(|r| r.0 < end && at < r.1).map(|r| (r.0.max(at), r.1.min(end))).collect()
+    };
+    if met.is_empty() {
+        return;
+    }
+    OURS_SEEN[0].fetch_add(1, Relaxed);
+    OURS_SEEN[1].fetch_add(met.iter().map(|m| m.1 - m.0).sum(), Relaxed);
+    let frame = crate::frame::current();
+    for (a, b) in met {
+        happened(frame, a, b, what, 0);
+    }
+}
+
 /// What a give-back's count says of it.
 fn why_text(why: usize) -> &'static str {
     match why {
@@ -1879,7 +1907,11 @@ pub(crate) fn about((va, read, start, bytes): crate::host::indirects::At) -> Str
     if !on() {
         return text;
     }
-    let _ = write!(text, " (read out of copy {read} {start:#x}+{bytes:#x}");
+    if read != 0 {
+        let _ = write!(text, " (read out of copy {read} {start:#x}+{bytes:#x}");
+    } else {
+        text.push_str(" (");
+    }
     match crate::shadow::peek(va, 4) {
         Some(c) if c.id() == read => text.push_str(", the title buffer's copy there now"),
         Some(c) => {
@@ -1961,13 +1993,42 @@ pub(crate) fn loss_text() -> String {
                 }
                 let _ = write!(
                     text,
-                    "; copies that went while owning so far {} ({} bytes); owned with their copy gone {gone}; owned with another copy over them now {}",
+                    "; reads of owned memory by code of ours that looks so far {} ({} bytes); copies that went while owning so far {} ({} bytes); owned with their copy gone {gone}; owned with another copy over them now {}",
+                    OURS_SEEN[0].load(Relaxed),
+                    OURS_SEEN[1].load(Relaxed),
                     LOST[0].load(Relaxed),
                     LOST[1].load(Relaxed),
                     over.len()
                 );
                 if !over.is_empty() {
                     let _ = write!(text, " ({})", over[..over.len().min(8)].join(", "));
+                }
+                // Since the last line (of the frames told so far): who
+                // touched owned memory without its fetch.
+                let _ = write!(
+                    text,
+                    "; since the last line: reads of owned memory by code of ours {} (they got the older bytes), title writes {}, faults of refreshes and landings {}, units given back for steps {} (read) {} (written)",
+                    COUNTS[OURS_READS].load(Relaxed),
+                    COUNTS[WRITES].load(Relaxed),
+                    COUNTS[MARKED].load(Relaxed),
+                    COUNTS[GIVEN_STEP].load(Relaxed),
+                    COUNTS[GIVEN_STEP_WRITE].load(Relaxed),
+                );
+                let sites: Vec<String> = st
+                    .sites
+                    .iter()
+                    .take(8)
+                    .map(|&(page, tid, site, who)| {
+                        format!(
+                            "{page:#x} by {} at {} on thread {tid} ({})",
+                            Who::from_u8(who).map_or("?", Who::name),
+                            crate::landreads::place(site),
+                            crate::landreads::thread_name(tid)
+                        )
+                    })
+                    .collect();
+                if !sites.is_empty() {
+                    let _ = write!(text, " (the first: {})", sites.join(", "));
                 }
             }
         }

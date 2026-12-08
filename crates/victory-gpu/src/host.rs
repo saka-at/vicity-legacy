@@ -15608,12 +15608,18 @@ fn indirects_around(history: &[D3D12_AUTO_BREADCRUMB_OP], done: usize, all: &ind
                 }
             }
         }
+        // Words of its user data that pair into a title address (low, high):
+        // what card-owns-all made of the memory there.
+        for (i, pair) in words.chunks_exact(2).enumerate() {
+            let va = u64::from(pair[0]) | u64::from(pair[1]) << 32;
+            if (1..0x100).contains(&pair[1]) && crate::shadow::peek(va, 4).is_some() {
+                text.push_str(&format!(", user data {} at {va:#x}{}", 2 * i, crate::cardall::about((va, 0, 0, 0))));
+            }
+        }
         #[cfg(feature = "diagnostics")]
         for (word, slot, what) in crate::descriptor::host::describe_slots(words) {
             text.push_str(&format!(", word {word} slot {slot}: {what}"));
         }
-        #[cfg(not(feature = "diagnostics"))]
-        let _ = words;
     }
     text
 }

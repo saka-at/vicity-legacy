@@ -669,6 +669,8 @@ fn read_live(addr: u64, len: u64) -> Option<Vec<u8>> {
     if addr == 0 || len == 0 || len > MOST_TITLE_READ {
         return None;
     }
+    // (`crate::cardall`: owned memory read here gets the older bytes.)
+    crate::cardall::read_noted(addr, len, "read on the CPU by hardware ray tracing (older bytes)");
     let mut pass = PASS.get();
     pass.reads += 1;
     let mut buf = vec![0u8; len as usize];
