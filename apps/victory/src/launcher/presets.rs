@@ -39,6 +39,21 @@ pub(super) fn parse(text: &str, path: &Path) -> Preset {
     Preset { name, note: all.get("note").cloned().unwrap_or_default(), path: path.to_owned(), choices, unknown }
 }
 
+pub(super) const BUILTINS: &[(&str, &str)] = &[
+    ("quality", include_str!("profiles/quality.txt")),
+    ("balanced", include_str!("profiles/balanced.txt")),
+    ("smooth-30", include_str!("profiles/smooth-30.txt")),
+    ("smooth-30-native", include_str!("profiles/smooth-30-native.txt")),
+    ("frame-generation", include_str!("profiles/frame-generation.txt")),
+    ("series-s", include_str!("profiles/series-s.txt")),
+    ("no-ray-tracing", include_str!("profiles/no-ray-tracing.txt")),
+];
+
+pub(super) fn builtin(index: usize) -> Preset {
+    let (id, text) = BUILTINS[index];
+    parse(text, Path::new(id))
+}
+
 /// The folder presets are kept in.
 pub(super) fn folder(home: &Path) -> PathBuf {
     home.join("presets")
@@ -114,6 +129,7 @@ pub(super) fn items(c: &Choices) -> Vec<(&'static str, String)> {
         ("recordings folder", or_default(&c.rec_dir, "the default")),
         ("coordination folder", or_default(&c.coordination_dir, "none")),
         ("display check", on(c.display_check)),
+        ("graphics details", c.details.iter().map(|(k,v)| format!("{k}={v}")).collect::<Vec<_>>().join(", ")),
         (
             "extra settings",
             if extras.is_empty() {
@@ -165,6 +181,37 @@ pub(super) fn file_name(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn builtins_have_the_measured_environment() {
+        let expected = [
+            ("balanced", include_str!("profiles/expected/balanced.txt")),
+            ("frame-generation", include_str!("profiles/expected/frame-generation.txt")),
+            ("no-ray-tracing", include_str!("profiles/expected/no-ray-tracing.txt")),
+            ("quality", include_str!("profiles/expected/quality.txt")),
+            ("series-s", include_str!("profiles/expected/series-s.txt")),
+            ("smooth-30-native", include_str!("profiles/expected/smooth-30-native.txt")),
+            ("smooth-30", include_str!("profiles/expected/smooth-30.txt")),
+        ];
+        assert_eq!(expected.len(), BUILTINS.len());
+        for (id, golden) in expected {
+            let at = BUILTINS.iter().position(|(key, _)| *key == id).unwrap();
+            let preset = builtin(at);
+            assert!(preset.unknown.is_empty());
+            assert!(!preset.choices.record && !preset.choices.log);
+            let mut choices = preset.choices;
+            // Keep the release environment even when the test binary has diagnostics.
+            choices.victory = "release-runtime.exe".into();
+            let printed = super::super::describe_run(&choices, None).unwrap();
+            let actual: Vec<_> = printed.lines().filter(|line| {
+                let Some((key, _)) = line.split_once('=') else { return false };
+                key.starts_with("VICTORY_") && !matches!(key, "VICTORY_HOME" | "VICTORY_CONFIG" |
+                    "VICTORY_GAME_DIR" | "VICTORY_CACHE_DIR" | "VICTORY_DATA_DIR" | "VICTORY_FIDELITYFX_DIR")
+            }).collect();
+            assert_eq!(actual, golden.lines().collect::<Vec<_>>(), "{id}");
+        }
+    }
+
 
     #[test]
     fn a_preset_is_its_keys_over_the_defaults() {

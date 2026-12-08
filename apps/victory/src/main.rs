@@ -293,6 +293,9 @@ enum Command {
         /// path.
         #[arg(long)]
         preset: Option<String>,
+        /// A built-in graphics profile, for example quality or smooth-30.
+        #[arg(long, conflicts_with = "preset")]
+        profile: Option<String>,
         /// Start it at once, as the Start button does (the window shows the
         /// progress and the checks as usual).
         #[arg(long)]
@@ -439,7 +442,7 @@ fn main() -> Result<()> {
         #[cfg(windows)]
         Command::Adapters { json } => adapters::run(json),
         #[cfg(windows)]
-        Command::Launcher { preset, start, print } => launcher::command(preset, start, print),
+        Command::Launcher { preset, profile, start, print } => launcher::command(preset, profile, start, print),
     }
 }
 

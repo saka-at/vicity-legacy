@@ -1250,6 +1250,14 @@ pub(crate) fn detail(ctx: &egui::Context, stats: &Stats) {
 /// The overlay's keys, as the detailed stats name them.
 pub(crate) const KEYS_LINE: &str = "F1 menu · F2 mouse · F3 stats";
 
+pub(crate) fn shader_progress(ctx: &egui::Context, done: u64, total: u64) {
+    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("shader progress")));
+    let line = painter.layout_no_wrap(format!("Preparing shaders {done} / {total}"), egui::FontId::proportional(14.0), Color32::WHITE);
+    let at = Align2::CENTER_TOP.anchor_size(ctx.content_rect().center_top() + vec2(0.0, 8.0), line.size());
+    painter.rect_filled(at.expand2(vec2(6.0, 2.0)), 4.0, HUD_BG);
+    painter.galley(at.min, line, Color32::WHITE);
+}
+
 /// The frame recording's mark in the upper right corner (diagnostics builds).
 pub(crate) fn rec_mark(ctx: &egui::Context, text: &str) {
     egui::Area::new(egui::Id::new("victory recording"))
@@ -2937,6 +2945,20 @@ pub(crate) mod tests {
         assert_eq!(knob_choices(&k), 0..=5);
         let k = TitleKnob { name: "treeQuality", value: 0, start: 1, max: 7 };
         assert_eq!(knob_choices(&k), 0..=3);
+    }
+
+    #[test]
+    fn shader_line_draws_the_reported_counts() {
+        let ctx = egui::Context::default();
+        for size in [vec2(1280.0, 720.0), vec2(960.0, 540.0)] {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                ..Default::default()
+            };
+            let output = ctx.run(input, |ctx| shader_progress(ctx, 123, 456));
+            assert!(output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+                if t.galley.text() == "Preparing shaders 123 / 456" && t.pos.y < 20.0)));
+        }
     }
 
     /// The HUD and every tab of the menu are built without a panic.

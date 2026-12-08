@@ -1,0 +1,76 @@
+name: Draft Windows release
+
+on:
+  push:
+    tags: ['vicity-*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  package:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - name: Require an existing release tag
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF_TYPE -ne 'tag' -or $env:GITHUB_REF_NAME -notmatch '^vicity-[A-Za-z0-9._-]+$') {
+            throw 'Select an existing vicity-* tag in Run workflow.'
+          }
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install
+      - name: Build and package
+        shell: pwsh
+        run: |
+          $prefixes = @{
+            $env:GITHUB_WORKSPACE = 'vicity'
+            "$env:USERPROFILE\.cargo" = 'cargo'
+            "$env:USERPROFILE\.rustup" = 'rustup'
+          }
+          $flags = foreach ($path in $prefixes.Keys) {
+            "--remap-path-prefix=$path=$($prefixes[$path])"
+            "--remap-path-prefix=$($path.Replace('\','/'))=$($prefixes[$path])"
+          }
+          $env:CARGO_ENCODED_RUSTFLAGS = $flags -join [char]31
+          cargo build --release --package victory --locked
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory dist | Out-Null
+          Copy-Item target/release/victory.exe, LICENSE, docs/release/README.txt dist/
+          $zip = "vicity-windows-x64-$env:GITHUB_REF_NAME.zip"
+          Compress-Archive dist/* $zip
+          "$((Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant())  $zip" | Set-Content "$zip.sha256" -Encoding ascii
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-files
+          path: vicity-windows-x64-*.zip*
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: symbols-${{ github.ref_name }}
+          path: target/release/victory.pdb
+          if-no-files-found: error
+
+  draft:
+    needs: package
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-files
+      - name: Create draft with archive and checksum
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $zip = "vicity-windows-x64-$env:GITHUB_REF_NAME.zip"
+          $tags = gh api --paginate "repos/$env:GITHUB_REPOSITORY/releases" --jq '.[].tag_name'
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if ($tags -ccontains $env:GITHUB_REF_NAME) { throw 'A release already exists for this tag.' }
+          gh release create $env:GITHUB_REF_NAME $zip "$zip.sha256" --repo $env:GITHUB_REPOSITORY --verify-tag --draft --generate-notes

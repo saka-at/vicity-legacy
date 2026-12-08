@@ -8,6 +8,8 @@
 
 mod checks;
 mod choices;
+mod graphics;
+mod support;
 mod presets;
 mod window;
 
@@ -871,6 +873,9 @@ fn work(window: HWND, jobs: &[Job], c: &Choices, anyway: bool) -> (u32, Job) {
             let log = home().ok().filter(|_| c.log).map(|h| log_path(&h, c, stamp));
             let median_fps = log.as_deref().and_then(|l| std::fs::read_to_string(l).ok()).and_then(|t| median_fps(&t));
             let code = *result.as_ref().unwrap_or(&u32::MAX);
+            if let (Ok(exit), Ok(dir)) = (&result, home()) {
+                support::game_exit(&dir, *exit);
+            }
             window::last_run(window, LastRun { secs: began.elapsed().as_secs(), code, log, median_fps });
         }
         match result {
@@ -999,7 +1004,13 @@ fn keep_controls(c: &Controls) -> Result<()> {
 
 /// What was kept; the game next to us where none was chosen or it is gone.
 fn kept() -> Choices {
-    let mut c = Choices::read(&read("launcher.txt"), &read("overlay.txt"));
+    let launcher = read("launcher.txt");
+    let overlay = read("overlay.txt");
+    let mut c = if launcher.is_empty() && overlay.is_empty() {
+        presets::builtin(0).choices
+    } else {
+        Choices::read(&launcher, &overlay)
+    };
     resolve_game(&mut c, &here());
     c
 }
@@ -1032,8 +1043,10 @@ pub(crate) fn run() -> Result<()> {
 
 /// `victory launcher`: the window with a preset chosen, started at once
 /// with `start`; with `print`, what it would run, and nothing else.
-pub(crate) fn command(preset: Option<String>, start: bool, print: bool) -> Result<()> {
+pub(crate) fn command(preset: Option<String>, profile: Option<String>, start: bool, print: bool) -> Result<()> {
     let preset = preset.map(|p| presets::find(&preset_folder()?, &p)).transpose()?;
+    let profile = profile.map(|id| presets::BUILTINS.iter().position(|(key, _)| *key == id)
+        .with_context(|| format!("unknown built-in profile {id}"))).transpose()?;
     if let Some(p) = &preset {
         for key in &p.unknown {
             eprintln!("note: {} names \"{key}\", which the launcher does not know; it is left out", p.path.display());
@@ -1042,10 +1055,11 @@ pub(crate) fn command(preset: Option<String>, start: bool, print: bool) -> Resul
     if print {
         let own = kept();
         let c = preset.as_ref().map_or_else(|| own.clone(), |p| with_game(p, &own));
+        let c = profile.map_or(c, |i| with_game(&presets::builtin(i), &own));
         print!("{}", describe_run(&c, preset.as_ref())?);
         return Ok(());
     }
-    window::run(window::Open { preset, start })
+    window::run(window::Open { preset, profile, start })
 }
 
 #[cfg(test)]

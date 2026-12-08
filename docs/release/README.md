@@ -1,0 +1,7 @@
+# Building and publishing a Windows release
+
+On 8 December 2026 the repository API reported Actions enabled, all actions allowed, the CI workflow active and zero workflow runs. The repository is public, uses main as its default branch, and is neither archived nor a fork. The main merge has no skip-CI instruction and its commit has zero check runs. The API did not identify why GitHub skipped the pushes. Default token access is read-only, sufficient for CI. Only the draft-release job requests write access.
+
+After the workflow changes reach main, open **Actions / CI / Run workflow**, select **main**, then click **Run workflow**. Open the resulting run to see any account, billing, runner or permission message. If the run never appears, contact GitHub Support with the repository, commit SHA, push time and Actions API results. There is no evidence that changing repository permissions will resolve it.
+
+For a validated commit, the coordinator pushes a new `vicity-*` tag. The release workflow checks out the tag, builds on Windows, and attaches the zip and SHA-256 file to a draft. The PDB is available from the workflow run under **Artifacts**. For a manual build, open **Actions / Draft Windows release / Run workflow**, choose an existing release tag under **Tags**, and click **Run workflow**. If a release already exists for that tag, creation fails and the existing release is preserved. The coordinator reviews and publishes the draft.

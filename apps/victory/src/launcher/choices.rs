@@ -170,8 +170,10 @@ pub(super) struct Choices {
     /// Refuse to start where the rendering adapter does not own the
     /// desktop's primary output.
     pub display_check: bool,
-    /// `NAME=value` settings with `;` between them, over all others.
+    /// `NAME=value` settings with `;` between them, including the inherited profile values.
     pub extra: String,
+    /// Explicit Graphics details edits, kept apart from the inherited profile settings.
+    pub details: BTreeMap<String, String>,
 }
 
 pub(super) const PROFILES: [(&str, &str); 5] = [
@@ -218,10 +220,10 @@ pub(super) const SCRIPT_THREADS: usize = 5;
 /// The keys of the launcher's own file and of the menu's it shares, which
 /// a preset may name too (with `name`, `note` and the short forms `cap` and
 /// `ray_tracing`).
-pub(super) const KEYS: [&str; 33] = [
+pub(super) const KEYS: [&str; 34] = [
     "exe", "victory", "framegen_3", "series_s", "borderless", "rt", "hw_rt_blas_mb", "adapter", "fast", "stream",
     "soft", "gpu_opt", "inplace", "threads", "log", "skip_intro", "pad", "stats", "prepare", "record", "rec_dir",
-    "coordination_dir", "display_check", "output", "extra", "fsr_profile", "fsr_version", "fsr_framegen",
+    "coordination_dir", "display_check", "output", "details", "extra", "fsr_profile", "fsr_version", "fsr_framegen",
     "frame_interval_ms", "name", "note", "cap", "ray_tracing",
 ];
 
@@ -278,6 +280,7 @@ impl Default for Choices {
             rec_dir: String::new(),
             coordination_dir: String::new(),
             display_check: true,
+            details: BTreeMap::new(),
             extra: String::new(),
         }
     }
@@ -328,6 +331,7 @@ impl Choices {
         c.exe = text("exe");
         c.victory = text("victory");
         c.extra = text("extra");
+        c.details = super::graphics::parse_details(&text("details"));
         c.blas_mb = text("hw_rt_blas_mb");
         c.adapter = text("adapter");
         c.rec_dir = text("rec_dir");
@@ -419,6 +423,7 @@ impl Choices {
             ("display_check", bit(self.display_check)),
             ("output", OUTPUTS.get(self.output).map_or(OUTPUTS[0].0, |(k, _)| *k)),
             ("extra", &one_line(&self.extra)),
+            ("details", &self.details.iter().map(|(k,v)| format!("{k}={v}")).collect::<Vec<_>>().join(",")),
         ];
         all.iter().map(|(k, v)| format!("{k}={}\n", v.replace(['\r', '\n'], " "))).collect()
     }
@@ -517,6 +522,7 @@ impl Choices {
         }
         set("VICTORY_FRAME_INTERVAL_MS", &self.cap);
         out.extend(extra(&self.extra));
+        super::graphics::apply_details(&self.details, &mut out);
         out
     }
 
@@ -621,6 +627,7 @@ mod tests {
             rec_dir: r"D:\victory-runs\rec".into(),
             coordination_dir: r"D:\victory-runs".into(),
             display_check: false,
+            details: BTreeMap::new(),
             extra: "VICTORY_A=1; VICTORY_B=2=3".into(),
         };
         let menu = c.menu("cheats=1\nfsr_profile=quality\n");

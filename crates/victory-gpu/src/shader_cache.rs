@@ -40,6 +40,22 @@ use victory_shader::resource::RootIndexedView;
 use victory_shader::{HwStage, RootType};
 
 static CACHE: OnceLock<Cache> = OnceLock::new();
+static TRANSLATIONS_STARTED: AtomicU64 = AtomicU64::new(0);
+static TRANSLATIONS_DONE: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(windows)]
+pub(crate) fn translation_progress() -> (u64, u64) {
+    let done = TRANSLATIONS_DONE.load(Ordering::Acquire);
+    (done, TRANSLATIONS_STARTED.load(Ordering::Acquire))
+}
+
+fn translate(c: &[u8]) -> Result<HostShader, String> {
+    TRANSLATIONS_STARTED.fetch_add(1, Ordering::Release);
+    let result = victory_shader::emit::translate(c).map_err(|e| e.to_string());
+    TRANSLATIONS_DONE.fetch_add(1, Ordering::Release);
+    result
+}
+
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
 /// Hits on entries an earlier build of the translator made (served as they
@@ -294,7 +310,6 @@ pub fn translation_hex() -> String {
 pub fn precompile(container: &[u8]) -> Result<bool, String> {
     let _ = crate::host::host();
     let misses = MISSES.load(Ordering::Relaxed);
-    let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
     match CACHE.get() {
         Some(cache) => cached(cache, &build(), container, translate, true)?,
         None => translate(container)?,
@@ -366,7 +381,6 @@ fn cull_floor() -> Option<u32> {
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
     // The title's batch culling programs with a floor under their stores
     // through the whole-heap view (`VICTORY_CULL_STORE_FLOOR=1`,
     // [`cull_floor`]). Translated anew each run and not cached, as the
