@@ -206,3 +206,190 @@ for the RX 9070 XT, and the release's quality/default reversals were not applied
 **No builds, tests, Windows/game/GPU runs or benchmarks were executed, and no
 candidate was merged.** Defaults and shader-cache identity remain unchanged by
 these two candidates. Integration and runtime verification remain Windows work.
+
+
+## Windows validation, 8 December 2026
+
+The candidates below were built, tested and run on Windows on 8 December 2026
+on the RX 9070 XT rig (FSR 4 Quality output at 2560x1440, hardware ray tracing,
+the 60 fps frame cap, the gate's replayed input). Everything else in this
+document before this section is the macOS state of 7 December and still says
+what was not done there.
+
+### What was tested
+
+- `int1`: `b518628`, the integration base of 7 December (the performance work
+  of 5-7 December, the Vicity rename, the CI fixes and the launcher backdrop on
+  top of `18a13b1`).
+- `int2a`: `18cb948`, which is `int1` with #13, #14, #16, #17, #18, #23 and #26
+  (translator epoch 17 for #13 and #14 together), #5 and #25, one fix for #23
+  and `VICTORY_CARD_OWNS_ALL=1` in the launcher, `play.ps1` and the portable
+  settings.
+- `int2b`: `75ac785`, which is `int2a` with the performance drafts #3, #15, #19
+  and #20.
+- The branch kept `int2a`, #3 and #19 and reverted #15 and #20 (see below).
+
+### Baseline CI on 18a13b1 and how it was fixed
+
+On `18a13b1` the CI commands did not pass with toolchain 1.98.1. Clippy with
+`-D warnings` refused new and older code in the default and diagnostics builds,
+xtask's documented-switch check took three placeholder names in the README and
+the gate document for switches that nothing reads,
+the diagnostics build's debug executable overflowed the 1 MB main-thread stack
+in a test, and xtask's asset policy refused the launcher's background picture,
+a binary of unknown origin. `e6eface` fixed the clippy findings without a change
+of behaviour, wrote the placeholders as `VICTORY_<NAME>` and linked debug builds
+with an 8 MB main-thread stack; `b518628` removed the picture from the tree (the
+launcher reads one from the data folder when there is one).
+
+### Merges and fixes
+
+#5, #13, #14, #16, #17, #18, #23, #25 and #26 merged as reviewed. Two conflicts
+were resolved keeping both sides: #18 and the base both changed the README's
+settings table (both rows kept), and #26 and the base both changed the
+dynamic-slot lease code in the draw path (the base's fresh-table record and
+#26's heap-identity lease both kept). #25's change to the program's start
+(arguments parsed before logging) was combined with the base's no-argument
+start, which opens the launcher and also starts the audio recorder's child
+process. `fix(#23)` adds one rate-limited warning for a refused pipeline
+stream with the reason and the sizes (at most eight, then at powers of two);
+no run printed it.
+
+Translator epoch 17 is above every epoch in the tree and in the drafts (#13
+alone was 14, #14 alone 16).
+
+`VICTORY_CARD_OWNS_ALL=1` is now set by the launcher, `play.ps1` and the
+portable settings, not by the program's own default. Every figure of 7 December
+was measured with it; without it the club ran at 28.9 instead of 33.4 fps, and
+with it 19 or more Chapter 3 loads and more than 100 runs had no device loss.
+The launcher's two pinned preset fingerprints changed with it.
+
+### CI
+
+After the merges, the fix and the default (`18cb948`): clippy with
+`-D warnings` passed for the default and the all-features build; `cargo test
+--workspace --locked` passed 2,166 tests (69 ignored); the all-features run
+with one test thread passed 2,271 and failed 1 (71 ignored); the release build
+passed. The failure is `host::stamps::tests::a_submissions_times_are_the_pcs`,
+whose GPU timestamps ran about 38 ms ahead of the processor clock on this PC;
+it failed the same way on `int1` before these merges and is neither hidden nor
+ignored.
+
+After the performance drafts and the decisions below (`1353e5e`, with the
+documentation merges): clippy passed for both builds; `cargo test --workspace
+--locked` passed 2,169 tests (69 ignored); the all-features run with one test
+thread passed 2,274 and failed the same stamps test (71 ignored); the release
+build passed.
+
+### Shader cache and epoch 17
+
+The cache is content-addressed, and the translator epoch is part of every key,
+so entries of epoch 13 and 17 live side by side and nothing removes the other
+epoch's entries. The folder's shared files (the last build's list, the pipeline
+library, the early and slow pipeline lists, the known-shader lists and the
+warm-done mark) are rewritten by whichever build runs, so all epoch-17 runs used
+their own cache folder (`VICTORY_CACHE_DIR`), seeded with copies; the
+established cache was not changed. Warming it took about 3 minutes: the
+translation of the title's shaders 172 s (25,985 shaders in the cache; 18,120
+containers without a program do not translate, as before) and `warm --used`
+8 s (88,960 known pipelines, 5,306 made, 5,264 of them from the driver's cache,
+42 compiled; median 1.3 ms, longest 1.48 s). No run translated a shader during
+play; one `int2a` drive reported 22 pipelines being made while driving.
+
+#5's `translate-ab` ran on the card's profile (wave64) over the title's shader
+archive with the Windows Kits validator (10.0.26100.0) on both sides. A/A
+`int2a` against itself: 26,698 programs, 26,503 emitted, 0 rejected by the
+validator, 0 differences. A/B `int1` (with #5's tooling) against `int2a`: the
+same counts and 0 differences, so #13 and #14 change no DXIL on this title and
+epoch 17 changes only the cache's identity. One pass takes 7.5-8.5 minutes on
+one thread, a comparison 15-17 minutes; the passes are processes named
+`victory.exe`, so the run helpers wait for them like for a game.
+
+### Frame rate and processor time, int2a against int1
+
+Runs of 100 s (club), Chapter 3, 110 s (opening) and 300 s (city drive),
+interleaved; fps is the median of the gate's samples, p5 its fifth percentile.
+
+| Run | int1 fps / p5 / frames over 50 ms | int2a fps / p5 / frames over 50 ms |
+|---|---|---|
+| Club | 33.0 / 29.3 / 5 of 2,122; 33.3 / 30.8 / 5 | 33.6 / 26.9 / 6 of 2,136; 33.0 / 27.6 / 4 |
+| Chapter 3 | 38.1 / 37.5 / 8 of 2,129 | 38.0 / 32.9 / 9 of 2,290 |
+| Opening | 42.2 / 40.6 / 6 of 2,926; 41.0 / 36.5 / 4; 41.0 / 39.7 / 7 | 40.3 / 39.4 / 7 of 2,839; 39.8 / 29.6 / 8; 42.0 / 37.2 / 10 |
+| City drive (all) | 29.4 / 24.6 / 197 of 7,415; 28.8 / 24.7 / 290 of 7,320 | 27.9 / 23.5 / 379 of 7,189; 28.8 / 24.8 / 266 of 7,619 |
+| City drive, fps while moving | 29.4, 28.1 | 27.9, 28.1 |
+
+No run had an error line, a refused stream, a device loss, a panic or a crash.
+Warnings stayed at the base's level (about 250 in the club and the drive); the
+opening's count varies between 113 and 254 across both builds with one
+timing-bound texture warning. Screenshots showed the same scenes without
+missing geometry.
+
+The first opening and drive pair read lower for `int2a`, so both were repeated
+and profiled. The repeats were equal within the spread of single runs, and
+processor time did not show a cost: in the profiled opening (45-105 s) all
+sampled threads used 337.9 ms a frame for `int2a` against 339.5 for `int1`. In
+the profiled drive (80-290 s) the total processor time over the window was the
+same (2,744 s against 2,742 s); per frame it read 516.6 against 493.8 ms because
+`int2a` made 4.3 % fewer frames, and the difference sits in the title's own code
+(+4.5 ms a frame) and in streaming decompression (+3.9 ms), not in code the
+merges touch: `int2a` drove 4,280 m against 3,468 m in that pair and streamed
+more. #26's cleanup batches took 0.4 ms a frame on their helper thread against 0.2 ms in `int1`; #23's
+stream checks run only when pipelines are made and did not show. Distances on
+the same route vary between 3,246 and 4,280 m; `int2a` drove further in all
+three drive pairs, which is worth watching.
+
+### Performance drafts #3, #15, #19 and #20
+
+`int2b` against `int2a`, interleaved: club 35.0 and 35.2 against 36.0 and
+35.5 fps, opening 39.8 against 41.0 fps (frames over 50 ms 16 against 7). No
+gain in frame rate; the differences are within single-run spread but all three
+pairs went the same way. Each draft was therefore judged on its own routine,
+with a temporary probe build (not committed) that ran the old and the new
+routine on the same inputs inside one 100 s club run, alternating which went
+first, and with `translate-ab --time` for #15:
+
+- #3 kept. Command-list interface queries at submission: 531,155 calls, 131.8 ms
+  old against 113.0 ms new (14 % less); at the card budget 1,643 calls, 0.91
+  against 0.48 ms. Small in absolute terms (about 0.007 ms a frame).
+- #19 kept. Range compaction: 81,060 calls, 49.5 ms old against 20.6 ms new;
+  range joins: 699,871 calls, 295.0 against 179.4 ms; 0 mismatches. About
+  0.05 ms a frame on the submitting side.
+- #15 reverted (left unmerged: inconclusive). Translation of the whole archive
+  took 432.7 against 445.7 s (+3.0 %) with `int2a` first and 431.7 against
+  442.4 s (+2.5 %) with `int2b` first; programs under 10 ms were 0.1-0.9 %
+  faster, programs over 100 ms (two thirds of the time) 3.3-4.0 % slower. The
+  output was identical.
+- #20 reverted (left unmerged: inconclusive). Run discovery: 249,754 walks, 52.8 ms
+  old against 53.4 ms new, 0 mismatches; discovery is 6.5 % of the walk and did
+  not get faster. Its random oracle test stays and passes on the old code.
+
+### Launcher and tools
+
+- `victory launcher --preset r32i-best --print` shows `VICTORY_CARD_OWNS_ALL=1`
+  and `VICTORY_TITLE_PRIORITIES=jobs`; a preset without them shows the card
+  rule on in `int2a` and off in `int1`.
+- #18: with a saved relative game path and a working folder elsewhere, `int1`
+  printed the relative path (a start that fails), `int2a` the absolute one.
+- #25 on a copy of a real club log: no floor passes; floor 30 passes and prints
+  the target; floor 33.5 fails with exit 2 against a p5 of 32.8; 0, NaN,
+  infinity and -1 are refused with exit 1. With `VICTORY_LOG_FILE` set to the
+  input, `int2a` left the input unchanged, while `int1` cut it to 0 bytes.
+- #16 and #17 passed their focused tests on Windows (a controls file with a
+  UTF-8 signature edited through the launcher's read and write keeps one
+  signature and one line; a file another program holds without read sharing
+  is refused and left as it was) and the hle controls tests. They were not
+  tried by hand in the launcher window.
+
+### Not done, and what still needs checking
+
+- The D3D12 debug layer is not installed on this PC (no
+  `D3D12SDKLayers.dll`; it comes with the Graphics Tools optional feature, a
+  Windows change left to the owner), so #26's deferred cleanup and #3 were not run
+  under it. `VICTORY_D3D12_DEBUG=1` in a diagnostics build is ready for when
+  the owner installs it.
+- The final branch (`int2a` with #3 and #19) has not been run on the card as one
+  build; `int2b` contained both plus #15 and #20.
+- #26's forced bulk null-block failure and its device/twin assertions were not
+  exercised on the card; the merged unit tests pass.
+- #2, #4, #6, #7, #8, #9, #10 and #11 were not evaluated in this round. Fork
+  PR #1 (FOV) stays withdrawn and was not merged.
