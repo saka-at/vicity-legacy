@@ -499,6 +499,12 @@ pub fn run(
         if mode != victory_loader::join_report::Mode::Off {
             println!("join report: placed ({mode:?}; VICTORY_JOIN_REPORT, VICTORY_JOIN_WAKE)");
         }
+        // The title's jobs by pool and function (VICTORY_JOB_TRACE=1; off and
+        // nothing hooked without it).
+        // SAFETY: as above.
+        if unsafe { victory_loader::job_trace::apply_asked(image.base(), size, victory_hle::frames_begun) } {
+            println!("job trace: placed (VICTORY_JOB_TRACE)");
+        }
     }
     // The Cheats tab needs a call-in on the threads with the game's task
     // queues (VICTORY_TITLE_QUEUE_HOOK, on unless 0): its task-queue
@@ -626,6 +632,7 @@ pub fn run(
 fn at_exit() {
     victory_hle::pipelines_at_exit();
     victory_loader::join_report::at_exit();
+    victory_loader::job_trace::at_exit();
 }
 
 /// The debugging aids (README): scheduled stack dumps, watched values and

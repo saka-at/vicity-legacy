@@ -68,6 +68,9 @@ pub mod tick_hook;
 /// read at their entry (`VICTORY_JOIN_REPORT=1`), and parked workers woken
 /// there (`VICTORY_JOIN_WAKE=1`); nothing hooked without them.
 pub mod join_report;
+/// The title's jobs counted by pool and function, and which ask for the
+/// worker's index or pool (`VICTORY_JOB_TRACE=1`); nothing hooked without it.
+pub mod job_trace;
 /// The title's buffer calls and table fills detoured to ours
 /// (`VICTORY_CARD_CLASS`; off by default).
 pub mod title_buffers;

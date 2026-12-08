@@ -286,7 +286,7 @@ fn pool_at(i: usize) -> usize {
 }
 
 #[cfg(windows)]
-fn ticks() -> u64 {
+pub(crate) fn ticks() -> u64 {
     let mut t = 0i64;
     // SAFETY: a plain query.
     unsafe { windows_sys::Win32::System::Performance::QueryPerformanceCounter(&mut t) };
@@ -294,7 +294,7 @@ fn ticks() -> u64 {
 }
 
 #[cfg(not(windows))]
-fn ticks() -> u64 {
+pub(crate) fn ticks() -> u64 {
     0
 }
 
@@ -719,7 +719,7 @@ pub fn at_exit() {
 }
 
 /// `rel32` from the end of an instruction at `end` to `to`.
-fn rel(end: usize, to: usize) -> Option<[u8; 4]> {
+pub(crate) fn rel(end: usize, to: usize) -> Option<[u8; 4]> {
     Some(i32::try_from(to as i64 - end as i64).ok()?.to_le_bytes())
 }
 

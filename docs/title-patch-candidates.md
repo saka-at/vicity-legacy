@@ -194,6 +194,13 @@ jobs.
   `SetProcessPriorityBoost(GetCurrentProcess(), TRUE)` (from +0x21b5cf7) is answered done instead
   of passed on, so Windows keeps boosting every thread of the process when it wakes. Without the
   switch it is passed on as before; the call is logged either way.
+- `VICTORY_JOB_TRACE=1` (or `n`: every n-th job timed; `crates/victory-loader/src/job_trace.rs`):
+  the worker's `call [rbx]` (+0x221c292, with the `movzx r13d, byte [rbx+0bh] ; mov rcx, rbx`
+  before it) runs each job through ours, counted per worker thread by the job's function and
+  timed. The worker index and pool getters (+0x502fd60, +0x51f71b0) note, inside a job, which
+  place asked. A `job trace (30 s)` line per pool lists every function that ran: jobs, ms and the
+  bits of the askers (0x3f: per-worker scope and mode, 0x7c0: the pool's index and context).
+  The 25 costliest per pool are logged at exit.
 
 Measured (2026-12-08, `VICTORY_TITLE_PRIORITIES=jobs`): the main thread makes 8 joins a frame that
 wait and is parked in them 16.1-16.4 ms a frame in the club (about 35 fps) and 20.5-21.7 ms in the
