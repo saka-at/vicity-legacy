@@ -118,14 +118,6 @@ Tools and diagnostics:
   translates them again and says how many came out different
   (`VICTORY_SHADER_FRESH=1` does so in a run, `VICTORY_SHADER_KEY=source`
   keys by the translator's source as before).
-  The effective-settings encoding selects a new translation set and warm/bad
-  fingerprint on migration. Old files stay on disk. Subsequent version-mode
-  runs retain their addresses across source edits at the same translator
-  version and effective settings. Bump that version for changed output.
-  Source mode and entry stamps track normalized translator inputs. Changes
-  within production items, to translator dependencies or to cache encoding
-  can change that digest again. A refresh compares against the old entry
-  and uses the fresh translation even if publishing it fails.
 - Counters, all off or diagnostics-only: `VICTORY_WALLS_TRACE`,
   `VICTORY_CARD_ACCOUNTING`, and a census of the copies the texture sweep
   never lets go. (A counter of title bytes a copy-back was about to put back

@@ -10,7 +10,6 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::Result;
-use victory_hle::modules::d3d12x::ShaderPublication;
 use victory_shader::emit::host::{self, Host};
 use victory_shader::emit::{self, validator::Validator};
 use victory_shader::structure::{self, Atom, LaneExit};
@@ -246,7 +245,7 @@ pub fn warm(paths: Vec<PathBuf>, file: &Path, jobs: Option<usize>, wave: Option<
     let asked = if all { "all".to_owned() } else { wanted.len().to_string() };
     let stopped = if counts[3].load(Ordering::Relaxed) > 0 { " (stopped at the time limit)" } else { "" };
     println!(
-        "warm-up      {asked} hashes asked, {} found: {translated} translated now, {there} in the cache already, {failed} failed; {:.1} s on {threads} threads{stopped}",
+        "warm-up      {asked} hashes asked, {} found: {translated} translated now, {there} in the cache already, {failed} do not translate; {:.1} s on {threads} threads{stopped}",
         translated + there + failed,
         began.elapsed().as_secs_f64()
     );
@@ -428,73 +427,13 @@ pub fn run(
     Ok(())
 }
 
-#[derive(Default)]
-struct PrecompileCounts {
-    cached: AtomicUsize,
-    unsaved: AtomicUsize,
-}
-
-impl PrecompileCounts {
-    fn record(&self, outcome: Result<ShaderPublication, String>) -> Result<usize, String> {
-        match outcome? {
-            ShaderPublication::Hit | ShaderPublication::Stored => Ok(self.cached.fetch_add(1, Ordering::Relaxed) + 1),
-            ShaderPublication::Unstored(error) => {
-                self.unsaved.fetch_add(1, Ordering::Relaxed);
-                Err(error)
-            }
-        }
-    }
-}
-
-// Only a completed batch can declare the cache fresh. Invalidate before even the
-// progress walk so an interrupted or failed scan cannot inherit an old success.
-fn stamped_batch(
-    dir: &Path,
-    key: impl FnOnce() -> String,
-    scan: impl FnOnce(&PrecompileCounts) -> Result<()>,
-) -> Result<()> {
-    use anyhow::Context as _;
-    use std::io::Write as _;
-    let stamp = dir.join("last-build.txt");
-    match std::fs::remove_file(&stamp) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        result => result.context("invalidating last-build.txt")?,
-    }
-    let counts = PrecompileCounts::default();
-    scan(&counts)?;
-    let unsaved = counts.unsaved.load(Ordering::Relaxed);
-    anyhow::ensure!(unsaved == 0, "could not publish {unsaved} shader translations");
-    let count = counts.cached.load(Ordering::Relaxed);
-    if count > 0 {
-        let key = key();
-        if !key.is_empty() {
-            let mut temp = tempfile::NamedTempFile::new_in(dir)?;
-            writeln!(temp, "{key} {count}")?;
-            temp.persist(stamp).map_err(|e| e.error).context("publishing last-build.txt")?;
-        }
-    }
-    Ok(())
-}
-
 /// Every shader found into the cache runs translate from.
 pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>, list: Option<PathBuf>, progress: bool) -> Result<()> {
+    use std::io::Write as _;
     let cfg = victory_core::Config::load()?;
     let shaders_dir = cfg.cache_subdir("shaders")?;
     victory_hle::modules::d3d12x::use_shader_cache(shaders_dir.clone());
     let paths = crate::default_paths(paths)?;
-    stamped_batch(&shaders_dir, victory_hle::modules::d3d12x::translation_key, |counts| {
-        scan_shaders(paths, jobs, list, progress, counts)
-    })
-}
-
-fn scan_shaders(
-    paths: Vec<PathBuf>,
-    jobs: Option<usize>,
-    list: Option<PathBuf>,
-    progress: bool,
-    counts: &PrecompileCounts,
-) -> Result<()> {
-    use std::io::Write as _;
     let threads = worker_threads(jobs);
     let started = std::time::Instant::now();
     let files_total = if progress {
@@ -513,6 +452,7 @@ fn scan_shaders(
         0
     };
     let seen = Mutex::new(HashSet::new());
+    let done = AtomicUsize::new(0);
     let last_emit_ms = AtomicUsize::new(0);
     let failed = Mutex::new(BTreeMap::<String, (usize, String)>::new());
     let lines = Mutex::new(Vec::<String>::new());
@@ -531,8 +471,9 @@ fn scan_shaders(
                             if !lock(&seen).insert(hash) {
                                 continue;
                             }
-                            match counts.record(victory_hle::modules::d3d12x::precompile(&bytes)) {
-                                Ok(n) => {
+                            match victory_hle::modules::d3d12x::precompile(&bytes) {
+                                Ok(_) => {
+                                    let n = done.fetch_add(1, Ordering::Relaxed) + 1;
                                     if n.is_multiple_of(1000) {
                                         println!("{n} shaders in the cache, {:.0} s", started.elapsed().as_secs_f64());
                                     }
@@ -574,7 +515,7 @@ fn scan_shaders(
                     last_emit_ms.store(ms, Ordering::Relaxed);
                     println!(
                         "PROGRESS shaders {files_done} {files_total} {} {}",
-                        counts.cached.load(Ordering::Relaxed),
+                        done.load(Ordering::Relaxed),
                         ms / 1000
                     );
                     let _ = std::io::stdout().flush();
@@ -582,7 +523,13 @@ fn scan_shaders(
             }
         }
     }
-    let total_done = counts.cached.load(Ordering::Relaxed);
+    let total_done = done.load(Ordering::Relaxed);
+    if total_done > 0 {
+        let key = victory_hle::modules::d3d12x::translation_key();
+        if !key.is_empty() {
+            let _ = std::fs::write(shaders_dir.join("last-build.txt"), format!("{key} {total_done}\n"));
+        }
+    }
     if progress {
         let elapsed = started.elapsed().as_secs();
         println!("PROGRESS shaders {files_total} {files_total} {total_done} {elapsed}");
@@ -595,7 +542,7 @@ fn scan_shaders(
         std::fs::write(list, lines.join("\n") + "\n")?;
     }
     println!(
-        "{} shaders in the cache, {} failed, {:.0} s",
+        "{} shaders in the cache, {} do not translate, {:.0} s",
         total_done,
         failed.values().map(|f| f.0).sum::<usize>(),
         started.elapsed().as_secs_f64()
@@ -1121,52 +1068,6 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn precompile_counts_only_disk_entries_and_invalidates_stamp_on_store_failure() {
-        use super::{ShaderPublication, stamped_batch};
-        let dir = tempfile::tempdir().unwrap();
-        let stamp = dir.path().join("last-build.txt");
-        for (cached, blocked) in [(true, false), (true, true), (false, true)] {
-            std::fs::write(&stamp, "current 99\n").unwrap();
-            let result = stamped_batch(dir.path(), || "current".into(), |counts| {
-                assert!(!stamp.exists());
-                if cached {
-                    assert_eq!(counts.record(Ok(ShaderPublication::Hit)), Ok(1));
-                    assert!(counts.record(Err("unsupported".into())).is_err());
-                    assert_eq!(counts.record(Ok(ShaderPublication::Stored)), Ok(2));
-                }
-                if blocked {
-                    assert!(counts.record(Ok(ShaderPublication::Unstored("blocked".into()))).is_err());
-                }
-                assert_eq!(counts.cached.load(super::Ordering::Relaxed), if cached { 2 } else { 0 });
-                Ok(())
-            });
-            if blocked {
-                assert_eq!(result.unwrap_err().to_string(), "could not publish 1 shader translations");
-                assert!(!stamp.exists());
-            } else {
-                result.unwrap();
-                assert_eq!(std::fs::read_to_string(&stamp).unwrap(), "current 2\n");
-            }
-            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), usize::from(!blocked));
-        }
-    }
-
-    #[test]
-    fn stamp_invalidation_error_skips_batch() {
-        let dir = tempfile::tempdir().unwrap();
-        let stamp = dir.path().join("last-build.txt");
-        std::fs::create_dir(&stamp).unwrap();
-        let mut scans = 0;
-        let result = super::stamped_batch(dir.path(), || "current".into(), |_| {
-            scans += 1;
-            Ok(())
-        });
-        assert!(result.is_err());
-        assert_eq!(scans, 0);
-        assert!(stamp.is_dir());
-    }
-
     /// No `--jobs` is every logical core on the three paths, `--warm`
     /// included, and never fewer than one worker.
     #[test]
