@@ -4777,16 +4777,21 @@ fn touches(ranges: &[(usize, usize)], from: usize, to: usize) -> bool {
 
 /// `ranges` with `more`, in order, joined where they overlap or touch.
 fn join_ranges(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = (usize, usize)>) {
-    ranges.extend(more.into_iter().filter(|r| r.0 < r.1));
+    ranges.extend(more);
+    compact_ranges(ranges);
+}
+
+/// Sort and join half-open write ranges in their existing allocation.
+fn compact_ranges(ranges: &mut Vec<(usize, usize)>) {
+    ranges.retain(|&(from, to)| from < to);
     ranges.sort_unstable();
-    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for &(from, to) in ranges.iter() {
-        match out.last_mut() {
-            Some(last) if from <= last.1 => last.1 = last.1.max(to),
-            _ => out.push((from, to)),
+    ranges.dedup_by(|next, previous| {
+        if next.0 > previous.1 {
+            return false;
         }
-    }
-    *ranges = out;
+        previous.1 = previous.1.max(next.1);
+        true
+    });
 }
 
 std::thread_local! {
@@ -5454,13 +5459,12 @@ pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&H
         written.extend(deferred.writes.iter().map(|&(at, _, bytes)| (at, at + bytes)));
         written.extend(deferred.backs.iter().map(|&(_, at, [row, rows, pitch])| (at, at + rows.saturating_sub(1) * pitch + row)));
     }
-    let mut joined = Vec::new();
-    join_ranges(&mut joined, written);
+    compact_ranges(&mut written);
     if early::joined_elsewhere(&ahead, next) {
         JOIN_READS[4].fetch_add(1, Ordering::Relaxed);
         Err(JoinRefused::Reads)
-    } else if blocked_by(&joined, next, false).is_some() {
-        join_reads_blame(&joined, next);
+    } else if blocked_by(&written, next, false).is_some() {
+        join_reads_blame(&written, next);
         Err(JoinRefused::Reads)
     } else {
         Ok(())
@@ -6340,6 +6344,69 @@ mod late_tests {
         assert!(!continues((usize::MAX - 8, 0, 8), (0, 8, 8)));
     }
 
+    #[test]
+    fn compacting_write_ranges_reuses_storage_and_preserves_gaps() {
+        let mut ranges = vec![(9, 12), (4, 3), (2, 4), (3, 5), (1, 5), (9, 12), (7, 7)];
+        let storage = ranges.as_ptr();
+        super::compact_ranges(&mut ranges);
+        assert_eq!(ranges, [(1, 5), (9, 12)]);
+        assert_eq!(ranges.as_ptr(), storage);
+    }
+
+    /// `compact_ranges` and the incremental `join_ranges` give what the
+    /// allocating union they replaced gave, on random half-open ranges with
+    /// empty, reversed, touching, nested and repeated ones, and ranges at
+    /// the top of the address space.
+    #[test]
+    fn compacting_write_ranges_matches_the_allocating_union() {
+        fn old_join(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = (usize, usize)>) {
+            ranges.extend(more.into_iter().filter(|r| r.0 < r.1));
+            ranges.sort_unstable();
+            let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+            for &(from, to) in ranges.iter() {
+                match out.last_mut() {
+                    Some(last) if from <= last.1 => last.1 = last.1.max(to),
+                    _ => out.push((from, to)),
+                }
+            }
+            *ranges = out;
+        }
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = |bound: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % bound as u64) as usize
+        };
+        for round in 0..20_000 {
+            let span = [8, 64, 4096, usize::MAX][round % 4];
+            let mut random = |count: usize| -> Vec<(usize, usize)> {
+                (0..count)
+                    .map(|_| {
+                        let from = if span == usize::MAX { usize::MAX - next(64) } else { next(span) };
+                        let to = match next(4) {
+                            0 => from,
+                            1 => from.saturating_sub(next(8)),
+                            _ => from.saturating_add(next(span.min(64)) + 1),
+                        };
+                        (from, to)
+                    })
+                    .collect()
+            };
+            let written = random(round % 23);
+            let more = random(round % 7);
+            let mut expected = Vec::new();
+            old_join(&mut expected, written.clone());
+            let mut compacted = written;
+            super::compact_ranges(&mut compacted);
+            assert_eq!(compacted, expected, "round {round}");
+            assert!(compacted.windows(2).all(|w| w[0].1 < w[1].0), "round {round}: sorted, apart");
+            old_join(&mut expected, more.clone());
+            super::join_ranges(&mut compacted, more);
+            assert_eq!(compacted, expected, "round {round}");
+        }
+    }
+
     /// Ranges are found by what they hold, not by where they start, and a
     /// range that only touches another's end does not touch it.
     #[test]
@@ -6434,9 +6501,8 @@ fn in_place_landed<'a>(back: impl Iterator<Item = &'a Declared>) {
     if ranges.is_empty() {
         return;
     }
-    let mut joined = Vec::new();
-    join_ranges(&mut joined, ranges);
-    let spans: Vec<(usize, usize)> = joined.into_iter().map(|(from, to)| (from, to - from)).collect();
+    compact_ranges(&mut ranges);
+    let spans: Vec<(usize, usize)> = ranges.into_iter().map(|(from, to)| (from, to - from)).collect();
     crate::shadow::in_place_written(&spans);
 }
 
@@ -9053,7 +9119,7 @@ impl Host {
                     _ => crate::copystat::Timed::Title(_run),
                 },
             ));
-            lists.push(list.list.cast().ok());
+            lists.push(Some(list.list.clone().into()));
         }
         batch.fill();
         stage.next("submit: the last refreshes");
@@ -11032,7 +11098,7 @@ impl HostList {
         if !card_budget() {
             return None;
         }
-        self.list.cast::<ID3D12GraphicsCommandList2>().ok()?;
+        self.list.list2()?;
         // (Named only by this list from now on: no wait for its mapping.)
         let buffer = host()?.later_uav_buffer(256)?;
         name(&buffer, || "indirect budget".to_owned());
@@ -11043,7 +11109,7 @@ impl HostList {
     /// copy of the budget: common, written as a copy, then left for
     /// unordered access until the list closes ([`HostList::card_budget_out`]).
     fn zero_card_budget(&self, card: &ID3D12Resource) {
-        let Ok(list2) = self.list.cast::<ID3D12GraphicsCommandList2>() else {
+        let Some(list2) = self.list.list2() else {
             return;
         };
         // SAFETY: a live buffer.
