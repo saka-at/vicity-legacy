@@ -393,3 +393,188 @@ first, and with `translate-ab --time` for #15:
   exercised on the card; the merged unit tests pass.
 - #2, #4, #6, #7, #8, #9, #10 and #11 were not evaluated in this round. Fork
   PR #1 (FOV) stays withdrawn and was not merged.
+
+## Remaining candidates, 8 December 2026
+
+The eight remaining opt-in drafts were merged one by one on
+`integrate2/1208`, a branch of `integrate/1207`, in the order #11, #2, #6, #7,
+#8, #9, #10, #4. Each merge is a real merge (`--no-ff`); a fix the merge needed
+is its own commit naming the PR. `integrate/1207` was merged in twice on the
+way (`b4d9f8e` and `b086917`, the latter with the minidump test fix). The fork
+PR "mouse icons" (`6801d5d`) was not fetched and was not evaluated; the
+withdrawn FOV PR was not merged.
+
+Builds: `int3` is `integrate/1207` with the `streamHold` title patch (sha256
+`cb08e90d…880de`); `int4` is this branch at `1ce1a8f` (sha256
+`2dc9b32227a5fd76dad358cf5a5d505c8898f0e47fb12755dd6b19ea5b8aab89`).
+
+### Decisions
+
+- #11 kept, with `fix(#11)`: the collector refused the data folder when
+  `%LOCALAPPDATA%\revictory` is the junction to `vicity` left by the rename,
+  so no bundle was made on a renamed PC. It now reads `VICTORY_HOME`, else
+  `vicity`, else `revictory`, like the program; the script's test gained the
+  junction layout and `VICTORY_HOME` cases (it fails without the fix).
+- #2 kept. Off by default; no epoch change (see below).
+- #6 kept. Off by default (budget 0 keeps every translation).
+- #7 kept, with `fix(#7)`: the PR had removed the test
+  `a_short_write_keeps_only_the_unwritten_suffix`; it is restored and passes.
+- #8 kept, with `fix(#8)`: `build.rs` parsed `Cargo.toml` as a lone value,
+  which toml 1 refuses, and the switch inventory test did not know #2's
+  `VICTORY_NATIVE_F16_RNE` (now listed as separately keyed). #8 changes the
+  cache address of every translation (see below), so taking it means one
+  re-translation and warm on every PC.
+- #9 kept, with `fix(#9)`: the base renamed the Y action to
+  "Interact / Enter vehicle"; the PR's test expected the old label.
+- #10 kept. The merge needed the base's `sony` pad field in #10's test pad and
+  the new pad-trait arity; both are inside the merge commit.
+- #4 reverted (`git revert -m 1`): `F2` is the base's mouse-capture key
+  (`overlay/input.rs`, reserved in the controls), and #4 installs its hook and
+  takes `F2` even with first person off. Two base tests failed with it: the
+  launcher's pinned preset environment (#4 always sets its first-person switch)
+  and the launcher layout check (its new row overlaps). Its own three tests
+  passed. It needs another key and a hook that is installed only when on.
+
+### Conflicts
+
+- #2, `docs/shader-status.md`: both new sections kept (offline translator
+  comparison from the base, native FP16 rounding from #2).
+- #6, `draw.rs` tests: both kept; the base's bind census keys its groups by
+  #6's `memo_id` instead of the plan's address, like the memo itself.
+- #8, `shader_cache.rs`: #8's `emitter_switches` encoding kept and #2's
+  `VICTORY_NATIVE_F16_RNE=1` appended only when on.
+- #8, `rayquery_hook_tests.rs`: #8's `#![cfg(test)]` and the base's doc line.
+- #9, `gameinput.rs`: the base's key gate and wheel filter and #9's prompt
+  activity both kept in the host key poll and the mouse path.
+- #10, `gameinput.rs` and `hid.rs`: #9's prompt fields and #10's scripted keys
+  both kept; `pad()` samples the scripted input once per poll.
+- #4 (before the revert): overlay widgets, exports and the `F2` arms of both
+  sides kept, which is where the key collision showed.
+
+### Translator epoch and the cache
+
+`TRANSLATOR_VERSION` stays 17. No PR changes the DXIL of a translation with
+its feature off: `translate-ab` on the card's profile (wave64, validator on)
+over the title's archive, `int3` against `int4`: 26,698 programs on both
+sides, 26,503 emitted, 0 rejected, 0 differences (998 s). With
+`VICTORY_NATIVE_F16_RNE=1` and nothing else: 2 programs differ (two compute
+programs that use the half wave sum, 1.9 KB smaller each), 0 rejected. #2's
+switch has its own fingerprint only when on, so an epoch bump is not needed.
+
+#8 does change the cache address of every translation (the switches are
+encoded differently, and the host key returns early without lifting), so an
+`int4` build misses every entry of an `int3` cache and also rewrites the
+folder's shared files. `int4` therefore used new folders seeded by copying
+`cache-epoch17`: `cache-epoch17-int4` and `cache-epoch17-int4-f16` (for #2
+on). Translation took 174 s each (25,985 shaders, 18,120 containers without a
+program as before), `warm --used` 9-10 s (5,310 pipelines made, 27-28
+compiled). Every card run below read 4,784 shaders from the cache and
+translated none.
+
+### Off paths
+
+- #11: no program code.
+- #2: `f16_nearest` reads one cached flag and emits the old code when off; the
+  cache key is unchanged.
+- #6: `Shader::translated()` (pipeline creation only) takes a per-shader lock,
+  the global cache lock and a lookup; the draw path's `Stage::translated()`
+  became a plain reference. Diagnostics builds log one more memory line.
+- #7: the mapped scan is opt-in (`VICTORY_PIPELINE_BOOK_MMAP=1`), but three
+  recorder changes are always on: a `known-recorder.lock` claim (a second
+  recorder does not record), the torn-tail repair moved to the writer handle,
+  and appends retry three times 5 ms apart on a sharing violation.
+- #8: identity only (above); `victory shaders` now clears the stamp first and
+  exits 1 if any store fails.
+- #9: with `VICTORY_ACTION_PROMPTS` unset the key poll returns as before and
+  the panel draws nothing; the startup card now also needs its setting to be
+  shown, so no empty overlay pass runs when it is switched off.
+- #10: the hook is installed only with `VICTORY_DS_TOUCHPAD=map` on the 1.0.2.1
+  executable; touch tracking is gated on it. Always on: a DualSense report 0x01
+  of 64 bytes or more over Bluetooth is read as a basic report (a fix), and the
+  scripted input is sampled once per poll. The touch hook carries offsets and
+  signatures adapted from GPL-3.0 code (the repository is GPL-3.0-or-later).
+
+### Tests per PR
+
+#11's script test passes; #2's `native_f16_rne_*` 3 of 3 (card and WARP), with
+the switch on the two FP16 rounding tests and the RDNA 2 single-instruction
+test pass; #6's `translation_cache_*` 5 of 5; #7's `pipeline::known` 12 of 12
+with and without the mapped scan; #8's `source_identity` 6, `shader_cache` 12,
+the precompile, stamp and pipeline-cache tests and the shader library (361
+passed, 6 ignored); #9's prompt tests 6 and the gameinput tests (46 passed,
+1 ignored); #10's gameinput tests 57 passed, 1 ignored, default and
+diagnostics; the loader library 188 of 188.
+
+### Card runs
+
+Club, quality 4, 100 s, the gate's replayed input, `VICTORY_CARD_OWNS_ALL=1`,
+`VICTORY_TITLE_PRIORITIES=jobs`, one run each, in this order. The gate's
+verdict is FAIL for all of them only because a 100 s run is shorter than its
+300 s gameplay minimum.
+
+| Run | Build, settings | fps | p5 | over 50 ms | longest ms | device losses | refused streams |
+|---|---|---|---|---|---|---|---|
+| p2-int4-off | int4, all off | 35.4 | 34.1 | 4 of 2,233 | 287 | 0 | 0 |
+| p2-int3-off | int3, all off | 35.1 | 28.6 | 4 of 2,210 | 279 | 0 | 0 |
+| p2-int4-f16 | int4, #2 on | 35.0 | 33.7 | 4 of 2,204 | 266 | 0 | 0 |
+| p2-int4-lru | int4, #6 at 32 MB | 33.5 | 30.5 | 4 of 2,160 | 245 | 0 | 0 |
+| p2-int4-mmap | int4, #7 mapped scan | 34.8 | 33.0 | 4 of 2,207 | 234 | 0 | 0 |
+| p2-int4-ui | int4, #9 `keys` and #10 `map` | 34.4 | 27.8 | 5 of 2,183 | 267 | 0 | 0 |
+
+No run had an error line, a panic or a crash; warnings were 249-250 in every
+run. The #6 run is the lowest; one run each is within the spread seen before,
+but it should be repeated before the budget is recommended. In the last run
+the log said `Sony touchpad map gestures enabled`, and the screenshots at 60 s
+and 95 s show #9's "On foot" panel in the lower right with every key
+"Unbound" (the gate's controls file binds nothing); its fourth row (Shoot) is
+cut at the window's lower edge in both screenshots.
+
+### Support bundle (#11)
+
+Made from `int4` after the runs: a 83 KB zip with three entries,
+`summary.json` (Windows version, processor, memory, the two GPUs and drivers,
+the executable's sha256, the saved overlay's FSR settings, log metadata),
+`play.log` and `crashes.log` (the last 254 KB of each). No game file, no
+picture, no save. The user profile appears 15 times as `C:\Users\[profile]`;
+the user and computer names appear nowhere. The newest `play-*.log` was from
+5 December, since gate runs log into their own folder, so the bundle shows an
+old play session; worth a line in the script's output.
+
+### What the owner should check by hand
+
+- #9: set `VICTORY_ACTION_PROMPTS=auto` (launcher, Advanced, extra settings)
+  with the usual controls file. On foot, the lower right shows "On foot" with
+  Jump / Climb, Interact / Enter vehicle, Aim and Shoot and the first key of
+  each in `controls.txt`. Touch the pad: the labels change to the pad's
+  (PlayStation for a DualSense, Xbox for others); press a key: they change
+  back. F1 hides the panel while the menu is open. Check that all four rows
+  are inside the window at 2560x1440 and in a smaller window.
+- #10: connect a DualSense by USB as player 1, set `VICTORY_DS_TOUCHPAD=map`,
+  open the world map outdoors: one finger drags the map, two fingers spread
+  or pinch to zoom around the reticle, lifting all fingers ends a gesture.
+  Repeat over Bluetooth (the report 0x01 fix). With the setting off, the
+  touchpad click must still work as before.
+- #4 (not merged): if it comes back with another key, check that the mouse
+  capture on `F2` still toggles with first person off and on.
+
+### CI
+
+On `1ce1a8f` with this section: clippy with `-D warnings` passed for the
+default and the all-features build; `cargo test --workspace --locked` passed
+2,213 tests (69 ignored); the all-features run with one test thread passed
+2,318 and failed 1 (71 ignored), the known
+`host::stamps::tests::a_submissions_times_are_the_pcs`; the release build
+passed. The minidump test ran and passed in both test runs (the fix from
+`integrate/1207`), so nothing was skipped. A first draft of this section named
+#4's first-person switch, which no source reads after the revert, and
+xtask's documented-switch check refused it; the wording was changed.
+
+### Recommendation
+
+- Into `rt-30fps` now: #11 (with its fix), #2, #7, #9, #10. They are off by
+  default or (#7, #10) change only file sharing and a Bluetooth report; none
+  changes a translation with its switch off.
+- Later: #6, after a repeat of the 32 MB run against `int4` off (it was 1.9 fps
+  lower in one run); #8, which is sound but makes every PC translate and warm
+  again (about 3 minutes), so it belongs with the next epoch change.
+- Not: #4 as it stands (the `F2` collision).
