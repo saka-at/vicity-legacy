@@ -1,0 +1,13 @@
+name=Series S / Performance
+note=Lower console detail with hardware lighting. Chapter 3 standing still measured 32.5 fps.
+log=0
+rt=hardware
+cap=60
+fsr_profile=off
+fsr_version=4
+fsr_framegen=0
+output=2560x1440
+threads=script
+prepare=warm
+extra=VICTORY_THIN_THREADS=10; VICTORY_LANE_POOLS=1; VICTORY_SLOT_ONCE=1; VICTORY_SLOT_DEFER=1; VICTORY_WC_ORDER=1; VICTORY_FRESH_ROOM=1
+series_s=1

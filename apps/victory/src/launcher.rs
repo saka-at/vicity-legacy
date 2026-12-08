@@ -1032,8 +1032,10 @@ pub(crate) fn run() -> Result<()> {
 
 /// `victory launcher`: the window with a preset chosen, started at once
 /// with `start`; with `print`, what it would run, and nothing else.
-pub(crate) fn command(preset: Option<String>, start: bool, print: bool) -> Result<()> {
+pub(crate) fn command(preset: Option<String>, profile: Option<String>, start: bool, print: bool) -> Result<()> {
     let preset = preset.map(|p| presets::find(&preset_folder()?, &p)).transpose()?;
+    let profile = profile.map(|id| presets::BUILTINS.iter().position(|(key, _)| *key == id)
+        .with_context(|| format!("unknown built-in profile {id}"))).transpose()?;
     if let Some(p) = &preset {
         for key in &p.unknown {
             eprintln!("note: {} names \"{key}\", which the launcher does not know; it is left out", p.path.display());
@@ -1042,10 +1044,11 @@ pub(crate) fn command(preset: Option<String>, start: bool, print: bool) -> Resul
     if print {
         let own = kept();
         let c = preset.as_ref().map_or_else(|| own.clone(), |p| with_game(p, &own));
+        let c = profile.map_or(c, |i| with_game(&presets::builtin(i), &own));
         print!("{}", describe_run(&c, preset.as_ref())?);
         return Ok(());
     }
-    window::run(window::Open { preset, start })
+    window::run(window::Open { preset, profile, start })
 }
 
 #[cfg(test)]

@@ -157,6 +157,7 @@ enum What {
     BasicFsr,
     BasicRt,
     RtQuality,
+    #[cfg(test)]
     Rate,
     OpenData,
     TabPlay,
@@ -417,16 +418,19 @@ const fn basic(what: What, kind: Kind, label: &'static str, help: &'static str, 
     Widget { what, scope: Scope::Tab(Tab::Basic), kind, label, help, at: [x, y, 520, 40] }
 }
 
-const WIDGETS: [Widget; 109] = [
+const WIDGETS: [Widget; 112] = [
     Widget { what: What::TabBasic, scope: Scope::Global, kind: Kind::Tab, label: "Basic", help: "Everyday settings", at: [176, 12, 72, 28] },
-    basic(What::Preset, Kind::Preset, "Preset", "Choose a saved setup or your own settings.", 42, 106),
+    basic(What::Preset, Kind::Preset, "Profile", "Choose a built-in setup. Adjust its settings to make it Custom.", 42, 106),
     basic(What::BasicOutput, Kind::Step, "Output resolution", "Choosing a size enables FSR on the Series X profile.", 42, 224),
     basic(What::BasicFsr, Kind::Step, "Upscaling", "Performance draws fewer pixels. Native keeps the most detail.", 42, 304),
-    basic(What::Rate, Kind::Step, "Frame rate", "Frame generation adds a picture between game frames.", 42, 384),
+    basic(What::Cap, Kind::Step, "Frame cap", "Limit how many frames the game renders each second.", 42, 384),
+    basic(What::FsrVersion, Kind::Step, "FSR version", "Select the upscaler implementation.", 590, 384),
+    basic(What::Console, Kind::Step, "Console profile", "Series S uses the game's lighter graphics settings.", 590, 304),
+    basic(What::Framegen, Kind::Switch, "Frame generation", "Insert an extra picture between rendered frames.", 590, 464),
     basic(What::Stats, Kind::Step, "Stats overlay", "Show performance information while playing.", 42, 464),
     basic(What::BasicRt, Kind::Step, "Ray tracing", "Use your graphics card for ray-traced lighting.", 590, 224),
-    basic(What::RtQuality, Kind::Step, "Lighting quality", "Lower ray-traced lighting quality to improve performance.", 590, 304),
-    basic(What::Field(ADAPTER), Kind::Field, "Graphics card", "Choose a graphics card, or leave blank to pick automatically.", 590, 384),
+    row(What::RtQuality, Tab::Picture, Kind::Step, "Lighting quality", 516, "Adjust ray-traced lighting detail."),
+    adv_right(What::Field(ADAPTER), Kind::Field, "Graphics card", 280, "Leave blank to choose automatically."),
     Widget { what: What::TabPlay, scope: Scope::Global, kind: Kind::Tab, label: "Checks", help: "The preset, what will run, the checks before a start and the last run.", at: [366, 12, 84, 28] },
     Widget { what: What::TabPicture, scope: Scope::Global, kind: Kind::Tab, label: "Picture", help: "Upscaling, frame generation, frame cap, ray tracing and display.", at: [452, 12, 100, 28] },
     Widget { what: What::TabControls, scope: Scope::Global, kind: Kind::Tab, label: "Controls", help: "Keyboard and mouse: which keys press which button of the game's pad, mouse look and its speed.", at: [554, 12, 108, 28] },
@@ -594,6 +598,7 @@ struct State {
     /// The user's own choices (launcher.txt): shown without a preset, kept
     /// as they are while one is chosen.
     own: Choices,
+    profiles: Vec<Preset>,
     presets: Vec<Preset>,
     /// Of `presets`: the one chosen.
     preset: Option<usize>,
@@ -664,6 +669,7 @@ impl State {
         State {
             own: choices.clone(),
             choices,
+            profiles: (0..presets::BUILTINS.len()).map(presets::builtin).collect(),
             presets: Vec::new(),
             preset: None,
             builds: Vec::new(),
@@ -707,6 +713,10 @@ impl State {
     /// Whether something still moves (the window wants more frames).
     fn moving(&self) -> bool {
         self.tab_k() < 1.0 || self.hot_k() < 1.0 || self.flip.is_some_and(|(w, _)| self.flip_k(w) < 1.0)
+    }
+
+    fn profile(&self) -> Option<usize> {
+        self.profiles.iter().position(|p| with_game(p, &self.choices) == self.choices)
     }
 
     fn preset(&self) -> Option<&Preset> {
@@ -807,6 +817,7 @@ fn values(what: What, c: &Choices) -> (Vec<String>, usize) {
         }
         What::BasicRt => if c.rt == 1 { fixed(&["Off", "Hardware on", "Game lighting (CPU)"], 2) }
             else { fixed(&["Off", "Hardware on"], usize::from(c.rt == 2)) },
+        #[cfg(test)]
         What::Rate => {
             let at = match (c.cap.as_str(), c.framegen) {
                 ("33.333", false) => 0,
@@ -884,6 +895,7 @@ fn choose(what: What, at: usize, c: &mut Choices) {
             if c.fsr > 0 { c.series_s = false; }
         }
         What::BasicRt => c.rt = if at == 1 { 2 } else { 0 },
+        #[cfg(test)]
         What::Rate if at < 3 => {
             c.cap = if at == 2 { "16.667" } else { "33.333" }.into();
             c.framegen = at == 1;
@@ -1555,11 +1567,11 @@ fn draw_arrows(c: &Canvas, at: [i32; 4], argb: u32, boxed: bool) {
 }
 
 fn draw_basic(c: &Canvas, s: &State) {
-    heading(c, "PRESET", 42, 70, 520);
+    heading(c, "PROFILE", 42, 70, 520);
     heading(c, "DISPLAY", 42, 190, 520);
     heading(c, "GRAPHICS", 590, 190, 520);
     card(c, [34, 218, 536, 322]);
-    card(c, [582, 218, 536, 244]);
+    card(c, [582, 218, 536, 322]);
     for (n, w) in WIDGETS.iter().enumerate().filter(|(_, w)| w.scope == Scope::Tab(Tab::Basic)) {
         let [x, y, width, h] = w.at;
         let on = usable(w.what, s);
@@ -1568,8 +1580,10 @@ fn draw_basic(c: &Canvas, s: &State) {
             draw_field(c, s, n);
         } else {
             draw_setting_ground(c, w.at, (s.hot == Some(n)).then_some(1.0));
-            let value = if w.kind == Kind::Preset {
-                s.preset().map_or("My own settings", |p| p.name.as_str()).to_owned()
+            let value = if w.what == What::Framegen {
+                if s.choices.framegen { "On" } else { "Off" }.to_owned()
+            } else if w.kind == Kind::Preset {
+                s.profile().map_or("Custom", |i| s.profiles[i].name.as_str()).to_owned()
             } else {
                 let (names, at) = values(w.what, &s.choices);
                 names[at].clone()
@@ -1581,8 +1595,8 @@ fn draw_basic(c: &Canvas, s: &State) {
         }
         c.text(w.help, [x+12, y+h+4, width-24, 24], 13, 400, SUBTEXT, LINE);
     }
-    if let Some(p) = s.preset() {
-        c.text(&p.note, [590, 100, 520, 76], 14, 400, SUBTEXT, DT_WORDBREAK | DT_END_ELLIPSIS);
+    if let Some(i) = s.profile() {
+        c.text(&s.profiles[i].note, [590, 100, 520, 76], 14, 400, SUBTEXT, DT_WORDBREAK | DT_END_ELLIPSIS);
     }
 }
 
@@ -3315,6 +3329,17 @@ fn pressed(window: HWND, n: usize, x: i32, back: bool) {
             }
             return;
         }
+        Kind::Preset if w.scope == Scope::Tab(Tab::Basic) => {
+            let current = chosen(window);
+            if let Some(next) = with(|s| {
+                let len = s.profiles.len();
+                let next = if back || left_arrow { s.profile().map_or(len - 1, |i| (i + len - 1) % len) }
+                           else { s.profile().map_or(0, |i| (i + 1) % len) };
+                s.preset = None;
+                with_game(&s.profiles[next], &current)
+            }) { show(window, next); }
+            return;
+        }
         Kind::Preset => {
             let Some((len, at)) = with(|s| (s.presets.len() + 1, s.preset.map_or(0, |i| i + 1))) else { return };
             let next = if back || left_arrow { (at + len - 1) % len } else { (at + 1) % len };
@@ -3348,7 +3373,7 @@ fn pressed(window: HWND, n: usize, x: i32, back: bool) {
             if w.what == What::RtQuality && let Some(extra) = with(|s| field_text(EXTRA, s)) {
                 set_text(window, EXTRA, &extra);
             }
-            if matches!(w.what, What::RayTracing | What::BasicRt | What::Rate | What::BasicOutput | What::BasicFsr) {
+            if matches!(w.what, What::RayTracing | What::BasicRt | What::BasicOutput | What::BasicFsr) {
                 refresh_cache(window);
             }
         }
@@ -4062,6 +4087,7 @@ fn window_icon(size: i32) -> HICON {
 #[derive(Default)]
 pub(super) struct Open {
     pub preset: Option<Preset>,
+    pub profile: Option<usize>,
     pub start: bool,
 }
 
@@ -4088,7 +4114,9 @@ pub(super) fn run(open: Open) -> Result<()> {
     state.presets = preset_folder().map(|d| presets::all(&d)).unwrap_or_default();
     // The preset asked for, else the one chosen last; one from elsewhere
     // joins the list.
-    if let Some(p) = open.preset.or_else(kept_preset) {
+    if let Some(i) = open.profile {
+        state.choices = with_game(&presets::builtin(i), &own);
+    } else if let Some(p) = open.preset.or_else(kept_preset) {
         let at = state.presets.iter().position(|q| q.path == p.path).unwrap_or_else(|| {
             state.presets.push(p.clone());
             state.presets.len() - 1

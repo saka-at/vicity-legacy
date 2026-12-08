@@ -39,6 +39,21 @@ pub(super) fn parse(text: &str, path: &Path) -> Preset {
     Preset { name, note: all.get("note").cloned().unwrap_or_default(), path: path.to_owned(), choices, unknown }
 }
 
+pub(super) const BUILTINS: &[(&str, &str)] = &[
+    ("quality", include_str!("profiles/quality.txt")),
+    ("balanced", include_str!("profiles/balanced.txt")),
+    ("smooth-30", include_str!("profiles/smooth-30.txt")),
+    ("smooth-30-native", include_str!("profiles/smooth-30-native.txt")),
+    ("frame-generation", include_str!("profiles/frame-generation.txt")),
+    ("series-s", include_str!("profiles/series-s.txt")),
+    ("no-ray-tracing", include_str!("profiles/no-ray-tracing.txt")),
+];
+
+pub(super) fn builtin(index: usize) -> Preset {
+    let (id, text) = BUILTINS[index];
+    parse(text, Path::new(id))
+}
+
 /// The folder presets are kept in.
 pub(super) fn folder(home: &Path) -> PathBuf {
     home.join("presets")
