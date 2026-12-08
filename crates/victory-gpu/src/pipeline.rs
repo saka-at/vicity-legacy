@@ -766,7 +766,8 @@ pub(crate) extern "system" fn create_stream(
     let Some(desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
     };
-    let invalid_stream = || {
+    let invalid_stream = |reason: &str, at: usize, need: usize| {
+        refused_stream(reason, desc.size, at, need);
         if !out.is_null() {
             // SAFETY: the caller provided an output slot.
             unsafe { out.write(std::ptr::null()) };
@@ -774,7 +775,7 @@ pub(crate) extern "system" fn create_stream(
         E_INVALIDARG
     };
     if desc.size == 0 {
-        return invalid_stream();
+        return invalid_stream("empty stream", 0, 8);
     }
     if desc.stream.is_null() {
         return E_INVALIDARG;
@@ -787,7 +788,7 @@ pub(crate) extern "system" fn create_stream(
         let remaining = desc.size - at;
         // Even a kind with inline data occupies at least eight bytes.
         if remaining < 8 {
-            return invalid_stream();
+            return invalid_stream("a subobject header cut short", at, 8);
         }
         // SAFETY: inside the stream the title passes.
         let kind = unsafe { desc.stream.add(at).cast::<u32>().read_unaligned() };
@@ -802,7 +803,7 @@ pub(crate) extern "system" fn create_stream(
         // A complete header identifies the kind, but its payload can extend
         // beyond the declared stream. Check before either payload reader.
         if size > remaining {
-            return invalid_stream();
+            return invalid_stream("a subobject cut short", at, size);
         }
         if let Some(stage) = stage {
             // SAFETY: a shader subobject has its bytecode at +8.
@@ -823,6 +824,25 @@ pub(crate) extern "system" fn create_stream(
         iid,
         out,
     )
+}
+
+/// A stream `create_stream` refuses (E_INVALIDARG): said with its reason and
+/// sizes, the first 8 times and then at every power of two, so that a
+/// pipeline refused by mistake shows in a run's log.
+fn refused_stream(reason: &str, size: usize, at: usize, need: usize) {
+    static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if n <= 8 || n.is_power_of_two() {
+        tracing::warn!(
+            reason,
+            stream_bytes = size,
+            at,
+            need,
+            left = size.saturating_sub(at),
+            refused = n,
+            "refused pipeline stream: {reason} (E_INVALIDARG)"
+        );
+    }
 }
 
 extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
