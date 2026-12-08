@@ -405,10 +405,37 @@ PR "mouse icons" (`6801d5d`) was not fetched and was not evaluated; the
 withdrawn FOV PR was not merged.
 
 Builds: `int3` is `integrate/1207` with the `streamHold` title patch (sha256
-`cb08e90d…880de`); `int4` is this branch at `1ce1a8f` (sha256
+`cb08e90d…880de`); `int4` is the evaluation branch at `1ce1a8f` (sha256
 `2dc9b32227a5fd76dad358cf5a5d505c8898f0e47fb12755dd6b19ea5b8aab89`).
 
-### Decisions
+### Final state: integrate3/1208
+
+Merged: #11, #2, #7, #9 and #10, with `fix(#11)`, `fix(#7)` and `fix(#9)`.
+Deferred: #6 (the 32 MB run was 1.9 fps lower and needs a repeat), #8 (it
+makes every PC translate and warm again; it belongs with the next epoch
+change), #4 (the `F2` collision), the fork PR "mouse icons" (not fetched) and
+the withdrawn FOV PR.
+
+`integrate3/1208` is `integrate2/1208` with #8, `fix(#8)` and #6 reverted
+(`git revert -m 1` for the merges), then two finished local branches merged:
+`fix/crash-1208` (`d8683f4`: a pending async call canceled while its work runs
+is left alone, buffer views past the address space are left null, the title's
+break for a full streaming pool is named in crash reports) and
+`feat/joinwake-1208` at `0e71525` exactly (the join report and join wake for
+the title's task graphs and `VICTORY_KEEP_PRIORITY_BOOST`, all off by default,
+and how long the memory line's queries took). Nothing of `fix(#8)` is kept:
+its `build.rs` change was a fix of #8's code and its inventory test is a file
+#8 adds; #2's switch stays keyed in `shader_cache.rs` only when on, as #2
+wrote it. None of the reverts and merges had a conflict. The shader cache
+identity is again the one of `integrate/1207` (epoch 17, the same addresses as
+`int3`).
+
+The by-hand checks for #9 and #10 below still apply; nobody has tried either
+with a pad or a person at the keyboard. The CI set and the two card runs of
+this branch's build (`int6`, on the `cache-epoch17` folder itself) are reported
+with the branch.
+
+### Decisions during the evaluation
 
 - #11 kept, with `fix(#11)`: the collector refused the data folder when
   `%LOCALAPPDATA%\revictory` is the junction to `vicity` left by the rename,
@@ -416,10 +443,12 @@ Builds: `int3` is `integrate/1207` with the `streamHold` title patch (sha256
   `vicity`, else `revictory`, like the program; the script's test gained the
   junction layout and `VICTORY_HOME` cases (it fails without the fix).
 - #2 kept. Off by default; no epoch change (see below).
-- #6 kept. Off by default (budget 0 keeps every translation).
+- #6 kept on `integrate2/1208`, deferred on `integrate3/1208`. Off by
+  default (budget 0 keeps every translation).
 - #7 kept, with `fix(#7)`: the PR had removed the test
   `a_short_write_keeps_only_the_unwritten_suffix`; it is restored and passes.
-- #8 kept, with `fix(#8)`: `build.rs` parsed `Cargo.toml` as a lone value,
+- #8 kept on `integrate2/1208`, deferred on `integrate3/1208`, with
+  `fix(#8)`: `build.rs` parsed `Cargo.toml` as a lone value,
   which toml 1 refuses, and the switch inventory test did not know #2's
   `VICTORY_NATIVE_F16_RNE` (now listed as separately keyed). #8 changes the
   cache address of every translation (see below), so taking it means one
@@ -557,7 +586,7 @@ old play session; worth a line in the script's output.
 - #4 (not merged): if it comes back with another key, check that the mouse
   capture on `F2` still toggles with first person off and on.
 
-### CI
+### CI of the evaluation branch
 
 On `1ce1a8f` with this section: clippy with `-D warnings` passed for the
 default and the all-features build; `cargo test --workspace --locked` passed
@@ -569,12 +598,12 @@ passed. The minidump test ran and passed in both test runs (the fix from
 #4's first-person switch, which no source reads after the revert, and
 xtask's documented-switch check refused it; the wording was changed.
 
-### Recommendation
+### Decision
 
-- Into `rt-30fps` now: #11 (with its fix), #2, #7, #9, #10. They are off by
-  default or (#7, #10) change only file sharing and a Bluetooth report; none
-  changes a translation with its switch off.
-- Later: #6, after a repeat of the 32 MB run against `int4` off (it was 1.9 fps
-  lower in one run); #8, which is sound but makes every PC translate and warm
-  again (about 3 minutes), so it belongs with the next epoch change.
+- Into `rt-30fps` now (`integrate3/1208`): #11 (with its fix), #2, #7, #9,
+  #10. They are off by default or (#7, #10) change only file sharing and a
+  Bluetooth report; none changes a translation with its switch off.
+- Later: #6, after a repeat of the 32 MB run against the budget off (it was
+  1.9 fps lower in one run); #8, which is sound but makes every PC translate
+  and warm again (about 3 minutes), so it belongs with the next epoch change.
 - Not: #4 as it stands (the `F2` collision).
