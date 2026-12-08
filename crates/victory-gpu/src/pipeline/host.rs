@@ -371,7 +371,6 @@ pub(crate) fn bounded_root_srvs() -> bool {
 
 /// One stage of a host pipeline and where its bindings go.
 pub(crate) struct Stage {
-    translation: Arc<Translated>,
     pub(crate) shader: Arc<Shader>,
     /// The root parameter of its user data, and its size in dwords.
     pub(crate) user_data: Option<(u32, u32)>,
@@ -385,7 +384,9 @@ pub(crate) struct Stage {
 
 impl Stage {
     pub(crate) fn translated(&self) -> &Translated {
-        &self.translation
+        self.shader
+            .translated()
+            .expect("host pipelines are made from translated shaders")
     }
 }
 
@@ -484,10 +485,12 @@ impl HostPipeline {
         if mesh.is_some() && !host()?.mesh_shaders() {
             return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
         }
-        let translations = {
+        {
             let _shaders = crate::timeline::span("pipeline: get translated shaders");
-            stages.iter().map(|(s, _)| s.translated()).collect::<Option<Vec<_>>>()?
-        };
+            for (s, _) in &stages {
+                s.translated()?;
+            }
+        }
         let host = host()?;
 
         let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS19::default();
@@ -510,16 +513,15 @@ impl HostPipeline {
         let mut ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
         let mut samplers = Vec::new();
         let mut bound = Vec::new();
-        for (&(shader, visibility), translation) in stages.iter().zip(translations) {
+        for &(shader, visibility) in &stages {
+            let t = &shader.translated()?.host;
             let mut stage = Stage {
-                translation,
                 shader: shader.clone(),
                 user_data: None,
                 root_cbvs: Vec::new(),
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
             };
-            let t = &stage.translation.host;
             let dwords = t.user_data_dwords();
             if dwords > 0 {
                 stage.user_data = Some((params.len() as u32, dwords));
@@ -665,7 +667,7 @@ impl HostPipeline {
         };
         let root_blob = if places.is_empty() { root_blob } else { [root_blob, places].concat() };
         let code = |i: usize| {
-            bound.get(i).map(Stage::translated).map_or(
+            stages.get(i).and_then(|(s, _)| s.translated()).map_or(
                 D3D12_SHADER_BYTECODE::default(),
                 |t| D3D12_SHADER_BYTECODE {
                     pShaderBytecode: t.host.dxil.as_ptr().cast(),
@@ -786,10 +788,18 @@ impl HostPipeline {
         // The stages by visibility: the vertex shader is the first, a pixel
         // and a geometry shader may follow.
         let code_of = |visibility: D3D12_SHADER_VISIBILITY| {
-            stages.iter().position(|(_, v)| *v == visibility)
-                .map_or_else(D3D12_SHADER_BYTECODE::default, code)
+            stages
+                .iter()
+                .find(|(_, v)| *v == visibility)
+                .and_then(|(s, _)| s.translated())
+                .map_or(D3D12_SHADER_BYTECODE::default(), |t| D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: t.host.dxil.as_ptr().cast(),
+                    BytecodeLength: t.host.dxil.len(),
+                })
         };
-        let title_gs = geometry.and_then(|_| bound.last()).map(|s| &s.translated().host.dxil[..]);
+        let title_gs = geometry
+            .and_then(|gs| gs.translated())
+            .map(|t| &t.host.dxil[..]);
         // A pipeline the title makes for rectangles gets a geometry stage
         // that completes each one from the three vertices the vertex
         // shader made. Without it (refused here or by the host) the draws
@@ -798,8 +808,8 @@ impl HostPipeline {
         if g.topology.0 == RECTANGLES && title_gs.is_some() {
             tracing::warn!(?shaders, "rectangles drawn through the title's geometry stage: no rectangle stage of ours");
         } else if g.topology.0 == RECTANGLES {
-            let ps = bound.get(1).map(Stage::translated);
-            let vs = &bound[0].translated().host.dxil;
+            let ps = stages.get(1).and_then(|(s, _)| s.translated());
+            let vs = &stages[0].0.translated()?.host.dxil;
             match victory_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
                 Ok(gs) => rect_gs = Some(gs),
                 Err(e) => tracing::warn!(error = %e, ?shaders, "no rectangle geometry stage"),
@@ -1123,7 +1133,7 @@ fn code_bytes(code: &D3D12_SHADER_BYTECODE) -> Vec<u8> {
     if code.pShaderBytecode.is_null() {
         return Vec::new();
     }
-    // SAFETY: the bound stage owns the translation lease throughout this copy.
+    // SAFETY: a translation's own bytes, alive while its shader is.
     unsafe { std::slice::from_raw_parts(code.pShaderBytecode.cast::<u8>(), code.BytecodeLength) }.to_vec()
 }
 
