@@ -193,6 +193,8 @@ enum What {
     InvertY,
     MouseLook,
     ResetControls,
+    Prompts,
+    TouchMap,
     Pad,
     // Game & Tools tab
     Browse,
@@ -416,7 +418,7 @@ const fn basic(what: What, kind: Kind, label: &'static str, help: &'static str, 
     Widget { what, scope: Scope::Tab(Tab::Basic), kind, label, help, at: [x, y, 520, 40] }
 }
 
-const WIDGETS: [Widget; 113] = [
+const WIDGETS: [Widget; 115] = [
     Widget { what: What::TabBasic, scope: Scope::Global, kind: Kind::Tab, label: "Basic", help: "Everyday settings", at: [176, 12, 72, 28] },
     basic(What::Preset, Kind::Preset, "Profile", "Choose a built-in setup. Adjust its settings to make it Custom.", 42, 106),
     basic(What::BasicOutput, Kind::Step, "Output resolution", "Choosing a size enables FSR on the Series X profile.", 42, 224),
@@ -501,6 +503,8 @@ const WIDGETS: [Widget; 113] = [
     ps_row(15),
     ps_row(16),
     ps_row(17),
+    Widget { what: What::Prompts, scope: Scope::Tab(Tab::Controls), kind: Kind::Step, label: "On-foot action prompts", help: "Auto follows your last input. Choose Keys, Xbox or PlayStation to keep those labels.", at: [650, 516, 472, 36] },
+    Widget { what: What::TouchMap, scope: Scope::Tab(Tab::PlayStation), kind: Kind::Step, label: "Touchpad map gestures", help: "Experimental: drag to pan or pinch to zoom the outdoor map with a player-one Sony pad.", at: [650, 516, 472, 36] },
     Widget { what: What::Pad, scope: Scope::Tab(Tab::PlayStation), kind: Kind::Step, label: "Pad effects", help: "DualSense: the PS5 build's adaptive triggers, light bar, haptics (over USB only) and rumble. DualShock 4: its light bar. Off: the pad still works (buttons, sticks, rumble).", at: [30, 472, 470, 36] },
     // --- Game & Tools tab ---
     Widget { what: What::Field(EXE), scope: Scope::Tab(Tab::Tools), kind: Kind::Field, label: "", help: "Where the game is (game_scarlett_master.exe). Found by itself if this program is in the game's folder.", at: [42, 96, 518, 36] },
@@ -803,10 +807,29 @@ fn focusable(kind: Kind) -> bool {
     matches!(kind, Kind::Step | Kind::Switch | Kind::Button | Kind::Field | Kind::Preset | Kind::Summary | Kind::Bind)
 }
 
+const PROMPTS: &str = "VICTORY_ACTION_PROMPTS";
+const TOUCH_MAP: &str = "VICTORY_DS_TOUCHPAD";
+const PROMPT_MODES: [&str; 5] = ["off", "auto", "keys", "playstation", "xbox"];
+
+fn set_extra(c: &mut Choices, name: &str, value: Option<&str>) {
+    let mut parts: Vec<_> = c.extra.split([';', '\n']).map(str::trim).filter(|s| !s.is_empty())
+        .filter(|s| !s.split_once('=').is_some_and(|(key, _)| key.trim().eq_ignore_ascii_case(name)))
+        .map(str::to_owned).collect();
+    if let Some(value) = value { parts.push(format!("{name}={value}")); }
+    c.extra = parts.join("; ");
+}
+
 /// The texts a [`Kind::Step`] goes through, and which is shown.
 fn values(what: What, c: &Choices) -> (Vec<String>, usize) {
     let fixed = |names: &[&str], at: usize| (names.iter().map(|n| (*n).to_owned()).collect(), at);
     match what {
+        What::Prompts => {
+            let settings = extra(&c.extra);
+            let mode = settings.get(PROMPTS).map_or("off", String::as_str);
+            fixed(&["Off", "Auto", "Keys", "PlayStation", "Xbox"],
+                PROMPT_MODES.iter().position(|v| v.eq_ignore_ascii_case(mode)).unwrap_or(0))
+        }
+        What::TouchMap => fixed(&["Off", "On"], usize::from(extra(&c.extra).get(TOUCH_MAP).is_some_and(|v| v == "map"))),
         What::RtQuality => {
             use victory_loader::rt_preset::{self, Preset};
             let settings = extra(&c.extra);
@@ -874,17 +897,11 @@ fn values(what: What, c: &Choices) -> (Vec<String>, usize) {
 
 fn choose(what: What, at: usize, c: &mut Choices) {
     match what {
-        What::RtQuality => {
-            let mut switches: Vec<_> = c.extra.split([';', '\n']).map(str::trim).filter(|s| !s.is_empty())
-                .filter(|s| !s.split_once('=').is_some_and(|(key, _)| key.trim().eq_ignore_ascii_case("VICTORY_RT_PRESET")))
-                .collect();
-            match at {
-                1 => switches.push("VICTORY_RT_PRESET=balanced"),
-                2 => switches.push("VICTORY_RT_PRESET=performance"),
-                _ => {}
-            }
-            c.extra = switches.join("; ");
-        }
+        What::Prompts => set_extra(c, PROMPTS, PROMPT_MODES.get(at).copied().filter(|v| *v != "off")),
+        What::TouchMap => set_extra(c, TOUCH_MAP, (at == 1).then_some("map")),
+        What::RtQuality => set_extra(c, "VICTORY_RT_PRESET", match at {
+            1 => Some("balanced"), 2 => Some("performance"), _ => None,
+        }),
         What::BasicOutput if at < OUTPUTS.len() => {
             c.output = at;
             c.series_s = false;
@@ -2348,6 +2365,16 @@ fn detected_controllers() -> String {
     else { format!("Detected: {}", names.join(", ")) }
 }
 
+fn draw_control_step(c: &Canvas, s: &State, w: &Widget, n: usize, hover: Option<f32>) {
+    let [x, y, wide, h] = w.at;
+    draw_setting_ground(c, w.at, hover);
+    c.text(w.label, [x + 14, y, wide - 230, h], 13, 600, INK, LINE);
+    let (all, at) = values(w.what, &s.choices);
+    c.text(&all[at], [x + wide - 230, y, 166, h], 13, 700, if at == 0 { DIM } else { INK }, LINE | DT_RIGHT);
+    draw_arrows(c, w.at, 0xff00_0000 | if hover.is_some() { INK } else { SUBTEXT }, false);
+    focus_ring(c, s, n);
+}
+
 fn draw_controls_stage(c: &Canvas, s: &State) {
     heading(c, "KEYBOARD & MOUSE", 30, 64, 400);
     c.text(&s.controllers, [410, 64, 352, 22], 11, 400, FAINT, LINE | DT_RIGHT);
@@ -2408,6 +2435,7 @@ fn draw_controls_stage(c: &Canvas, s: &State) {
                 c.text(w.label, [x + 14, y, wide - 70, h], 13, 600, INK, LINE);
                 draw_toggle(c, [x + wide - 50, y + (h - 20) / 2, 38, 20], set, true, s.flip_k(w.what));
             }
+            What::Prompts => draw_control_step(c, s, w, n, hover),
             What::TabPlayStation | What::ResetControls => draw_button(c, w.at, w.label, true, hover, false),
             _ => {}
         }
@@ -2437,8 +2465,8 @@ fn draw_controls_stage(c: &Canvas, s: &State) {
         c.text(&s.controls_note, [58, 428, 1050, 32], 12, 600, GOOD, LINE);
     }
     c.text(
-        "Click in game to capture the mouse. Esc or F1 releases it.  \u{00b7}  Saved in %LOCALAPPDATA%\\vicity\\controls.txt",
-        [30, 516, 1092, 24],
+        "Click in game to capture the mouse. Esc or F1 releases it.",
+        [30, 516, 610, 30],
         11,
         400,
         FAINT,
@@ -2661,15 +2689,7 @@ fn draw_playstation_stage(c: &Canvas, s: &State) {
                 }
                 focus_ring(c, s, n);
             }
-            What::Pad => {
-                draw_setting_ground(c, w.at, hover);
-                c.text(w.label, [x + 14, y, 180, h], 13, 600, INK, LINE);
-                let (all, at) = values(What::Pad, &s.choices);
-                let value = all.get(at).map_or("", String::as_str);
-                c.text(value, [x + wide - 230, y, 166, h], 13, 700, if s.choices.pad == 0 { DIM } else { INK }, LINE | DT_RIGHT);
-                draw_arrows(c, w.at, 0xff00_0000 | if hot { INK } else { SUBTEXT }, false);
-                focus_ring(c, s, n);
-            }
+            What::Pad | What::TouchMap => draw_control_step(c, s, w, n, hover),
             _ => {}
         }
     }
@@ -2699,7 +2719,7 @@ fn draw_playstation_stage(c: &Canvas, s: &State) {
     );
     c.text(
         "DualSense and DualShock 4 work over USB or Bluetooth. DualSense haptics need USB.",
-        [30, 516, 1092, 24],
+        [30, 516, 610, 30],
         11,
         400,
         FAINT,
@@ -3292,7 +3312,7 @@ fn pressed(window: HWND, n: usize, x: i32, back: bool) {
         switch_tab(window, tab);
         return;
     }
-    if w.scope == Scope::Tab(Tab::Controls) {
+    if w.scope == Scope::Tab(Tab::Controls) && w.what != What::Prompts {
         return controls_pressed(window, n, x, back);
     }
     if let What::PsRow(r) = w.what {
@@ -3389,7 +3409,7 @@ fn pressed(window: HWND, n: usize, x: i32, back: bool) {
                 let len = all.len().max(1);
                 s.choose_step(w.what, if back { (at + len - 1) % len } else { (at + 1) % len });
             });
-            if w.what == What::RtQuality && let Some(extra) = with(|s| field_text(EXTRA, s)) {
+            if matches!(w.what, What::RtQuality | What::Prompts | What::TouchMap) && let Some(extra) = with(|s| field_text(EXTRA, s)) {
                 set_text(window, EXTRA, &extra);
             }
             if matches!(w.what, What::RayTracing | What::BasicRt | What::BasicOutput | What::BasicFsr) {
@@ -4417,6 +4437,27 @@ mod tests {
         reset_row(&mut s, row("Crouch"));
         assert_eq!(keys(&s, "b"), [b'C', 0xA2, 0x08]);
         assert_eq!(keys(&s, "a"), [0x0D]);
+    }
+
+    #[test]
+    fn input_controls_round_trip_file_presets_and_child_settings() {
+        let p = Path::new("input.txt");
+        let mut c = presets::parse("extra=VICTORY_KEEP=7; victory_action_prompts=xbox; VICTORY_DS_TOUCHPAD=map", p).choices;
+        assert_eq!(values(What::Prompts, &c).1, 4);
+        assert_eq!(values(What::TouchMap, &c).1, 1);
+        for (i, key) in PROMPT_MODES.iter().enumerate() {
+            choose(What::Prompts, i, &mut c);
+            assert_eq!(values(What::Prompts, &c).1, i);
+            assert_eq!(c.settings(false).get(PROMPTS).map(String::as_str), (i != 0).then_some(*key));
+            let saved = presets::text_of(&c, "input", "");
+            assert_eq!(values(What::Prompts, &presets::parse(&saved, p).choices).1, i);
+            assert_eq!(c.settings(false)[TOUCH_MAP], "map");
+        }
+        choose(What::TouchMap, 0, &mut c);
+        assert!(!c.settings(false).contains_key(TOUCH_MAP));
+        choose(What::TouchMap, 1, &mut c);
+        assert_eq!(c.settings(false)[TOUCH_MAP], "map");
+        assert_eq!(c.settings(false)["VICTORY_KEEP"], "7");
     }
 
     #[test]
