@@ -220,6 +220,9 @@ $settings = @{
     VICTORY_JOIN_COPIES = '1'; VICTORY_INDIRECT_WINDOW = '1'; VICTORY_RELAY_COPY = '1'; VICTORY_CARD_STEPS = '2'
     VICTORY_INDIRECT_BATCH = '2'; VICTORY_MAP_THREADS = '1'; VICTORY_TITLE_PRIORITIES = 'jobs'; VICTORY_CARD_AWAKE = '1'
     VICTORY_SHOW_AFTER = '1'; VICTORY_AMBIENT = '0.8'
+    # The card owns the title's card-written buffers (every figure of 7 December was measured with it;
+    # the night club 33.4 fps, 28.9 without). The runtime's own default stays off: -More @{VICTORY_CARD_OWNS_ALL='0'}.
+    VICTORY_CARD_OWNS_ALL = '1'
     # A workaround, not a fix: trees and props vanish for a frame in some sessions, and a run without table
     # templates (tables made slot by slot, as before them) showed none of it. Not shown to be the cause: runs
     # with them showed none either. Costs the translating threads time. -More @{VICTORY_TABLE_TEMPLATES='1'}: on.

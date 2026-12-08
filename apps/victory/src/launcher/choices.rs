@@ -20,6 +20,9 @@ const BASE: Set = &[
     ("VICTORY_INDIRECT_BATCH", "2"),
     ("VICTORY_MAP_THREADS", "1"),
     ("VICTORY_TITLE_PRIORITIES", "jobs"),
+    // Every figure of 7 December was measured with it (night club 33.4 fps,
+    // 28.9 without). The runtime's own default stays off.
+    ("VICTORY_CARD_OWNS_ALL", "1"),
     ("VICTORY_CARD_AWAKE", "1"),
     ("VICTORY_SHOW_AFTER", "1"),
     ("VICTORY_AMBIENT", "0.8"),

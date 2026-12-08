@@ -27,6 +27,8 @@ set VICTORY_CARD_STEPS=2
 set VICTORY_INDIRECT_BATCH=2
 set VICTORY_MAP_THREADS=1
 set VICTORY_TITLE_PRIORITIES=jobs
+rem The card owns the title's card-written buffers (as every run of 7 December).
+set VICTORY_CARD_OWNS_ALL=1
 set VICTORY_CARD_AWAKE=1
 set VICTORY_SHOW_AFTER=1
 rem A workaround for trees vanishing for a frame (scripts/play.ps1 says more).

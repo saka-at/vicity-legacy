@@ -1183,10 +1183,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("victory.toml"), "fidelityfx_dir = 'fixed'").unwrap();
         // The base settings give VICTORY_TITLE_PRIORITIES=jobs (with "0"
-        // the two were 0xd4c52f312cb40165 and 0x1ff67f730cb952cb).
+        // the two were 0xd4c52f312cb40165 and 0x1ff67f730cb952cb) and
+        // VICTORY_CARD_OWNS_ALL=1 (without it 0xd14cafb6294b00d9 and
+        // 0x651059e0bdfe8837).
         for (preset, expected) in [
-            ("threads=script\nrt=hardware\nfsr_profile=quality\nfsr_framegen=1\ncap=30\n", 0xd14cafb6294b00d9u64),
-            ("threads=script\nseries_s=1\nstats=detail\nrecord=1\ncap=60\n", 0x651059e0bdfe8837u64),
+            ("threads=script\nrt=hardware\nfsr_profile=quality\nfsr_framegen=1\ncap=30\n", 0x170932690e58645eu64),
+            ("threads=script\nseries_s=1\nstats=detail\nrecord=1\ncap=60\n", 0x9e2afdc6f5658938u64),
         ] {
             let c = presets::parse(preset, Path::new("fixture.txt")).choices;
             let c = Choices { victory: r"C:\Builds\victory.exe".into(), ..c };
