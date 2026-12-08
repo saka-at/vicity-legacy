@@ -195,6 +195,22 @@ jobs.
   of passed on, so Windows keeps boosting every thread of the process when it wakes. Without the
   switch it is passed on as before; the call is logged either way.
 
+Measured (2026-12-08, `VICTORY_TITLE_PRIORITIES=jobs`): the main thread makes 8 joins a frame that
+wait and is parked in them 16.1-16.4 ms a frame in the club (about 35 fps) and 20.5-21.7 ms in the
+city drive (about 29 fps); about a third of those joins begin with a pool's job queued while one of
+its workers is idle (4 ms a frame in the club, 4.7 in the drive), but the long ones mostly do not:
+of the drive's joins over 12 ms (0.045 a frame, mostly the world join returning to +0x67b779) 4.8 %
+began late, pool 0 (8 workers) was 7.8 busy with 4.35 queued and pool 1 (5 workers) 1.0 busy. The
+hook costs under 0.01 ms a frame. With the wake (3.2 calls, 5.1 workers woken a frame) the time
+parked did not change (club 16.2-16.4, drive 21.1-22.0 ms) and the frame rate moved within the
+run-to-run spread (club +0.7 and +1.2 fps in two pairs, drive -0.8 and +0.5), so it stays off.
+Keeping the priority boost was no better in the club (34.8 and 34.7 against 35.7 and 34.8 fps)
+nor in the drive (29.0 fps and 354 frames over 50 ms against 29.6 / 257 and 30.0 / 230, the two
+runs without it moving less than 90 % of the time), so it stays off.
+The long joins are pool 0 full while pool 1 idles; letting pool 1's idle workers take from pool 0
+(its +0x30) is the next experiment, after checking which per-worker arrays the worker index
+(TLS +0x530) indexes.
+
 ## Already done elsewhere (for reference)
 
 Frame rate (`frame_rate.rs`), output size/render scale (`resolution.rs`), constant buffers on 256

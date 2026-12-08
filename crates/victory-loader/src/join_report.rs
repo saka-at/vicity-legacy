@@ -858,14 +858,16 @@ pub unsafe fn apply_asked(base: usize, size: usize, frames: fn() -> u64) -> Mode
     let _ = std::thread::Builder::new().name("victory-join-report".into()).spawn(|| {
         let mut before = take();
         let mut frames_before = FRAMES.get().map_or(0, |f| f());
-        for n in 1u64.. {
+        let mut n = 0u64;
+        loop {
+            n += 1;
             std::thread::sleep(std::time::Duration::from_secs(10));
             let now = take();
             let frames_now = FRAMES.get().map_or(0, |f| f());
             let d: Vec<u64> = now.iter().zip(&before).map(|(a, b)| a.wrapping_sub(*b)).collect();
             if d[1] > 0 {
                 // (Every minute the places too, counted since the start.)
-                line(&d, frames_now.wrapping_sub(frames_before), " (10 s)", n % 6 == 0);
+                line(&d, frames_now.wrapping_sub(frames_before), " (10 s)", n.is_multiple_of(6));
             }
             before = now;
             frames_before = frames_now;
