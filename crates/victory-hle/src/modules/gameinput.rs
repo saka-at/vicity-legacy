@@ -958,7 +958,7 @@ fn prompt_rows_follow_primary_and_unbound_controls() {
     assert!(warnings.is_empty());
     let rows = prompt_rows(&controls);
     assert_eq!((rows[0].action, rows[0].keys), ("Jump / Climb", "Mouse5"));
-    assert_eq!((rows[1].action, rows[1].keys), ("Interact", "Unbound"));
+    assert_eq!((rows[1].action, rows[1].keys), ("Interact / Enter vehicle", "Unbound"));
 }
 
 #[cfg(windows)]
