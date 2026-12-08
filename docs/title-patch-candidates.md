@@ -216,7 +216,7 @@ Pool 0's time is mostly in four functions:
   the owner's +0xa8 object's slots +0x20 and +0x28, sets TLS +0xfe8, and calls +0x78 when the
   owner's count reaches 0. Many kinds of work run through it.
 - +0x256fa70 (16-19 %).
-- +0x4eaa040 (14-16 %): passes its own pool and level bytes on to +0x5063cc0, so its children
+- +0x4eaa040 (14-16 %): passes its own pool and level bytes on to +0x63cd0, presumably so its children
   stay in the pool.
 - +0x48b4670 (7-9 %).
 
