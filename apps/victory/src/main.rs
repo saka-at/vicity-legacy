@@ -232,6 +232,9 @@ enum Command {
         /// Seconds in gameplay a run needs to pass.
         #[arg(long, default_value_t = gate::MIN_PLAY_S)]
         min_play_s: f64,
+        /// Minimum fifth-percentile FPS across measured gameplay windows.
+        #[arg(long)]
+        min_p5_fps: Option<f64>,
         /// Seconds of gameplay left out of the frame statistics (warm-up).
         #[arg(long, default_value_t = 0.0)]
         skip_s: f64,
@@ -321,23 +324,24 @@ fn parse_jobs(value: &str) -> Result<usize, &'static str> {
 }
 
 fn main() -> Result<()> {
-    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("data-root")) {
-        // A path query must not create the configured log file before migration.
-        victory_core::logging::init_stderr("warn");
-    } else {
+    // Both Explorer and the Windows audio recorder start without arguments.
+    #[cfg(windows)]
+    if std::env::args_os().len() <= 1 {
         victory_core::logging::init("info");
-        // The audio recorder `run` starts for `VICTORY_AUDIO_CAPTURE` (any build).
-        #[cfg(windows)]
         if victory_hle::modules::audio::capture::child() {
             return Ok(());
         }
-    }
-    // Started without arguments, as from Explorer: the launcher.
-    #[cfg(windows)]
-    if std::env::args_os().len() <= 1 {
         return launcher::run();
     }
     let cli = Cli::parse();
+    match cli.command {
+        // A path query must not create the configured log file before migration.
+        Command::DataRoot => victory_core::logging::init_stderr("warn"),
+        // Opening VICTORY_LOG_FILE for runtime logging would truncate the report input
+        // if both paths name the same file.
+        Command::GateReport { .. } => {}
+        _ => victory_core::logging::init("info"),
+    }
     match cli.command {
         Command::Inspect {
             file,
@@ -409,12 +413,15 @@ fn main() -> Result<()> {
             log,
             json,
             min_play_s,
+            min_p5_fps,
             skip_s,
             max_gap_s,
             allow_unrequested_exit,
             allow_memory_stop,
         } => {
+            anyhow::ensure!(min_p5_fps.is_none_or(|v| v.is_finite() && v > 0.0), "--min-p5-fps requires a positive finite number");
             let thresholds = gate::Thresholds {
+                min_p5_fps,
                 min_play_s,
                 skip_s,
                 max_gap_s,
