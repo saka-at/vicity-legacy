@@ -28,7 +28,7 @@
 //! A line per pool every 30 s (`job trace (30 s)`: every function that ran, with its jobs, ms
 //! and bits) and the 25 costliest per pool at exit.
 //!
-//! The timeline (`VICTORY_JOIN_TIMELINE=<n>`, 1-200, off by default; it places the trace and
+//! The timeline (`VICTORY_JOIN_TIMELINE=<n>[,<s>]`, 1-200 joins from `s` seconds on, off by default; it places the trace and
 //! the join report too): every job run is kept with its start and end, and every push of a
 //! job into a pool's queues (`+0x4da41a0(queues, job)`, which all pushes go through: the
 //! title's submit +0x50f6bb0, the worker's dependents and requeue, the batch submit) with the
@@ -114,9 +114,15 @@ pub fn every_from(v: Option<&str>) -> Option<u32> {
     v.parse::<u32>().ok().filter(|n| (1..=4096).contains(n))
 }
 
-/// `VICTORY_JOIN_TIMELINE`: the long world joins to keep, 1-200; else off.
-pub fn timeline_from(v: Option<&str>) -> Option<u32> {
-    v?.trim().parse::<u32>().ok().filter(|n| (1..=200).contains(n))
+/// `VICTORY_JOIN_TIMELINE=<n>[,<s>]`: the long world joins to keep, 1-200, and the seconds
+/// after the start before the first is kept (0-3600, 0 if not given); else off.
+pub fn timeline_from(v: Option<&str>) -> Option<(u32, u32)> {
+    let (n, after) = match v?.split_once(',') {
+        Some((n, s)) => (n, s.trim().parse::<u32>().ok().filter(|s| *s <= 3600)?),
+        None => (v?, 0),
+    };
+    let n = n.trim().parse::<u32>().ok().filter(|n| (1..=200).contains(n))?;
+    Some((n, after))
 }
 
 /// The push of a job into a pool's queues (`rcx` the queues, `rdx` the job): its level byte
@@ -262,6 +268,8 @@ static QUERY_COST: AtomicU64 = AtomicU64::new(0);
 static TIMELINE: AtomicBool = AtomicBool::new(false);
 /// Long world joins still to keep.
 static LEFT: AtomicU32 = AtomicU32::new(0);
+/// No join is kept before this (ticks).
+static FROM: AtomicU64 = AtomicU64::new(0);
 /// Long world joins to write: (entry, end) ticks.
 static ASKED: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 
@@ -386,7 +394,7 @@ pub extern "system" fn pushed(_queues: usize, job: usize) {
 /// From the join report: a world join of the main thread from `start` to `end` (ticks) was
 /// longer than 12 ms; kept if the timeline wants more.
 pub fn long_join(start: u64, end: u64) {
-    if !TIMELINE.load(Relaxed) || LEFT.fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1)).is_err() {
+    if !TIMELINE.load(Relaxed) || start < FROM.load(Relaxed) || LEFT.fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1)).is_err() {
         return;
     }
     ASKED.lock().unwrap_or_else(|e| e.into_inner()).push((start, end));
@@ -767,15 +775,16 @@ pub unsafe fn apply_asked(base: usize, size: usize, frames: fn() -> u64) -> bool
         INDEX_GET.at,
         POOL_GET.at
     );
-    if let Some(n) = timeline {
+    if let Some((n, after)) = timeline {
         let p: extern "system" fn(usize, usize) = pushed;
         // SAFETY: as the caller says.
         match unsafe { apply_push(base, size, &PUSH, p as usize) } {
             Ok(Patched::Done) => {
                 LEFT.store(n, Relaxed);
+                FROM.store(ticks() + u64::from(after) * FREQ.load(Relaxed), Relaxed);
                 TIMELINE.store(true, Relaxed);
                 tracing::info!(
-                    "join timeline (VICTORY_JOIN_TIMELINE={n}): placed: every job's start and end and every push into a pool (title+{:#x}, compared) kept per thread ({RING} records each); the first {n} world joins over 12 ms written to {}",
+                    "join timeline (VICTORY_JOIN_TIMELINE={n},{after}): placed: every job's start and end and every push into a pool (title+{:#x}, compared) kept per thread ({RING} records each); the first {n} world joins over 12 ms from {after} s on written to {}",
                     PUSH.at,
                     timeline_path().display()
                 );
@@ -888,7 +897,10 @@ mod tests {
     #[test]
     fn timeline_switch_and_push_place() {
         assert_eq!(timeline_from(None), None);
-        assert_eq!(timeline_from(Some("20")), Some(20));
+        assert_eq!(timeline_from(Some("20")), Some((20, 0)));
+        assert_eq!(timeline_from(Some(" 20 , 90 ")), Some((20, 90)));
+        assert_eq!(timeline_from(Some("20,soon")), None);
+        assert_eq!(timeline_from(Some("20,4000")), None);
         assert_eq!(timeline_from(Some("0")), None);
         assert_eq!(timeline_from(Some("500")), None);
         assert_eq!(timeline_from(Some("on")), None);

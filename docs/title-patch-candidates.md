@@ -201,7 +201,7 @@ jobs.
   place asked. A `job trace (30 s)` line per pool lists every function that ran: jobs, ms and the
   bits of the askers (0x3f: per-worker scope and mode, 0x7c0: the pool's index and context).
   The 25 costliest per pool are logged at exit.
-- `VICTORY_JOIN_TIMELINE=<n>` (1-200; places the job trace, every 16th job timed, and the join
+- `VICTORY_JOIN_TIMELINE=<n>[,<s>]` (1-200 joins, the first `s` seconds left out; places the job trace, every 16th job timed, and the join
   report): every job's start and end, and every push into a pool's queues (+0x4da41a0, with the
   job the pushing thread ran then or had just finished), are kept in a ring per thread. The
   first `n` world joins (return +0x67b779) over 12 ms are written, from 30 ms before their entry
