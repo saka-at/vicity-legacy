@@ -128,7 +128,10 @@ pub(super) fn take(
             }
             None => {
                 MADE[1].fetch_add(1, Relaxed);
-                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?
+                let list: ID3D12GraphicsCommandList =
+                    device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+                super::name(&list, || "victory: a state prelude".into());
+                list
             }
         };
         Ok((allocator, list))

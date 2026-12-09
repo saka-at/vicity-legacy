@@ -1490,6 +1490,7 @@ impl State {
         self.moved = true;
         let refuse = |runs: &mut Runs, units: &[(u64, u64)], count: usize| {
             for &(a, b) in units {
+                happened(frame, a, b, "refused", 0);
                 runs.set(a, b, Some(Kind::Refused { until: frame + RECHECK_FRAMES }));
             }
             COUNTS[count].fetch_add(units.len() as u64, Relaxed);
@@ -1759,6 +1760,16 @@ fn ever_forget(id: u64) {
 /// guard on: fresh until a refresh takes it by the dwords ([`quiet`]); told
 /// with [`trace`].
 fn owned_new(copy: &Arc<Shadow>, from: u64, to: u64, id: u64, frame: u64) {
+    // The newest, for the report of a lost device ([`loss_text`]).
+    {
+        let (start, size) = copy.span();
+        happened(frame, from, to, "owned", start);
+        let mut newest = NEWEST.lock().unwrap_or_else(|e| e.into_inner());
+        if newest.len() == NEWEST_KEPT {
+            newest.pop_front();
+        }
+        newest.push_back((frame, from, to, start, size, copy.writes_pending_in(from as usize, to as usize)));
+    }
     if quiet() {
         FRESH.lock().unwrap_or_else(|e| e.into_inner()).push((from, to, id));
         COUNTS[FRESH_NEW].fetch_add(1, Relaxed);
@@ -1773,6 +1784,269 @@ fn owned_new(copy: &Arc<Shadow>, from: u64, to: u64, id: u64, frame: u64) {
             if copy.writes_pending_in(from as usize, to as usize) { "yes" } else { "no" },
         );
     }
+}
+
+/// The newest stretches owned: frame, first address, end, their copy's
+/// first address and bytes, whether a submission in the air could still
+/// write them then.
+#[allow(clippy::type_complexity)]
+static NEWEST: Mutex<std::collections::VecDeque<(u64, u64, u64, u64, u64, bool)>> =
+    Mutex::new(std::collections::VecDeque::new());
+const NEWEST_KEPT: usize = 8;
+
+/// What happened to stretches lately (frame, first address, end, what, the
+/// copy's first address or 0), for the report of a lost device ([`about`]):
+/// the newest [`HISTORY_KEPT`]. Only with `VICTORY_DRED=1`.
+#[allow(clippy::type_complexity)]
+static HISTORY: Mutex<std::collections::VecDeque<(u64, u64, u64, &'static str, u64)>> =
+    Mutex::new(std::collections::VecDeque::new());
+const HISTORY_KEPT: usize = 1024;
+
+/// Notes in [`HISTORY`] that `[from, to)` was `what` at `frame`.
+fn happened(frame: u64, from: u64, to: u64, what: &'static str, copy: u64) {
+    if !crate::host::dred::on() {
+        return;
+    }
+    let mut all = HISTORY.lock().unwrap_or_else(|e| e.into_inner());
+    if all.len() == HISTORY_KEPT {
+        all.pop_front();
+    }
+    all.push_back((frame, from, to, what, copy));
+}
+
+/// Host copies that went (their last holder let them go) while the rule
+/// left shader writes in them on the card, and their bytes so lost
+/// ([`dropped`]).
+pub(crate) static LOST: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Copy `id` (a window of title memory: `window`) is going, its last holder
+/// gone. What the rule still owns of it is lost: the card's bytes there go
+/// with it, and title memory holds what it held before the shaders wrote it
+/// (a copy made there later takes those). Counted, told, and noted for the
+/// report of a lost device. No lock of the state's.
+pub(crate) fn dropped(id: u64, window: bool) {
+    if !ANY.load(Relaxed) {
+        return;
+    }
+    let lost: Vec<(u64, u64)> = {
+        let now = OWNED_NOW.read().unwrap_or_else(|e| e.into_inner());
+        now.iter().filter(|r| r.2 == id).map(|r| (r.0, r.1)).collect()
+    };
+    let Some(&(first, first_end)) = lost.first() else {
+        return;
+    };
+    let bytes: u64 = lost.iter().map(|r| r.1 - r.0).sum();
+    LOST[0].fetch_add(1, Relaxed);
+    LOST[1].fetch_add(bytes, Relaxed);
+    let frame = crate::frame::current();
+    for &(a, b) in &lost {
+        happened(frame, a, b, if window { "LOST: its window let go" } else { "LOST: its copy went" }, 0);
+    }
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    if SAID.fetch_add(1, Relaxed) < 32 {
+        tracing::warn!(
+            "card-owns-all (VICTORY_CARD_OWNS_ALL): a host copy {} (copy {id}) went at frame {frame} while the rule left shader writes in it on the card: {} stretches, {bytes} bytes, the first {first:#x}..{first_end:#x}; title memory there holds what it held before",
+            if window { "of a window of title memory" } else { "of a title buffer" },
+            lost.len(),
+        );
+    }
+}
+
+/// Reads of owned memory on the CPU by code of ours that looks for them
+/// ([`read_noted`]): how many, and bytes.
+pub(crate) static OURS_SEEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Code of ours (`what`) reads title memory `[at, at + len)` on the CPU,
+/// not fetched for: where it meets owned memory it gets the older bytes.
+/// Counted, and noted for the report of a lost device (`VICTORY_DRED=1`).
+/// No lock of the state's.
+pub(crate) fn read_noted(at: u64, len: u64, what: &'static str) {
+    if !may_own(at as usize, len as usize) {
+        return;
+    }
+    let end = at.saturating_add(len);
+    let met: Vec<(u64, u64)> = {
+        let now = OWNED_NOW.read().unwrap_or_else(|e| e.into_inner());
+        now.iter().filter(|r| r.0 < end && at < r.1).map(|r| (r.0.max(at), r.1.min(end))).collect()
+    };
+    if met.is_empty() {
+        return;
+    }
+    OURS_SEEN[0].fetch_add(1, Relaxed);
+    OURS_SEEN[1].fetch_add(met.iter().map(|m| m.1 - m.0).sum(), Relaxed);
+    let frame = crate::frame::current();
+    for (a, b) in met {
+        happened(frame, a, b, what, 0);
+    }
+}
+
+/// What a give-back's count says of it.
+fn why_text(why: usize) -> &'static str {
+    match why {
+        GIVEN_READ => "given back: read by the title",
+        GIVEN_STEP => "given back: read by a step of ours",
+        GIVEN_STEP_WRITE => "given back: written by a step of ours",
+        GIVEN_WRITE_FAULT => "given back: written by the title",
+        GIVEN_WRITTEN => "given back: written often",
+        GIVEN_REFRESHED => "given back: refreshed often",
+        GIVEN_STORM => "given back: a refresh storm",
+        GIVEN_OTHERS => "given back: another copy over it",
+        GIVEN_AB => "given back: the rule off",
+        _ => "given back",
+    }
+}
+
+/// For the report of a lost device (`VICTORY_DRED=1`): of title memory at
+/// `va` (an indirect execution's arguments), read out of copy `read` at
+/// `start` (`bytes`), what the rule holds of it now, the title buffer's copy
+/// a lookup finds there now, and what happened to it lately. The state's
+/// lock only if free.
+pub(crate) fn about((va, read, start, bytes): crate::host::indirects::At) -> String {
+    use std::fmt::Write;
+    let mut text = String::new();
+    if !on() {
+        return text;
+    }
+    if read != 0 {
+        let _ = write!(text, " (read out of copy {read} {start:#x}+{bytes:#x}");
+    } else {
+        text.push_str(" (");
+    }
+    match crate::shadow::peek(va, 4) {
+        Some(c) if c.id() == read => text.push_str(", the title buffer's copy there now"),
+        Some(c) => {
+            let (s, n) = c.span();
+            let _ = write!(text, "; the title buffer's copy there now is another: copy {} {s:#x}+{n:#x}", c.id());
+        }
+        None => text.push_str("; no title buffer's copy there now"),
+    }
+    match STATE.try_lock() {
+        Ok(state) => {
+            let kind = state.as_ref().and_then(|st| st.runs.meeting(va, va + 1).into_iter().next());
+            match kind {
+                Some((a, b, Kind::Owned { copy, id })) => {
+                    let alive = copy.upgrade();
+                    let span = alive.as_ref().map(|c| c.span());
+                    let _ = write!(
+                        text,
+                        "; owned now {a:#x}..{b:#x} by {}copy {id}{}{}",
+                        if id == read { "that " } else { "ANOTHER " },
+                        span.map_or_else(|| " (gone)".to_owned(), |(s, n)| format!(" {s:#x}+{n:#x}")),
+                        if alive.is_some_and(|c| crate::shadow::others_over(&c, a, b)) { ", another copy over it" } else { "" }
+                    );
+                }
+                Some((a, b, Kind::Kept(by))) => {
+                    let _ = write!(text, "; kept {a:#x}..{b:#x} ({by:?})");
+                }
+                Some((a, b, Kind::Refused { until })) => {
+                    let _ = write!(text, "; refused {a:#x}..{b:#x} until frame {until}");
+                }
+                None => text.push_str("; nothing decided"),
+            }
+        }
+        Err(_) => text.push_str("; (the rule's state is locked)"),
+    }
+    let all = HISTORY.lock().unwrap_or_else(|e| e.into_inner());
+    let near: Vec<String> = all
+        .iter()
+        .rev()
+        .filter(|h| h.1 <= va && va < h.2)
+        .take(6)
+        .map(|&(frame, from, to, what, copy)| {
+            format!("frame {frame} {what} {from:#x}..{to:#x}{}", if copy != 0 { format!(" of the copy at {copy:#x}") } else { String::new() })
+        })
+        .collect();
+    if !near.is_empty() {
+        let _ = write!(text, "; lately, newest first: {}", near.join(", "));
+    }
+    text.push(')');
+    text
+}
+
+/// For the report of a lost device (`VICTORY_DRED=1`): what the rule owns
+/// now, the owned stretches whose copy is gone or that another copy lies
+/// over now (that copy reads title memory, which lacks the card's bytes),
+/// and the newest stretches owned. The state's lock only if free.
+pub(crate) fn loss_text() -> String {
+    use std::fmt::Write;
+    let frame = crate::frame::current();
+    let (bytes, stretches) = owned_now();
+    let mut text = format!(
+        "; card-owns-all (VICTORY_CARD_OWNS_ALL) at frame {frame}: {stretches} stretches owned, {:.1} MB",
+        bytes as f64 / 1048576.0
+    );
+    match STATE.try_lock() {
+        Ok(state) => {
+            if let Some(st) = state.as_ref() {
+                let (mut gone, mut over) = (0, Vec::new());
+                for (&from, run) in &st.runs.0 {
+                    if let Kind::Owned { copy, .. } = &run.kind {
+                        match copy.upgrade() {
+                            None => gone += 1,
+                            Some(c) if crate::shadow::others_over(&c, from, run.to) => {
+                                let (start, size) = c.span();
+                                over.push(format!("{from:#x}..{:#x} of the copy {start:#x}+{size:#x}", run.to));
+                            }
+                            Some(_) => {}
+                        }
+                    }
+                }
+                let _ = write!(
+                    text,
+                    "; reads of owned memory by code of ours that looks so far {} ({} bytes); copies that went while owning so far {} ({} bytes); owned with their copy gone {gone}; owned with another copy over them now {}",
+                    OURS_SEEN[0].load(Relaxed),
+                    OURS_SEEN[1].load(Relaxed),
+                    LOST[0].load(Relaxed),
+                    LOST[1].load(Relaxed),
+                    over.len()
+                );
+                if !over.is_empty() {
+                    let _ = write!(text, " ({})", over[..over.len().min(8)].join(", "));
+                }
+                // Since the last line (of the frames told so far): who
+                // touched owned memory without its fetch.
+                let _ = write!(
+                    text,
+                    "; since the last line: reads of owned memory by code of ours {} (they got the older bytes), title writes {}, faults of refreshes and landings {}, units given back for steps {} (read) {} (written)",
+                    COUNTS[OURS_READS].load(Relaxed),
+                    COUNTS[WRITES].load(Relaxed),
+                    COUNTS[MARKED].load(Relaxed),
+                    COUNTS[GIVEN_STEP].load(Relaxed),
+                    COUNTS[GIVEN_STEP_WRITE].load(Relaxed),
+                );
+                let sites: Vec<String> = st
+                    .sites
+                    .iter()
+                    .take(8)
+                    .map(|&(page, tid, site, who)| {
+                        format!(
+                            "{page:#x} by {} at {} on thread {tid} ({})",
+                            Who::from_u8(who).map_or("?", Who::name),
+                            crate::landreads::place(site),
+                            crate::landreads::thread_name(tid)
+                        )
+                    })
+                    .collect();
+                if !sites.is_empty() {
+                    let _ = write!(text, " (the first: {})", sites.join(", "));
+                }
+            }
+        }
+        Err(_) => text.push_str("; (the rule's state is locked)"),
+    }
+    let newest = NEWEST.lock().unwrap_or_else(|e| e.into_inner());
+    if !newest.is_empty() {
+        let _ = write!(text, "; the newest owned:");
+        for (at, from, to, start, size, pending) in newest.iter() {
+            let _ = write!(
+                text,
+                " frame {at} {from:#x}+{:#x} of the copy {start:#x}+{size:#x}{};",
+                to - from,
+                if *pending { " (a submission in the air could still write it)" } else { "" }
+            );
+        }
+    }
+    text
 }
 
 /// `[from, to)` of copy `id` left the rule and its fetch is in: its
@@ -2284,6 +2558,7 @@ pub(crate) fn cut_declared(copy: &Arc<Shadow>, at: u64, len: u64) -> Option<(Vec
             COUNTS[REFUSED_AGAIN].fetch_add(again, Relaxed);
         }
         for (from, to) in stale {
+            happened(frame, from, to, "undecided again: its copy gone or its refusal over", 0);
             st.runs.set(from, to, None);
             st.moved = true;
             crate::landreads::unguard_part(from as usize, to as usize);
@@ -2292,6 +2567,7 @@ pub(crate) fn cut_declared(copy: &Arc<Shadow>, at: u64, len: u64) -> Option<(Vec
         // memory after it was owned (or this one over its). What it holds
         // comes back, whole, and neither keeps the memory for a while.
         for (from, to, other) in others {
+            happened(frame, from, to, "given back: another copy declares writes over it", copy.span().0);
             st.give_back(&other, from, to, false, frame, plain_back());
             st.runs.set(from, to, Some(Kind::Refused { until: frame + RECHECK_FRAMES }));
             st.moved = true;
@@ -2690,6 +2966,7 @@ fn given(units: &[Unit], fetched: Option<(u64, u64, u64)>) {
                 // length would keep them in every later run.
                 let by_rule = matches!(u.why, GIVEN_REFRESHED | GIVEN_WRITTEN | GIVEN_WRITE_FAULT | GIVEN_STORM | GIVEN_STEP_WRITE);
                 for (a, b) in parts {
+                    happened(frame, a, b, why_text(u.why), start);
                     st.runs.set(a, b, Some(Kind::Kept(if by_rule { KeptBy::Left } else { KeptBy::Read })));
                     st.moved = true;
                     st.give_back(&Arc::downgrade(&u.copy), a, b, fetched.is_some(), frame, plain_back());
@@ -2993,6 +3270,7 @@ pub(crate) fn frame(events: &[Event]) {
                 }
                 st.seen.remove(&block);
                 for (a, b, copy) in owned {
+                    happened(frame, a, b, why_text(GIVEN_STORM), 0);
                     st.give_back(&copy, a, b, false, frame, plain_back());
                     st.runs.set(a, b, Some(Kind::Kept(KeptBy::Left)));
                     st.moved = true;
@@ -3093,6 +3371,7 @@ pub(crate) fn frame(events: &[Event]) {
             for (from, to, copy, id) in owned {
                 match copy.upgrade() {
                     None => {
+                        happened(frame, from, to, "forgotten: its copy gone", 0);
                         st.runs.set(from, to, None);
                         st.moved = true;
                         ever_forget(id);
@@ -3100,6 +3379,7 @@ pub(crate) fn frame(events: &[Event]) {
                         COUNTS[GONE].fetch_add(1, Relaxed);
                     }
                     Some(c) if crate::shadow::others_over(&c, from, to) => {
+                        happened(frame, from, to, "given back: another copy over it (the look every 300 frames)", c.span().0);
                         st.give_back(&copy, from, to, false, frame, plain_back());
                         st.runs.set(from, to, Some(Kind::Refused { until: frame + RECHECK_FRAMES }));
                         st.moved = true;

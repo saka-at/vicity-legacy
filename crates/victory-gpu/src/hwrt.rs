@@ -137,6 +137,7 @@ fn note_switches() {
         lift,
         programs = programs.unwrap_or("all"),
         refit = blas_refit_enabled(),
+        fresh_builds = fresh_builds(),
         blas_mb = match blas_mb_switch() {
             None => "10% of the card".to_string(),
             Some(BlasMb::Fixed(b)) => (b >> 20).to_string(),
@@ -199,6 +200,105 @@ fn note_switches() {
 fn blas_refit_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_HW_RT_REFIT").is_none_or(|v| v != "0"))
+}
+
+/// Whether a BLAS build that gives a structure a new node layout (a full
+/// build, or an update from a structure of another layout) goes into a
+/// buffer of its own, never over a structure a TLAS may name
+/// (`VICTORY_HW_RT_FRESH_BUILDS`, on; `0`: as before, over the structure
+/// there when sizes and geometries match).
+///
+/// The card's TLAS holds more of a BLAS than its address: AMD's builder
+/// opens BLAS roots into the TLAS (rebraiding, fused instance nodes), so a
+/// TLAS points into a BLAS's nodes. DXR says a TLAS is built again after a
+/// BLAS it names is built again; only an update keeps the nodes where they
+/// were. The title asks for updates (refits) over structures a TLAS of its
+/// own still names and traces later (the console's TLAS points only at
+/// the BLAS), and the host turned such an update into a full build in
+/// place whenever it could not refit (in the first seconds of ray tracing
+/// the source's list was mostly not submitted yet when the update was
+/// translated: 79 in the first five seconds of a Chapter 3 load): a TLAS
+/// built before and traced after walked nodes that were no longer there,
+/// and on this card the walk never ended (device hung, no page fault, in a
+/// lifted ray-query dispatch two frames after the first TLAS builds; runs
+/// coa-d30-4, e30-1, f30-7, off30-1). A new buffer is named by the BLAS
+/// table once its list is submitted ([`HostAs::built`], [`HostAs::prev`]
+/// meanwhile); the TLASes built before keep the old one alive and whole
+/// ([`BlasRefs`]).
+fn fresh_builds() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| fresh_builds_of(std::env::var("VICTORY_HW_RT_FRESH_BUILDS").ok().as_deref()))
+}
+
+/// [`fresh_builds`]'s value. Pure, for testing.
+fn fresh_builds_of(value: Option<&str>) -> bool {
+    value.is_none_or(|v| v.trim() != "0")
+}
+
+/// The next node layout ([`HostAs::layout`]): never 0.
+fn new_layout() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// BLAS builds that give a structure a new node layout over one at the same
+/// address, since the start: with [`fresh_builds`] given a buffer of their
+/// own 0 over a built structure, 1 over one not built yet, 2 updates from a
+/// structure of another layout into one there; without it built in place
+/// 3 over a built structure, 4 over one not built yet, 5 updates from a
+/// structure of another layout.
+static RELAID: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+// ---------------------------------------------------------------------------
+// The journal of the first frames of ray tracing (device-removed data)
+// ---------------------------------------------------------------------------
+
+/// With device-removed data on (`VICTORY_DRED=1`), for [`JOURNAL_FRAMES`]
+/// frames from the first TLAS build: each TLAS build (where, how many
+/// instances, which list), when the list of each is submitted, each BLAS
+/// build that gives a structure there a new layout, and for
+/// [`BIND_FRAMES`] frames which structure each lifted dispatch was given
+/// for each TLAS it traces. Said when the host device goes
+/// ([`removal_text`]): the losses of the Chapter 3 load hung two frames
+/// after the first TLAS builds, in a lifted dispatch.
+static JOURNAL: Mutex<std::collections::VecDeque<(u64, u64, String)>> = Mutex::new(std::collections::VecDeque::new());
+/// The entries [`JOURNAL`] keeps.
+const JOURNAL_MOST: usize = 600;
+/// The entries said at a loss, newest last.
+const JOURNAL_SAID: usize = 240;
+/// For so many frames from the first TLAS build builds are noted.
+const JOURNAL_FRAMES: u64 = 300;
+/// For so many frames from the first TLAS build bindings are noted.
+const BIND_FRAMES: u64 = 40;
+/// The frame of the first TLAS build, plus one (0: none yet).
+static FIRST_TLAS: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the journal notes now (`binds`: a binding).
+fn journaling(binds: bool) -> bool {
+    let first = FIRST_TLAS.load(Ordering::Relaxed);
+    if first == 0 || !crate::host::crumbs() {
+        return false;
+    }
+    let since = crate::frame::current().saturating_sub(first - 1);
+    since < if binds { BIND_FRAMES } else { JOURNAL_FRAMES }
+}
+
+/// Notes `what` in the [`JOURNAL`] (only run when it notes).
+fn journal(binds: bool, what: impl FnOnce() -> String) {
+    if !journaling(binds) {
+        return;
+    }
+    let entry = (crate::host::now_us(), crate::frame::current(), what());
+    let mut ring = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
+    if ring.len() >= JOURNAL_MOST {
+        ring.pop_front();
+    }
+    ring.push_back(entry);
+}
+
+/// A list as the report of a removed device names it.
+fn list_text(list: &HostList) -> String {
+    list.crumb().map_or_else(|| format!("list {:#x}", list.id()), |n| format!("list {n}"))
 }
 
 /// Queries the host D3D12 device's DXR raytracing tier.
@@ -669,6 +769,8 @@ fn read_live(addr: u64, len: u64) -> Option<Vec<u8>> {
     if addr == 0 || len == 0 || len > MOST_TITLE_READ {
         return None;
     }
+    // (`crate::cardall`: owned memory read here gets the older bytes.)
+    crate::cardall::read_noted(addr, len, "read on the CPU by hardware ray tracing (older bytes)");
     let mut pass = PASS.get();
     pass.reads += 1;
     let mut buf = vec![0u8; len as usize];
@@ -3273,6 +3375,10 @@ struct HostAs {
     /// The structure it replaced at its address, while it is not built:
     /// what those readers name meanwhile (if that one was built).
     prev: Mutex<Option<Arc<HostAs>>>,
+    /// A BLAS: the node layout its last full build gave it, which an update
+    /// keeps (in place, or from a structure of the same layout into this
+    /// one); a TLAS points into it ([`fresh_builds`]). 0: a TLAS.
+    layout: AtomicU64,
 }
 
 impl HostAs {
@@ -3384,17 +3490,34 @@ static BUILD_RING: Mutex<std::collections::VecDeque<(u64, String)>> = Mutex::new
 const BUILD_RING_MOST: usize = 24;
 
 /// What hardware ray tracing has to say when the host device went: the last
-/// builds' inputs of check mode (nothing without it).
+/// builds' inputs of check mode, and the [`JOURNAL`] of the first frames of
+/// ray tracing with device-removed data (nothing without either).
 pub(crate) fn removal_text() -> String {
     use std::fmt::Write;
-    let ring = BUILD_RING.lock().unwrap_or_else(|e| e.into_inner());
-    if ring.is_empty() {
-        return String::new();
-    }
     let now = crate::host::now_us();
-    let mut text = format!("; hardware RT check mode, the last {} BLAS builds recorded, newest last:", ring.len());
-    for (at, what) in ring.iter() {
-        let _ = write!(text, "\n  {:.1} ms before: {what}", now.saturating_sub(*at) as f64 / 1000.0);
+    let mut text = String::new();
+    {
+        let ring = BUILD_RING.lock().unwrap_or_else(|e| e.into_inner());
+        if !ring.is_empty() {
+            let _ = write!(text, "; hardware RT check mode, the last {} BLAS builds recorded, newest last:", ring.len());
+            for (at, what) in ring.iter() {
+                let _ = write!(text, "\n  {:.1} ms before: {what}", now.saturating_sub(*at) as f64 / 1000.0);
+            }
+        }
+    }
+    let journal = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
+    if !journal.is_empty() {
+        let first = FIRST_TLAS.load(Ordering::Relaxed).saturating_sub(1);
+        let relaid: Vec<u64> = RELAID.iter().map(|n| n.load(Ordering::Relaxed)).collect();
+        let _ = write!(
+            text,
+            "; hardware RT journal from the first TLAS build (frame {first}), {} of {} entries, newest last; new layouts {relaid:?}:",
+            journal.len().min(JOURNAL_SAID),
+            journal.len()
+        );
+        for (at, frame, what) in journal.iter().skip(journal.len().saturating_sub(JOURNAL_SAID)) {
+            let _ = write!(text, "\n  {:.1} ms before, frame {frame}: {what}", now.saturating_sub(*at) as f64 / 1000.0);
+        }
     }
     text
 }
@@ -4151,6 +4274,7 @@ fn report_lines(frames: f64) {
     // and memory not given ([`no_card_memory`]).
     let n = |i: usize| NOT_BUILT[i].load(Ordering::Relaxed);
     let m = |i: usize| NO_MEMORY[i].load(Ordering::Relaxed);
+    let r = |i: usize| RELAID[i].load(Ordering::Relaxed);
     tracing::info!(
         "{}",
         format!(
@@ -4158,7 +4282,10 @@ fn report_lines(frames: f64) {
              before; dispatches given a TLAS's previous structure {}, the empty TLAS {}; refits made full builds \
              (source not built) {}; memory not given: structures {}, build memory {}, read-back or upload {} ({} \
              MB in all); spare build memory kept up to {} MB ({} MB past {CARD_FULL_PERCENT} % of the card, \
-             VICTORY_HW_RT_SCRATCH_TIGHT_MB); BLAS ranges overlapping in a wave {}{}",
+             VICTORY_HW_RT_SCRATCH_TIGHT_MB); BLAS ranges overlapping in a wave {}; new BLAS layouts over a \
+             structure there (VICTORY_HW_RT_FRESH_BUILDS={}): a buffer of their own over built {}, over not built \
+             {}, updates from another layout {}; in place over built {}, over not built {}, updates from another \
+             layout {}{}",
             n(0),
             n(1),
             n(2),
@@ -4171,6 +4298,13 @@ fn report_lines(frames: f64) {
             LEASE_SPARE_NOW.load(Ordering::Relaxed) >> 20,
             lease_spare_tight() >> 20,
             WAVE_OVERLAPS.load(Ordering::Relaxed),
+            u8::from(fresh_builds()),
+            r(0),
+            r(1),
+            r(2),
+            r(3),
+            r(4),
+            r(5),
             if check_mode() {
                 format!(
                     "; check mode (VICTORY_HW_RT_CHECK=1): BLAS builds not recorded {}, evicted structures masked \
@@ -4477,6 +4611,7 @@ impl HwRtManager {
             memory: None,
             built: AtomicBool::new(true),
             prev: Mutex::new(None),
+            layout: AtomicU64::new(0),
         }))
     }
 
@@ -4816,6 +4951,7 @@ impl HwRtManager {
         geom_keys: Vec<GeomKey>,
         num_descs: u32,
         force_new: bool,
+        layout: Option<u64>,
     ) -> Option<Arc<HostAs>> {
         let (need, alloc_size) = as_sizes(kind, size);
         let made = std::time::Instant::now();
@@ -4832,6 +4968,11 @@ impl HwRtManager {
                         && existing.geom_keys == geom_keys))
                 && Arc::strong_count(existing) == 1
             {
+                // A BLAS built again in place: its nodes as the build
+                // makes them (an update's keep the source's).
+                if kind == AsKind::Blas {
+                    existing.layout.store(layout.unwrap_or_else(new_layout), Ordering::Relaxed);
+                }
                 return Some(existing.clone());
             }
         }
@@ -4886,6 +5027,7 @@ impl HwRtManager {
             memory: (kind == AsKind::Blas).then(|| Arc::new(BlasMemory::new(alloc_size, &LEDGER))),
             built: AtomicBool::new(false),
             prev: Mutex::new(prev),
+            layout: AtomicU64::new(if kind == AsKind::Blas { layout.unwrap_or_else(new_layout) } else { 0 }),
         });
         map.insert(console_va, entry.clone());
         drop(map);
@@ -4918,6 +5060,10 @@ impl HwRtManager {
             }
             let prev = entry.prev.lock().unwrap_or_else(|e| e.into_inner()).take();
             let blas = entry.kind == AsKind::Blas;
+            if !blas {
+                let at = entry.gpu_va;
+                journal(false, || format!("TLAS at {at:#x} built: its list submitted ({} submissions)", crate::host::submissions().0));
+            }
             drop(entry);
             drop(prev);
             if blas && let Some(mgr) = manager() {
@@ -5435,7 +5581,23 @@ impl HwRtManager {
                             && Arc::strong_count(dst_entry) == 1
                             && !pb.fresh
                         {
-                            RefitPlan::Ready(src_entry.clone(), dst_entry.clone(), uf, us)
+                            // An update from a structure of another layout
+                            // gives the one there new nodes: a buffer of its
+                            // own ([`fresh_builds`]).
+                            let same = dst_entry.layout.load(Ordering::Relaxed) == src_entry.layout.load(Ordering::Relaxed);
+                            if same || !fresh_builds() {
+                                if !same {
+                                    RELAID[5].fetch_add(1, Ordering::Relaxed);
+                                }
+                                RefitPlan::Ready(src_entry.clone(), dst_entry.clone(), uf, us)
+                            } else {
+                                RELAID[2].fetch_add(1, Ordering::Relaxed);
+                                let (key, from, over) = (pb.dest_va, pb.source_va, dst_entry.gpu_va);
+                                journal(false, || {
+                                    format!("{}: BLAS {key:#x} updated from {from:#x} of another layout: a buffer of its own, not over {over:#x}", list_text(list))
+                                });
+                                RefitPlan::AllocDest(src_entry.clone())
+                            }
                         } else {
                             RefitPlan::AllocDest(src_entry.clone())
                         }
@@ -5444,7 +5606,11 @@ impl HwRtManager {
                     }
                 };
                 match plan {
-                    RefitPlan::Ready(src_as, dest_as, uf, us) => Some((src_as, dest_as, uf, us)),
+                    RefitPlan::Ready(src_as, dest_as, uf, us) => {
+                        // (Into another: it takes the source's nodes.)
+                        dest_as.layout.store(src_as.layout.load(Ordering::Relaxed), Ordering::Relaxed);
+                        Some((src_as, dest_as, uf, us))
+                    }
                     RefitPlan::AllocDest(src_as) => self
                         .alloc_or_reuse_as(
                             pb.dest_va,
@@ -5456,6 +5622,7 @@ impl HwRtManager {
                             src_as.geom_keys.clone(),
                             src_as.num_descs,
                             true,
+                            Some(src_as.layout.load(Ordering::Relaxed)),
                         )
                         .map(|dest_as| {
                             let uf = src_as.base_flags | PERFORM_UPDATE;
@@ -5510,6 +5677,15 @@ impl HwRtManager {
                     } else {
                         0
                     };
+                    // A full build gives the structure new nodes: never
+                    // over one a TLAS may name ([`fresh_builds`]).
+                    let over = self
+                        .as_map
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&pb.dest_va)
+                        .filter(|e| e.kind == AsKind::Blas)
+                        .map(|e| (e.gpu_va, e.built.load(Ordering::Acquire)));
                     let Some(dest_as) = self.alloc_or_reuse_as(
                         pb.dest_va,
                         AsKind::Blas,
@@ -5519,7 +5695,8 @@ impl HwRtManager {
                         update_scratch,
                         geom_keys,
                         host_geoms.len() as u32,
-                        pb.fresh,
+                        pb.fresh || fresh_builds(),
+                        None,
                     ) else {
                         // No card memory for it (`no_card_memory`): one
                         // there before stays; else it counts as evicted,
@@ -5531,6 +5708,18 @@ impl HwRtManager {
                         }
                         continue;
                     };
+                    if let Some((old, built)) = over {
+                        let here = dest_as.gpu_va == old;
+                        if here || fresh_builds() {
+                            RELAID[usize::from(here) * 3 + usize::from(!built)].fetch_add(1, Ordering::Relaxed);
+                        }
+                        let (key, new, asked) = (pb.dest_va, dest_as.gpu_va, pb.source_va != 0);
+                        journal(false, || {
+                            let into = if here { "in place".to_string() } else { format!("into {new:#x}") };
+                            let was = if built { "built" } else { "not built" };
+                            format!("{}: BLAS {key:#x} full build (update asked: {asked}) over {was} {old:#x}: {into}", list_text(list))
+                        });
+                    }
                     (
                         build_flags,
                         dest_as,
@@ -6876,10 +7065,22 @@ impl HwRtManager {
                 Vec::new(),
                 inputs.NumDescs,
                 false,
+                None,
             ) else {
                 return;
             };
             keep_placed(list, &dest_as.buffer);
+            let _ = FIRST_TLAS.compare_exchange(0, crate::frame::current() + 1, Ordering::Relaxed, Ordering::Relaxed);
+            journal(false, || {
+                format!(
+                    "{}: TLAS {:#x} build, {} instances, into {:#x}{}",
+                    list_text(list),
+                    b.dest_va,
+                    inputs.NumDescs,
+                    dest_as.gpu_va,
+                    if dest_as.built.load(Ordering::Acquire) { " (in place)" } else { "" }
+                )
+            });
             // (Hardware ray tracing: the table fill's structure.)
             if let Some(cell) = &built_cell {
                 *cell.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(&dest_as);
@@ -7653,10 +7854,14 @@ pub(crate) fn tlas_gpu_va(list: &HostList, console_tlas_va: u64) -> u64 {
                     list.hold(Box::new(e.refs.clone()));
                     #[cfg(feature = "diagnostics")]
                     list.note_op(|| format!("hardware RT: TLAS {console_tlas_va:#x} bound, at {:#x}", e.gpu_va));
+                    journal(true, || format!("{}: TLAS {console_tlas_va:#x} bound, at {:#x}", list_text(list), e.gpu_va));
                     return e.gpu_va;
                 }
                 Ready::Before(prev) => {
                     NOT_BUILT[2].fetch_add(1, Ordering::Relaxed);
+                    journal(true, || {
+                        format!("{}: TLAS {console_tlas_va:#x} not built yet, the one before bound, at {:#x}", list_text(list), prev.gpu_va)
+                    });
                     keep_placed(list, &prev.buffer);
                     list.hold(Box::new(prev.refs.clone()));
                     #[cfg(feature = "diagnostics")]
@@ -7672,10 +7877,12 @@ pub(crate) fn tlas_gpu_va(list: &HostList, console_tlas_va: u64) -> u64 {
                     NOT_BUILT[3].fetch_add(1, Ordering::Relaxed);
                     #[cfg(feature = "diagnostics")]
                     list.note_op(|| format!("hardware RT: TLAS {console_tlas_va:#x} not built yet, the empty one bound"));
+                    journal(true, || format!("{}: TLAS {console_tlas_va:#x} not built yet, the empty one bound", list_text(list)));
                 }
             }
         } else {
             STATS[7].fetch_add(1, Ordering::Relaxed);
+            journal(true, || format!("{}: TLAS {console_tlas_va:#x} never built, the empty one bound", list_text(list)));
         }
     }
     keep_placed(list, &mgr.empty_tlas.buffer);
@@ -7829,6 +8036,24 @@ pub(crate) fn structure_bytes() -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn fresh_builds_are_on_unless_zero() {
+        use super::fresh_builds_of;
+        assert!(fresh_builds_of(None), "on by default");
+        assert!(fresh_builds_of(Some("1")));
+        assert!(fresh_builds_of(Some("")), "only 0 turns it off");
+        assert!(!fresh_builds_of(Some("0")));
+        assert!(!fresh_builds_of(Some(" 0 ")));
+    }
+
+    #[test]
+    fn new_layouts_are_never_zero_nor_the_same() {
+        use super::new_layout;
+        let (a, b) = (new_layout(), new_layout());
+        assert!(a != 0 && b != 0, "0 is a TLAS's");
+        assert_ne!(a, b);
+    }
+
     #[test]
     fn an_aabb_range_ends_with_its_last_box() {
         use super::aabb_span;
