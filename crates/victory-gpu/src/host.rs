@@ -2232,6 +2232,9 @@ pub(crate) struct HostList {
     pipelines: std::sync::Arc<Mutex<std::collections::BTreeSet<String>>>,
     /// What its indirect executions ran, for the report of a removed device.
     indirects: indirects::Shared,
+    /// The number in its name ("victory host list 7") with device-removed
+    /// data on, else `u32::MAX` ([`HostList::crumb`]).
+    crumb: u32,
     /// The work its indirect executions may still do (`indirect`): a
     /// shader-writable word, zeroed when the list is submitted, and after
     /// it what the clamp notes about mesh records. In memory the CPU maps.
@@ -6908,11 +6911,13 @@ impl Host {
             let notes = std::sync::Arc::<Mutex<Vec<Note>>>::default();
             let pipelines = std::sync::Arc::<Mutex<std::collections::BTreeSet<String>>>::default();
             let indirects = indirects::Shared::default();
+            let mut crumb = u32::MAX;
             // Named for the device-removed report (any build with
             // `VICTORY_DRED=1`); its notes by the number (diagnostics).
             if crumbs() {
                 static NUMBER: AtomicU32 = AtomicU32::new(0);
                 let number = NUMBER.fetch_add(1, Ordering::Relaxed);
+                crumb = number;
                 name(&list, || format!("victory host list {number}{}", if pooled { " (pooled)" } else { "" }));
                 {
                     let mut all = LIST_CRUMBS.lock().unwrap_or_else(|e| e.into_inner());
@@ -6951,6 +6956,7 @@ impl Host {
                 prelude,
                 pipelines,
                 indirects,
+                crumb,
                 budget: OnceLock::new(),
                 #[cfg(feature = "diagnostics")]
                 watched: crate::watchdraw::Noted::default(),
@@ -10080,6 +10086,12 @@ impl HostList {
     /// Stable identity of this host list across moves into `Detached` (R2).
     pub(crate) fn id(&self) -> usize {
         self.list.as_raw() as usize
+    }
+
+    /// The number the report of a removed device names the list by
+    /// ("victory host list 7"), with device-removed data on.
+    pub(crate) fn crumb(&self) -> Option<u32> {
+        (self.crumb != u32::MAX).then_some(self.crumb)
     }
 
     /// Attaches an R2 `SubmissionPrep` (and this list's cut part index) to this
