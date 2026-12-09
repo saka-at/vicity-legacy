@@ -119,7 +119,7 @@ pub(crate) fn place_in(resource: &ID3D12Resource, va: u64) -> String {
 pub(crate) fn progress(lists: &[String]) -> String {
     let (mut finished, mut waiting, mut midway) = (0, 0, 0);
     for p in lists {
-        let mut parts = p.split(|c| c == '/' || c == ' ');
+        let mut parts = p.split(['/', ' ']);
         let done: u64 = parts.next().and_then(|d| d.parse().ok()).unwrap_or(0);
         let count: u64 = parts.next().and_then(|c| c.parse().ok()).unwrap_or(0);
         if done >= count {
